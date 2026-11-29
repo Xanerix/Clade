@@ -217,6 +217,7 @@ export default function CardForm({
     try {
       const list = await invoke<string[]>("fetch_models", {
         baseUrl: form.baseUrl,
+        protocol: form.protocol,
         auth: isAnthropic ? form.auth : "bearer",
         key,
         cardId: form.id,

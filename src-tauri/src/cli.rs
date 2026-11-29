@@ -39,8 +39,8 @@ fn run(name: &str, extra: &[String]) -> anyhow::Result<u8> {
     if check.scratchpad_skipped {
         eprintln!("clade: 工作目录路径太长，本次不提供 scratchpad");
     }
-    if let Some((k, env, sys)) = core::proxy_mismatch(&core::load()?.global) {
-        eprintln!("clade: 警告，终端里的 {k}={env} 和系统代理 {sys} 不一致");
+    if let Some((k, env, target)) = core::proxy_mismatch(&core::load()?.global) {
+        eprintln!("clade: 警告，终端里的 {k}={env} 和配置的代理 {target} 不一致");
         eprint!("继续用终端的代理运行？[y/N] ");
         let mut line = String::new();
         std::io::stdin().read_line(&mut line)?;

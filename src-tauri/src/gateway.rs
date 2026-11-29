@@ -63,8 +63,10 @@ pub struct Config {
 }
 
 pub enum Proxy {
-    /// 读进程环境的 HTTP(S)_PROXY（reqwest 默认行为）
+    /// 读进程环境的 HTTP(S)_PROXY（reqwest 默认行为，主要用于网关隔离测试）
     Env,
+    /// 环境变量优先，无则按目标 URL 严格跟随 Windows 系统代理（静态代理 / PAC / WPAD）
+    System,
     /// 不走代理
     Off,
     /// 指定 http / https 两个代理，NO_PROXY 照样读环境
@@ -151,8 +153,12 @@ pub fn build_http_client(proxy: &Proxy, timeout: Option<Duration>) -> Result<req
     }
     builder = match proxy {
         Proxy::Env => builder,
+        Proxy::System => builder
+            .no_proxy()
+            .proxy(reqwest::Proxy::custom(|url| crate::core::resolve_auto_proxy_for_url(url))),
         Proxy::Off => builder.no_proxy(),
         Proxy::Set { http, https } => builder
+            .no_proxy()
             .proxy(reqwest::Proxy::http(http)?.no_proxy(reqwest::NoProxy::from_env()))
             .proxy(reqwest::Proxy::https(https)?.no_proxy(reqwest::NoProxy::from_env())),
     };

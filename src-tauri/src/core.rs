@@ -91,8 +91,11 @@ pub struct Global {
     pub assets: Assets,
     pub shared: Shared,
     pub switches: Switches,
-    /// 子 claude 走不走系统代理：None 跟随默认（不动环境）/ On 走（环境里没有代理变量就用系统代理补上）/ Off 不走（删掉代理变量）
+    /// 代理策略：None 跟随默认（环境优先，无则严格跟随 Windows 系统代理/PAC）/ On 走（自定义地址或系统代理）/ Off 不走
     pub proxy: Option<Switch>,
+    /// 代理策略选「走」时的自定义 HTTP/HTTPS 代理地址（留空则使用系统代理；不支持 socks5://）
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub proxy_url: String,
     /// 聚合模式本地网关拦截 auto 模式分类器请求时替换用的自定义提示词（空表示不替换）
     pub classifier_prompt: String,
     /// 聚合模式本地网关对主对话顶层 system 的默认处理策略（None 表示按卡类型默认：Antigravity 剥离，其余保留）
@@ -121,6 +124,7 @@ impl Default for Global {
             // 所有 profile 共用同一个 claude.exe，clade 依赖的若干内部行为是在固定版本上实测的
             switches: Switches::from([("DISABLE_AUTOUPDATER".into(), Switch::On)]),
             proxy: None,
+            proxy_url: String::new(),
             classifier_prompt: String::new(),
             system_prompt_policy: None,
             preserve_memory_prompt: true,
@@ -1739,7 +1743,7 @@ pub fn card_claude(id: &str) -> Result<Command> {
     for k in CONFLICT_ENV {
         cmd.env_remove(k);
     }
-    apply_proxy(&mut cmd, &load()?.global);
+    apply_proxy(&mut cmd, &load()?.global, DEFAULT_PROXY_PROBE_URL);
     cmd.env("CLAUDE_CONFIG_DIR", &dir).env("CLAUDE_SECURESTORAGE_CONFIG_DIR", &dir);
     Ok(cmd)
 }
@@ -1846,7 +1850,7 @@ pub fn usage(card: &str) -> Result<Usage> {
             cmd.env_remove(k);
         }
         cmd.env_remove("CLAUDE_CONFIG_DIR");
-        apply_proxy(&mut cmd, &load()?.global);
+        apply_proxy(&mut cmd, &load()?.global, DEFAULT_PROXY_PROBE_URL);
         (cmd, home().join(".claude.json"))
     } else {
         (card_claude(card)?, card_dir(card).join(".claude.json"))
@@ -1945,29 +1949,75 @@ pub fn parse_usage(u: &Value) -> Vec<UsageWindow> {
 
 // ---------- 拉取模型列表 ----------
 
-/// GET <base>/v1/models?limit=1000（和 claude 自己请求的一样），返回模型 id。
-pub fn fetch_models(base_url: &str, auth: Auth, key: &str) -> Result<Vec<String>> {
-    let url = format!("{}/v1/models?limit=1000", base_url.trim_end_matches('/'));
-    let client = reqwest::blocking::Client::builder().timeout(std::time::Duration::from_secs(15)).build()?;
-    let req = client.get(&url).header("anthropic-version", "2023-06-01");
-    let req = match auth {
-        Auth::Bearer => req.bearer_auth(key),
-        Auth::XApiKey => req.header("x-api-key", key),
+/// 拉取模型列表。
+/// Anthropic 协议 GET <base>/v1/models?limit=1000（和 claude 自己请求的一样）；
+/// OpenAI 协议 GET <base>/v1/models（Bearer）；Gemini 协议 GET <base>/v1beta/models?pageSize=1000
+/// （x-goog-api-key，只保留支持 generateContent 的模型）。
+pub fn fetch_models(base_url: &str, protocol: ApiFormat, auth: Auth, key: &str, global: &Global) -> Result<Vec<String>> {
+    let base = base_url.trim_end_matches('/');
+    let url = match protocol {
+        ApiFormat::Anthropic => format!("{base}/v1/models?limit=1000"),
+        ApiFormat::OpenAiChat | ApiFormat::OpenAiResponses => {
+            if base.ends_with("/v1") {
+                format!("{base}/models")
+            } else {
+                format!("{base}/v1/models")
+            }
+        }
+        ApiFormat::GeminiNative => {
+            if base.ends_with("/v1beta") || base.ends_with("/v1") {
+                format!("{base}/models?pageSize=1000")
+            } else {
+                format!("{base}/v1beta/models?pageSize=1000")
+            }
+        }
     };
-    let resp = req.send().with_context(|| format!("请求 {url} 失败"))?;
-    let status = resp.status();
-    let text = resp.text()?;
-    if !status.is_success() {
-        bail!("{url} 返回 {status}：{}", text.chars().take(300).collect::<String>());
-    }
-    let v: Value = serde_json::from_str(&text).with_context(|| format!("{url} 返回的不是 JSON"))?;
-    let ids: Vec<String> = v["data"]
-        .as_array()
-        .with_context(|| format!("{url} 返回的 JSON 里没有 data 数组"))?
-        .iter()
-        .filter_map(|m| m["id"].as_str().map(String::from))
-        .collect();
-    Ok(ids)
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+    let proxy = resolve_proxy(global);
+    let client = crate::gateway::build_http_client(&proxy, Some(std::time::Duration::from_secs(15)))?;
+    rt.block_on(async {
+        let req = client.get(&url);
+        let req = match protocol {
+            ApiFormat::Anthropic => {
+                let req = req.header("anthropic-version", "2023-06-01");
+                match auth {
+                    Auth::Bearer => req.bearer_auth(key),
+                    Auth::XApiKey => req.header("x-api-key", key),
+                }
+            }
+            ApiFormat::OpenAiChat | ApiFormat::OpenAiResponses => req.bearer_auth(key),
+            ApiFormat::GeminiNative => req.header("x-goog-api-key", key),
+        };
+        let resp = req.send().await.with_context(|| format!("请求 {url} 失败"))?;
+        let status = resp.status();
+        let text = resp.text().await?;
+        if !status.is_success() {
+            bail!("{url} 返回 {status}：{}", text.chars().take(300).collect::<String>());
+        }
+        let v: Value = serde_json::from_str(&text).with_context(|| format!("{url} 返回的不是 JSON"))?;
+        let ids: Vec<String> = if protocol == ApiFormat::GeminiNative {
+            v["models"]
+                .as_array()
+                .with_context(|| format!("{url} 返回的 JSON 里没有 models 数组"))?
+                .iter()
+                .filter(|m| {
+                    // 不支持 generateContent 的（如纯 embedding 模型）没法给 claude 用
+                    m["supportedGenerationMethods"]
+                        .as_array()
+                        .map_or(true, |ms| ms.iter().any(|x| x == "generateContent"))
+                })
+                .filter_map(|m| m["name"].as_str().map(|n| n.strip_prefix("models/").unwrap_or(n).to_string()))
+                .collect()
+        } else {
+            v["data"]
+                .as_array()
+                .with_context(|| format!("{url} 返回的 JSON 里没有 data 数组"))?
+                .iter()
+                .filter_map(|m| m["id"].as_str().map(String::from))
+                .collect()
+        };
+        Ok(ids)
+    })
 }
 
 // ---------- 冲突的环境变量 ----------
@@ -2005,27 +2055,285 @@ pub fn conflict_env() -> Vec<&'static str> {
 /// claude 认的代理变量。Windows 的环境变量不分大小写，http_proxy 和 HTTP_PROXY 是同一个。
 pub const PROXY_ENV: [&str; 2] = ["HTTP_PROXY", "HTTPS_PROXY"];
 
-/// Windows 系统代理（HKCU Internet Settings 的 ProxyServer），不看 ProxyEnable。PAC 不支持。
-pub fn system_proxy() -> Option<String> {
+/// 给官方账号 / 无法得知具体目标地址的场合做 PAC 探测用的默认目标 URL。
+pub const DEFAULT_PROXY_PROBE_URL: &str = "https://api.anthropic.com/";
+
+/// 校验并规范化用户填写的自定义 HTTP/HTTPS 代理地址（不支持 socks）。
+/// 没写协议默认补 http://。
+pub fn parse_custom_proxy_url(s: &str) -> Result<String> {
+    let s = s.trim();
+    if s.is_empty() {
+        return Ok(String::new());
+    }
+    let normalized = if let Some((scheme, rest)) = s.split_once("://") {
+        let lower = scheme.to_ascii_lowercase();
+        if lower != "http" && lower != "https" {
+            bail!("自定义代理仅支持 http:// 或 https://，不支持 {scheme}://");
+        }
+        if rest.trim().is_empty() {
+            bail!("自定义代理地址格式无效：{s}");
+        }
+        format!("{lower}://{rest}")
+    } else {
+        format!("http://{s}")
+    };
+    let parsed = reqwest::Url::parse(&normalized).with_context(|| format!("自定义代理地址格式无效：{s}"))?;
+    if parsed.host_str().is_none() {
+        bail!("自定义代理地址缺少主机名：{s}");
+    }
+    Ok(normalized)
+}
+
+/// 校验全局配置中的代理相关字段（保存全局设置时调用）。
+pub fn validate_global(global: &Global) -> Result<()> {
+    if !global.proxy_url.trim().is_empty() {
+        parse_custom_proxy_url(&global.proxy_url)?;
+    }
+    Ok(())
+}
+
+/// 读取注册表里手动配置的 ProxyServer（不看 ProxyEnable），仅用于「走」模式下留空时的最后兜底。
+fn registry_proxy_server() -> Option<String> {
     use winreg::{enums::*, RegKey};
-    let key = RegKey::predef(HKEY_CURRENT_USER).open_subkey(r"Software\Microsoft\Windows\CurrentVersion\Internet Settings").ok()?;
+    let key = RegKey::predef(HKEY_CURRENT_USER)
+        .open_subkey(r"Software\Microsoft\Windows\CurrentVersion\Internet Settings")
+        .ok()?;
     parse_proxy_server(&key.get_value::<String, _>("ProxyServer").ok()?)
 }
 
-/// ProxyServer 有两种写法：host:port，或 http=host:port;https=host:port;socks=...（取 https，没有就取 http）。
-/// 没写协议的补 http://。
-pub fn parse_proxy_server(s: &str) -> Option<String> {
-    let s = s.trim();
-    let addr = if s.contains('=') {
-        let find = |p: &str| s.split(';').find_map(|e| e.trim().strip_prefix(p).map(str::trim));
-        find("https=").or_else(|| find("http="))?
-    } else {
-        s
+/// 从 WinHTTP 读取的当前用户系统代理设置。
+#[derive(Debug, Clone, Default)]
+struct IeProxyConfig {
+    auto_detect: bool,
+    auto_config_url: Option<String>,
+    proxy: Option<String>,
+    proxy_bypass: Option<String>,
+}
+
+fn read_wide_and_free(ptr: *mut u16) -> Option<String> {
+    use windows_sys::Win32::Foundation::GlobalFree;
+    if ptr.is_null() {
+        return None;
+    }
+    let mut len = 0usize;
+    unsafe {
+        while *ptr.add(len) != 0 {
+            len += 1;
+        }
+        let s = String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len));
+        GlobalFree(ptr as _);
+        let trimmed = s.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        }
+    }
+}
+
+fn to_wide_nul(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn read_ie_proxy_config() -> IeProxyConfig {
+    use windows_sys::Win32::Networking::WinHttp::{
+        WinHttpGetIEProxyConfigForCurrentUser, WINHTTP_CURRENT_USER_IE_PROXY_CONFIG,
     };
+    let mut cfg: WINHTTP_CURRENT_USER_IE_PROXY_CONFIG = unsafe { std::mem::zeroed() };
+    let ok = unsafe { WinHttpGetIEProxyConfigForCurrentUser(&mut cfg) };
+    if ok == 0 {
+        return IeProxyConfig::default();
+    }
+    IeProxyConfig {
+        auto_detect: cfg.fAutoDetect != 0,
+        auto_config_url: read_wide_and_free(cfg.lpszAutoConfigUrl),
+        proxy: read_wide_and_free(cfg.lpszProxy),
+        proxy_bypass: read_wide_and_free(cfg.lpszProxyBypass),
+    }
+}
+
+/// 展示给设置页的「当前系统代理」状态文案；全部未启用时返回 None。
+pub fn system_proxy() -> Option<String> {
+    let cfg = read_ie_proxy_config();
+    if let Some(p) = cfg.proxy.as_deref().and_then(parse_proxy_server) {
+        return Some(p);
+    }
+    if let Some(pac) = cfg.auto_config_url {
+        return Some(format!("PAC：{pac}"));
+    }
+    if cfg.auto_detect {
+        return Some("自动检测（WPAD）".into());
+    }
+    None
+}
+
+/// 判断 host 是否命中 Windows ProxyOverride（如 `localhost;127.*;*.local;<local>`）。
+pub fn matches_proxy_bypass(host: &str, bypass: &str) -> bool {
+    let host = host.trim().trim_matches(['[', ']']).to_ascii_lowercase();
+    if host.is_empty() {
+        return false;
+    }
+    for raw in bypass.split([';', ',']) {
+        let pat = raw.trim().to_ascii_lowercase();
+        if pat.is_empty() {
+            continue;
+        }
+        if pat == "<local>" {
+            if !host.contains('.') || host == "localhost" || host == "127.0.0.1" || host == "::1" {
+                return true;
+            }
+            continue;
+        }
+        if wildcard_match(&pat, &host) {
+            return true;
+        }
+    }
+    false
+}
+
+fn wildcard_match(pat: &str, text: &str) -> bool {
+    let (p, t) = (pat.as_bytes(), text.as_bytes());
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let (mut star_p, mut star_t) = (None, 0usize);
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == b'?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == b'*' {
+            star_p = Some(pi);
+            pi += 1;
+            star_t = ti;
+        } else if let Some(sp) = star_p {
+            pi = sp + 1;
+            star_t += 1;
+            ti = star_t;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == b'*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+/// 从 WinHTTP 返回的代理列表（如 `127.0.0.1:7890;http=a:1;https=b:2`）按目标协议挑选一条 HTTP/HTTPS 代理，跳过 socks。
+pub fn parse_proxy_for_scheme(s: &str, is_https: bool) -> Option<String> {
+    let mut http_entry = None;
+    let mut https_entry = None;
+    let mut generic_entry = None;
+    for raw in s.split([';', ' ']) {
+        let e = raw.trim();
+        if e.is_empty() {
+            continue;
+        }
+        if let Some((k, v)) = e.split_once('=') {
+            let v = v.trim();
+            if v.is_empty() {
+                continue;
+            }
+            match k.trim().to_ascii_lowercase().as_str() {
+                "http" => http_entry.get_or_insert(v),
+                "https" => https_entry.get_or_insert(v),
+                _ => continue,
+            };
+        } else {
+            let lower = e.to_ascii_lowercase();
+            if lower.starts_with("socks") {
+                continue;
+            }
+            generic_entry.get_or_insert(e);
+        }
+    }
+    let picked = if is_https {
+        https_entry.or(http_entry).or(generic_entry)?
+    } else {
+        http_entry.or(https_entry).or(generic_entry)?
+    };
+    normalize_http_proxy(picked)
+}
+
+fn normalize_http_proxy(addr: &str) -> Option<String> {
+    let addr = addr.trim();
     if addr.is_empty() {
         return None;
     }
-    Some(if addr.contains("://") { addr.to_string() } else { format!("http://{addr}") })
+    if let Some((scheme, rest)) = addr.split_once("://") {
+        let lower = scheme.to_ascii_lowercase();
+        if (lower == "http" || lower == "https") && !rest.trim().is_empty() {
+            return Some(format!("{lower}://{rest}"));
+        }
+        return None;
+    }
+    Some(format!("http://{addr}"))
+}
+
+/// 解析静态代理字符串（如 `host:port` 或 `http=a:1;https=b:2;socks=c:3`），优先取 https 再取 http，忽略 socks。
+pub fn parse_proxy_server(s: &str) -> Option<String> {
+    parse_proxy_for_scheme(s, true)
+}
+
+/// 按 Windows 当前生效的系统代理（静态代理 / PAC / WPAD + ProxyOverride）为目标 URL 解析实际代理地址。
+/// 返回 None 表示直连（DIRECT / 命中绕过列表 / 未启用系统代理 / 仅返回不支持的 socks）。
+pub fn resolve_system_proxy_for_url(url: &str) -> Option<String> {
+    let parsed = reqwest::Url::parse(url).ok()?;
+    let host = parsed.host_str()?;
+    let is_https = parsed.scheme().eq_ignore_ascii_case("https");
+    let cfg = read_ie_proxy_config();
+
+    if let Some(ref proxy_list) = cfg.proxy {
+        if let Some(ref bypass) = cfg.proxy_bypass {
+            if matches_proxy_bypass(host, bypass) {
+                return None;
+            }
+        }
+        return parse_proxy_for_scheme(proxy_list, is_https);
+    }
+
+    if cfg.auto_config_url.is_none() && !cfg.auto_detect {
+        return None;
+    }
+
+    winhttp_resolve_pac(url, is_https, cfg.auto_detect, cfg.auto_config_url.as_deref())
+}
+
+fn winhttp_resolve_pac(url: &str, is_https: bool, auto_detect: bool, pac_url: Option<&str>) -> Option<String> {
+    use windows_sys::Win32::Networking::WinHttp::{
+        WinHttpCloseHandle, WinHttpGetProxyForUrl, WinHttpOpen, WINHTTP_ACCESS_TYPE_NO_PROXY,
+        WINHTTP_AUTOPROXY_AUTO_DETECT, WINHTTP_AUTOPROXY_CONFIG_URL, WINHTTP_AUTOPROXY_OPTIONS,
+        WINHTTP_AUTO_DETECT_TYPE_DHCP, WINHTTP_AUTO_DETECT_TYPE_DNS_A, WINHTTP_PROXY_INFO,
+    };
+    let agent = to_wide_nul("clade");
+    let session = unsafe {
+        WinHttpOpen(agent.as_ptr(), WINHTTP_ACCESS_TYPE_NO_PROXY, std::ptr::null(), std::ptr::null(), 0)
+    };
+    if session.is_null() {
+        return None;
+    }
+
+    let url_w = to_wide_nul(url);
+    let pac_w = pac_url.map(to_wide_nul);
+    let mut opts: WINHTTP_AUTOPROXY_OPTIONS = unsafe { std::mem::zeroed() };
+    if let Some(ref pw) = pac_w {
+        opts.dwFlags |= WINHTTP_AUTOPROXY_CONFIG_URL;
+        opts.lpszAutoConfigUrl = pw.as_ptr();
+    }
+    if auto_detect {
+        opts.dwFlags |= WINHTTP_AUTOPROXY_AUTO_DETECT;
+        opts.dwAutoDetectFlags = WINHTTP_AUTO_DETECT_TYPE_DHCP | WINHTTP_AUTO_DETECT_TYPE_DNS_A;
+    }
+    opts.fAutoLogonIfChallenged = 1;
+
+    let mut info: WINHTTP_PROXY_INFO = unsafe { std::mem::zeroed() };
+    let ok = unsafe { WinHttpGetProxyForUrl(session, url_w.as_ptr(), &mut opts, &mut info) };
+    unsafe { WinHttpCloseHandle(session) };
+
+    let proxy = read_wide_and_free(info.lpszProxy);
+    let _bypass = read_wide_and_free(info.lpszProxyBypass);
+    if ok == 0 {
+        return None;
+    }
+    proxy.as_deref().and_then(|p| parse_proxy_for_scheme(p, is_https))
 }
 
 /// 两个代理地址是否相同：忽略大小写、http:// 前缀和末尾的 /。
@@ -2042,55 +2350,132 @@ fn env_proxies() -> Vec<(&'static str, String)> {
     PROXY_ENV.iter().filter_map(|k| env::var(k).ok().filter(|v| !v.trim().is_empty()).map(|v| (*k, v))).collect()
 }
 
-/// 全局设成「走」时，环境里已有、但和系统代理不一致的代理变量：(变量名, 环境里的值, 系统代理)。
-/// 用于启动前警告；没有系统代理就没法比较，返回 None。
+/// 按「环境变量优先、否则 Windows 系统代理/PAC」为目标 URL 解析代理（受环境 NO_PROXY 约束）。
+pub fn resolve_auto_proxy_for_url(url: &reqwest::Url) -> Option<String> {
+    if matches_env_no_proxy(url) {
+        return None;
+    }
+    let key = if url.scheme().eq_ignore_ascii_case("https") { "HTTPS_PROXY" } else { "HTTP_PROXY" };
+    if let Ok(v) = env::var(key) {
+        if !v.trim().is_empty() {
+            return normalize_http_proxy(&v);
+        }
+    }
+    resolve_system_proxy_for_url(url.as_str())
+}
+
+fn matches_env_no_proxy(url: &reqwest::Url) -> bool {
+    let Ok(raw) = env::var("NO_PROXY") else { return false };
+    let Some(host) = url.host_str() else { return false };
+    let host = host.trim_matches(['[', ']']).to_ascii_lowercase();
+    for item in raw.split(',') {
+        let e = item.trim().to_ascii_lowercase();
+        if e.is_empty() {
+            continue;
+        }
+        if e == "*" {
+            return true;
+        }
+        let pat = e.split(':').next().unwrap_or(&e);
+        if let Some(suffix) = pat.strip_prefix('.') {
+            if host == suffix || host.ends_with(&format!(".{suffix}")) {
+                return true;
+            }
+        } else if host == pat || host.ends_with(&format!(".{pat}")) {
+            return true;
+        }
+    }
+    false
+}
+
+/// 全局设成「走」时的目标代理地址：优先自定义 proxy_url，留空则取系统当前代理（静态/PAC，兜底注册表 ProxyServer）。
+pub fn configured_on_proxy(global: &Global, probe_url: &str) -> Option<String> {
+    if !global.proxy_url.trim().is_empty() {
+        return parse_custom_proxy_url(&global.proxy_url).ok().filter(|s| !s.is_empty());
+    }
+    resolve_system_proxy_for_url(probe_url).or_else(registry_proxy_server)
+}
+
+/// 全局设成「走」时，环境里已有、但和目标代理不一致的代理变量：(变量名, 环境里的值, 目标代理)。
+/// 用于启动前警告；没有目标代理就没法比较，返回 None。
 pub fn proxy_mismatch(global: &Global) -> Option<(&'static str, String, String)> {
     if global.proxy != Some(Switch::On) {
         return None;
     }
-    let sys = system_proxy()?;
-    env_proxies().into_iter().find(|(_, v)| !same_proxy(v, &sys)).map(|(k, v)| (k, v, sys))
+    let target = configured_on_proxy(global, DEFAULT_PROXY_PROBE_URL)?;
+    env_proxies().into_iter().find(|(_, v)| !same_proxy(v, &target)).map(|(k, v)| (k, v, target))
 }
 
-/// 按全局代理开关解析当前进程应使用的代理配置（网关与 OAuth HTTP 客户端共用）。
+/// 按全局代理开关解析当前进程应使用的 HTTP 客户端代理配置（网关、OAuth 与拉取模型共用）。
 pub fn resolve_proxy(global: &Global) -> crate::gateway::Proxy {
     use crate::gateway::Proxy;
     match global.proxy {
-        None => Proxy::Env,
+        None => Proxy::System,
         Some(Switch::Off) => Proxy::Off,
         Some(Switch::On) => {
-            let Some(sys) = system_proxy() else { return Proxy::Env };
-            let have = env_proxies();
-            let pick = |k: &str| {
-                have.iter()
-                    .find(|(h, _)| *h == k)
-                    .map(|(_, v)| v.clone())
-                    .unwrap_or_else(|| sys.clone())
-            };
-            Proxy::Set { http: pick("HTTP_PROXY"), https: pick("HTTPS_PROXY") }
+            if !global.proxy_url.trim().is_empty() {
+                if let Ok(custom) = parse_custom_proxy_url(&global.proxy_url) {
+                    if !custom.is_empty() {
+                        let have = env_proxies();
+                        let pick = |k: &str| {
+                            have.iter()
+                                .find(|(h, _)| *h == k)
+                                .map(|(_, v)| v.clone())
+                                .unwrap_or_else(|| custom.clone())
+                        };
+                        return Proxy::Set { http: pick("HTTP_PROXY"), https: pick("HTTPS_PROXY") };
+                    }
+                }
+            }
+            // 「走」且留空：若系统已开静态代理或 PAC，按 URL 走系统代理；若都没开，兜底读注册表 ProxyServer
+            if system_proxy().is_some() {
+                Proxy::System
+            } else if let Some(fallback) = registry_proxy_server() {
+                let have = env_proxies();
+                let pick = |k: &str| {
+                    have.iter()
+                        .find(|(h, _)| *h == k)
+                        .map(|(_, v)| v.clone())
+                        .unwrap_or_else(|| fallback.clone())
+                };
+                Proxy::Set { http: pick("HTTP_PROXY"), https: pick("HTTPS_PROXY") }
+            } else {
+                Proxy::System
+            }
         }
     }
 }
 
-/// 按全局的代理开关改 claude 子进程的代理变量，返回网关访问上游该用的代理（和 claude 一致）。
-/// 「走」时环境里已有的变量保留（不一致由调用方先警告），缺的用系统代理补上；没有系统代理就不动。
-fn apply_proxy(cmd: &mut Command, global: &Global) -> crate::gateway::Proxy {
-    use crate::gateway::Proxy;
+/// 为子进程解析在当前代理策略下需要补充注入的 HTTP_PROXY / HTTPS_PROXY 值（已有环境变量时不覆盖）。
+pub fn child_proxy_fallback(global: &Global, probe_url: &str) -> Option<String> {
+    match global.proxy {
+        Some(Switch::Off) => None,
+        None => resolve_system_proxy_for_url(probe_url),
+        Some(Switch::On) => configured_on_proxy(global, probe_url),
+    }
+}
+
+/// 按全局的代理开关改 claude 子进程的代理变量，返回网关访问上游该用的代理。
+/// - 跟随默认：保留环境里已有的变量；环境没有时按 probe_url 查 Windows 系统代理（含 PAC）补上；
+/// - 走：保留环境里已有的变量（不一致由调用方先警告），缺的补自定义地址或系统代理；
+/// - 不走：清掉代理变量。
+fn apply_proxy(cmd: &mut Command, global: &Global, probe_url: &str) -> crate::gateway::Proxy {
     let proxy = resolve_proxy(global);
-    match &proxy {
-        Proxy::Env => {}
-        Proxy::Off => {
+    match global.proxy {
+        Some(Switch::Off) => {
             for k in PROXY_ENV {
                 cmd.env_remove(k);
             }
         }
-        Proxy::Set { http, https } => {
-            let have = env_proxies();
-            if !have.iter().any(|(h, _)| *h == "HTTP_PROXY") {
-                cmd.env("HTTP_PROXY", http);
-            }
-            if !have.iter().any(|(h, _)| *h == "HTTPS_PROXY") {
-                cmd.env("HTTPS_PROXY", https);
+        None | Some(Switch::On) => {
+            if let Some(fallback) = child_proxy_fallback(global, probe_url) {
+                let have = env_proxies();
+                if !have.iter().any(|(h, _)| *h == "HTTP_PROXY") {
+                    cmd.env("HTTP_PROXY", &fallback);
+                }
+                if !have.iter().any(|(h, _)| *h == "HTTPS_PROXY") {
+                    cmd.env("HTTPS_PROXY", &fallback);
+                }
             }
         }
     }
@@ -2288,7 +2673,11 @@ pub fn command(name: &str, cwd: &Path, extra: &[String]) -> Result<Command> {
             cmd.env_remove(k);
         }
     }
-    let proxy = apply_proxy(&mut cmd, &store.global);
+    let probe_url = match &conn {
+        Conn::Direct(c, _) if !c.base_url.trim().is_empty() => c.base_url.as_str(),
+        _ => DEFAULT_PROXY_PROBE_URL,
+    };
+    let proxy = apply_proxy(&mut cmd, &store.global, probe_url);
     cmd.env("CLAUDE_CONFIG_DIR", &dir);
     // 共享 projects 时，<profile>/projects 是指向 ~/.claude/projects 的 junction；
     // 让自动记忆直接走真实目录 ~/.claude，避免写 memory 时因经过 junction 触发 symlink 确认弹窗。
@@ -2678,6 +3067,76 @@ CALL :find_dp0
             r"C:\Users\Test\.local\bin;%NO_SUCH_VAR_12345%\bin"
         );
         unsafe { env::remove_var(key) };
+    }
+
+    #[test]
+    fn custom_proxy_url_validation() {
+        assert_eq!(parse_custom_proxy_url("").unwrap(), "");
+        assert_eq!(parse_custom_proxy_url("  ").unwrap(), "");
+        assert_eq!(parse_custom_proxy_url("127.0.0.1:7890").unwrap(), "http://127.0.0.1:7890");
+        assert_eq!(parse_custom_proxy_url("HTTP://127.0.0.1:7890").unwrap(), "http://127.0.0.1:7890");
+        assert_eq!(parse_custom_proxy_url("https://proxy.example.com:8443").unwrap(), "https://proxy.example.com:8443");
+        assert!(parse_custom_proxy_url("socks5://127.0.0.1:1080").is_err());
+        assert!(parse_custom_proxy_url("socks5h://127.0.0.1:1080").is_err());
+        assert!(parse_custom_proxy_url("http://").is_err());
+    }
+
+    #[test]
+    fn proxy_bypass_matching() {
+        let bypass = "localhost;127.*;*.local;<local>;192.168.*";
+        assert!(matches_proxy_bypass("localhost", bypass));
+        assert!(matches_proxy_bypass("127.0.0.1", bypass));
+        assert!(matches_proxy_bypass("printer.local", bypass));
+        assert!(matches_proxy_bypass("intranet", bypass));
+        assert!(matches_proxy_bypass("192.168.1.5", bypass));
+        assert!(!matches_proxy_bypass("api.anthropic.com", bypass));
+        assert!(!matches_proxy_bypass("chatgpt.com", bypass));
+    }
+
+    #[test]
+    fn proxy_scheme_parsing_skips_socks() {
+        assert_eq!(parse_proxy_for_scheme("127.0.0.1:7890", true).as_deref(), Some("http://127.0.0.1:7890"));
+        assert_eq!(parse_proxy_for_scheme("socks5://127.0.0.1:1080", true), None);
+        assert_eq!(parse_proxy_for_scheme("socks=127.0.0.1:1080;127.0.0.1:7890", true).as_deref(), Some("http://127.0.0.1:7890"));
+        assert_eq!(parse_proxy_for_scheme("http=a:1;https=b:2;socks=c:3", true).as_deref(), Some("http://b:2"));
+        assert_eq!(parse_proxy_for_scheme("http=a:1;https=b:2;socks=c:3", false).as_deref(), Some("http://a:1"));
+        assert_eq!(parse_proxy_for_scheme("http=a:1;socks=c:3", true).as_deref(), Some("http://a:1"));
+    }
+
+    #[test]
+    fn fetch_models_uses_gemini_endpoint() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 1024];
+            while !buf.windows(4).any(|w| w == b"\r\n\r\n".as_slice()) {
+                match sock.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                }
+            }
+            let body = r#"{"models":[{"name":"models/gemini-2.5-pro","supportedGenerationMethods":["generateContent"]},{"name":"models/text-embedding-004","supportedGenerationMethods":["embedContent"]}]}"#;
+            write!(
+                sock,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+            String::from_utf8_lossy(&buf).to_string()
+        });
+
+        let global = Global { proxy: Some(Switch::Off), ..Default::default() };
+        let models = fetch_models(&format!("http://{addr}"), ApiFormat::GeminiNative, Auth::Bearer, "test-key", &global).unwrap();
+        assert_eq!(models, vec!["gemini-2.5-pro"]);
+
+        let req = server.join().unwrap().to_lowercase();
+        assert!(req.starts_with("get /v1beta/models?pagesize=1000 "), "{req}");
+        assert!(req.contains("\r\nx-goog-api-key: test-key\r\n"), "{req}");
     }
 }
 

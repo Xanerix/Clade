@@ -338,23 +338,30 @@ fn apply_launch_and_cleanup() {
     assert!(envs.contains(&("ANTHROPIC_API_KEY".into(), Some("sk-test".into()))));
     assert!(envs.contains(&("ANTHROPIC_AUTH_TOKEN".into(), None)));
 
-    // 代理开关：跟随默认不动，不走删掉，走就把环境里缺的补成系统代理
+    // 代理开关：跟随默认（环境优先，缺时按系统代理/PAC 补）、不走删掉、走（支持自定义地址或系统代理）
     let proxy_envs = |store: &Store| {
         core::save(store).unwrap();
         let envs = envs_of(&core::command(name, &cwd, &["--continue".into()]).unwrap());
         core::PROXY_ENV.map(|k| envs.iter().find(|(e, _)| e.eq_ignore_ascii_case(k)).map(|(_, v)| v.clone()))
     };
+    let expected_fallback = |global: &core::Global| {
+        let fb = core::child_proxy_fallback(global, &store.cards[0].base_url);
+        core::PROXY_ENV.map(|k| match (&fb, std::env::var(k).ok().filter(|v| !v.trim().is_empty())) {
+            (Some(p), None) => Some(Some(p.clone())),
+            _ => None,
+        })
+    };
     store.global.proxy = None;
-    assert_eq!(proxy_envs(&store), [None, None]);
+    store.global.proxy_url.clear();
+    assert_eq!(proxy_envs(&store), expected_fallback(&store.global));
     store.global.proxy = Some(Switch::Off);
     assert_eq!(proxy_envs(&store), [Some(None), Some(None)]);
     store.global.proxy = Some(Switch::On);
-    let want = core::PROXY_ENV.map(|k| match (core::system_proxy(), std::env::var(k).ok().filter(|v| !v.trim().is_empty())) {
-        (Some(sys), None) => Some(Some(sys)),
-        _ => None,
-    });
-    assert_eq!(proxy_envs(&store), want);
+    assert_eq!(proxy_envs(&store), expected_fallback(&store.global));
+    store.global.proxy_url = "http://127.0.0.1:9999".into();
+    assert_eq!(proxy_envs(&store), expected_fallback(&store.global));
     store.global.proxy = None;
+    store.global.proxy_url.clear();
     core::save(&store).unwrap();
 
     // 恢复会话时不传 --session-id，用户自己给的 --session-id 直接用
@@ -626,7 +633,7 @@ fn path_contains() {
 fn parse_proxy_server() {
     let p = |s| core::parse_proxy_server(s);
     assert_eq!(p("127.0.0.1:7890").as_deref(), Some("http://127.0.0.1:7890"));
-    assert_eq!(p(" socks5://127.0.0.1:1080 ").as_deref(), Some("socks5://127.0.0.1:1080"));
+    assert_eq!(p(" socks5://127.0.0.1:1080 "), None);
     assert_eq!(p("http=a:1;https=b:2;socks=c:3").as_deref(), Some("http://b:2"));
     assert_eq!(p("http=a:1;socks=c:3").as_deref(), Some("http://a:1"));
     assert_eq!(p("socks=c:3"), None);

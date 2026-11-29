@@ -25,6 +25,7 @@ export type Global = {
   shared: Shared;
   switches: Switches;
   proxy: Switch | null;
+  proxyUrl?: string;
   classifierPrompt: string;
   systemPromptPolicy?: PromptPolicy | null;
   preserveMemoryPrompt: boolean;
@@ -191,3 +192,4 @@ export const blankProfile = (): Profile => ({
 
 export type UsageWindow = { label: string; percent: number; resetsAt: string };
 export type Usage = { windows: UsageWindow[]; fetchedAtMs: number; credentialExpiresAt: string };
+

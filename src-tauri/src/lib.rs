@@ -6,7 +6,7 @@ pub mod gateway;
 pub mod oauth;
 pub mod openai_oauth;
 
-use core::{Auth, AuthStatus, Card, CardKind, DirCheck, Global, GlobalPolicyState, Library, Profile, Switch, SwitchDef, Usage};
+use core::{ApiFormat, Auth, AuthStatus, Card, CardKind, DirCheck, Global, GlobalPolicyState, Library, Profile, Switch, SwitchDef, Usage};
 use openai_oauth::DeviceFlowStart;
 use serde::Serialize;
 use std::{
@@ -51,7 +51,7 @@ struct State {
     /// 环境里存在、启动时会被清除的冲突变量名
     conflict_env: Vec<&'static str>,
     switches: SwitchDefs,
-    /// 注册表里的系统代理地址（不看 ProxyEnable）
+    /// Windows 当前生效的系统代理状态（静态代理 / PAC / WPAD），未启用时为 None
     system_proxy: Option<String>,
     /// 推荐的精简 auto 模式分类器提示词模板
     default_classifier_prompt: &'static str,
@@ -92,7 +92,9 @@ fn get_state() -> Res<State> {
 }
 
 #[tauri::command]
-fn save_global(global: Global) -> Res<()> {
+fn save_global(mut global: Global) -> Res<()> {
+    global.proxy_url = core::parse_custom_proxy_url(&global.proxy_url).map_err(err)?;
+    core::validate_global(&global).map_err(err)?;
     let mut store = core::load().map_err(err)?;
     store.global = global;
     core::save(&store).map_err(err)
@@ -133,7 +135,7 @@ async fn delete_card(id: String) -> Res<()> {
 
 /// key 为空时用 card_id 已保存的 key；OpenAI / Antigravity 登录卡走各自订阅模型接口。
 #[tauri::command]
-async fn fetch_models(base_url: String, auth: Auth, key: String, card_id: String) -> Res<Vec<String>> {
+async fn fetch_models(base_url: String, protocol: ApiFormat, auth: Auth, key: String, card_id: String) -> Res<Vec<String>> {
     let store = core::load().map_err(err)?;
     if let Some(c) = store.cards.iter().find(|c| c.id == card_id) {
         match c.kind {
@@ -147,7 +149,8 @@ async fn fetch_models(base_url: String, auth: Auth, key: String, card_id: String
     } else {
         key.trim().to_string()
     };
-    tauri::async_runtime::spawn_blocking(move || core::fetch_models(&base_url, auth, &key))
+    let global = store.global;
+    tauri::async_runtime::spawn_blocking(move || core::fetch_models(&base_url, protocol, auth, &key, &global))
         .await
         .map_err(|e| e.to_string())?
         .map_err(err)
@@ -191,15 +194,15 @@ async fn card_login(id: String) -> Res<AuthStatus> {
     let claude_q = ps_quote(&claude.to_string_lossy());
     let mut clear: Vec<String> = core::CONFLICT_ENV.iter().map(|k| format!("Remove-Item Env:{k} -ErrorAction Ignore")).collect();
     // 代理开关和 core::apply_proxy 一样处理；pwsh 配置文件里设的代理变量在这之前已经生效
-    match core::load().map_err(err)?.global.proxy {
+    let global = core::load().map_err(err)?.global;
+    match global.proxy {
         Some(Switch::Off) => clear.extend(core::PROXY_ENV.map(|k| format!("Remove-Item Env:{k} -ErrorAction Ignore"))),
-        Some(Switch::On) => {
-            if let Some(p) = core::system_proxy() {
+        None | Some(Switch::On) => {
+            if let Some(p) = core::child_proxy_fallback(&global, core::DEFAULT_PROXY_PROBE_URL) {
                 let p = ps_quote(&p);
                 clear.extend(core::PROXY_ENV.map(|k| format!("if (-not $env:{k}) {{ $env:{k}={p} }}")));
             }
         }
-        None => {}
     }
     let script = format!(
         "{}; $env:CLAUDE_CONFIG_DIR={d}; $env:CLAUDE_SECURESTORAGE_CONFIG_DIR={d}; & {claude_q} auth login --claudeai; if ($LASTEXITCODE) {{ Read-Host '登录没有成功，按回车关闭窗口' }}",

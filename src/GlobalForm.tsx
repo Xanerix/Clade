@@ -26,7 +26,7 @@ import {
   SlidersIcon,
   WrenchIcon,
 } from "./icons";
-import { PromptPolicyControl, SettingRow, SwitchGroups, ToggleSwitch, TriState } from "./ui";
+import { CollapseBox, PromptPolicyControl, SettingRow, SwitchGroups, ToggleSwitch, TriState } from "./ui";
 
 type Props = {
   state: State;
@@ -317,16 +317,31 @@ export default function GlobalForm({ state, focusTarget, skipEnter = false, getV
               <div className="set-card">
                 <SettingRow
                   itemId="proxy:policy"
-                  title="走系统代理"
+                  title="代理模式"
                   tipCode="HTTP_PROXY / HTTPS_PROXY"
-                  tip="「走」：补成注册表 ProxyServer 地址；「不走」：清除代理变量；「跟随默认」：保留终端原样。对会话、网关、额度查询与 OAuth 登录生效。"
+                  tip="「跟随默认」：优先用环境里的代理变量，没有时严格跟随 Windows 系统代理（含 PAC / WPAD）；「走」：使用下方自定义地址或系统代理；「不走」：强制直连。对会话、网关、额度查询、拉取模型与 OAuth 登录生效。"
+                  expanded={form.proxy === "on"}
                   control={<TriState value={form.proxy} onChange={(v) => setForm({ ...form, proxy: v })} labels={["走", "不走"]} />}
-                />
+                >
+                  <CollapseBox open={form.proxy === "on"}>
+                    {form.proxy === "on" && (
+                      <div className="field" data-setting-id="proxy:url">
+                        <input
+                          className="mono"
+                          value={form.proxyUrl ?? ""}
+                          onChange={(e) => setForm({ ...form, proxyUrl: e.target.value })}
+                          placeholder="留空则使用系统代理，或填 http://127.0.0.1:7890"
+                        />
+                        <span className="set-sub">仅支持 http:// 或 https://（不支持 socks5://）；终端里已有不同代理时启动前会提示确认</span>
+                      </div>
+                    )}
+                  </CollapseBox>
+                </SettingRow>
                 <SettingRow
                   itemId="proxy:current"
                   title="当前系统代理"
-                  tip="读取自 HKCU\\...\\Internet Settings\\ProxyServer（不看 ProxyEnable，不支持 PAC）"
-                  control={<span className="set-code">{state.systemProxy ?? "注册表未配置"}</span>}
+                  tip="通过 Windows WinHTTP 读取当前生效的系统代理（静态代理 / PAC / WPAD）"
+                  control={<span className="set-code">{state.systemProxy ?? "未启用（直连）"}</span>}
                 />
               </div>
             </motion.div>
