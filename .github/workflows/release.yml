@@ -63,7 +63,7 @@ jobs:
         run: bun install --frozen-lockfile
 
       - name: Build Tauri installers
-        run: bun run tauri build
+        run: bun run build:release
 
       - name: Package portable zip & collect artifacts
         shell: pwsh

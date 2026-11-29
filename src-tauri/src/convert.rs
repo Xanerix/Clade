@@ -2637,6 +2637,48 @@ pub fn openai_responses_sse_to_anthropic_sse_with_web_search<E: std::fmt::Displa
 
 const GEMINI_SYNTH_ID_PREFIX: &str = "gemini_synth_";
 const GEMINI_SKIP_THOUGHT_SIGNATURE: &str = "skip_thought_signature_validator";
+/// 仅对 Gemini / Antigravity 响应产出的 thoughtSignature 加专属前缀封装后写入 Anthropic `thinking.signature`，
+/// 回传时仅识别并剥离该前缀还原，防止跨卡切换（Claude ↔ Gemini）把 Anthropic 原生签名错发给 Gemini 触发 400。
+const GEMINI_THOUGHT_SIG_PREFIX: &str = "clade_gemini_sig:";
+
+fn encode_gemini_thought_signature(raw: &str) -> String {
+    if raw.starts_with(GEMINI_THOUGHT_SIG_PREFIX) {
+        raw.to_string()
+    } else {
+        format!("{GEMINI_THOUGHT_SIG_PREFIX}{raw}")
+    }
+}
+
+fn decode_gemini_thought_signature(sig: &str) -> Option<&str> {
+    sig.strip_prefix(GEMINI_THOUGHT_SIG_PREFIX).filter(|s| !s.is_empty())
+}
+
+/// 从单个 Gemini part 中提取非空 `thoughtSignature` / `thought_signature`。
+fn extract_gemini_part_thought_signature(part: &Value) -> Option<&str> {
+    part.get("thoughtSignature")
+        .or_else(|| part.get("thought_signature"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+}
+
+/// 从一组 Gemini parts 中提取本轮有效 `thoughtSignature`：
+/// 优先取首个带签名的 `functionCall` part（符合 Gemini 3/4 并行工具调用规范），
+/// 否则取最后一个带签名的 part（`thought: true` 或普通 `text` 等 part）。
+/// 返回 `(是否来自 functionCall, 原始签名)`。
+fn extract_gemini_parts_thought_signature(parts: &[Value]) -> Option<(bool, &str)> {
+    if let Some(sig) = parts
+        .iter()
+        .filter(|p| p.get("functionCall").is_some())
+        .find_map(extract_gemini_part_thought_signature)
+    {
+        return Some((true, sig));
+    }
+    parts
+        .iter()
+        .rev()
+        .find_map(extract_gemini_part_thought_signature)
+        .map(|sig| (false, sig))
+}
 
 fn synth_gemini_tool_id() -> String {
     format!("{GEMINI_SYNTH_ID_PREFIX}{}", uuid::Uuid::new_v4().simple())
@@ -2789,6 +2831,7 @@ fn coalesce_gemini_tool_result_messages(messages: &[Value]) -> Vec<Value> {
 }
 
 /// 为当前轮次无签名的第一个 functionCall 补上 Gemini 3+ 的 skip_thought_signature_validator 占位符。
+/// 对齐原版 agy（`ccpa.BuildRequest`）：仅当该 model turn 所有 functionCall 都无签名时，才给首个 functionCall 补占位符。
 fn fill_gemini_skip_thought_signatures(contents: &mut [Value]) {
     let turn_start = contents
         .iter()
@@ -2804,20 +2847,47 @@ fn fill_gemini_skip_thought_signatures(contents: &mut [Value]) {
         if content.get("role").and_then(Value::as_str) != Some("model") {
             continue;
         }
-        if let Some(first_call) = content
-            .get_mut("parts")
-            .and_then(Value::as_array_mut)
-            .and_then(|ps| ps.iter_mut().find(|p| p.get("functionCall").is_some()))
-        {
-            let has_sig = first_call
-                .get("thoughtSignature")
-                .or_else(|| first_call.get("thought_signature"))
-                .and_then(Value::as_str)
-                .is_some_and(|s| !s.is_empty());
-            if !has_sig {
-                first_call["thoughtSignature"] = json!(GEMINI_SKIP_THOUGHT_SIGNATURE);
-            }
+        let Some(parts) = content.get_mut("parts").and_then(Value::as_array_mut) else {
+            continue;
+        };
+        let any_fc_has_sig = parts
+            .iter()
+            .filter(|p| p.get("functionCall").is_some())
+            .any(|p| extract_gemini_part_thought_signature(p).is_some());
+        if any_fc_has_sig {
+            continue;
         }
+        if let Some(first_call) = parts.iter_mut().find(|p| p.get("functionCall").is_some()) {
+            first_call["thoughtSignature"] = json!(GEMINI_SKIP_THOUGHT_SIGNATURE);
+        }
+    }
+}
+
+/// 将本网关透传的 Gemini `thoughtSignature` 挂到 model turn 的目标 part 上。
+/// 含 `functionCall` 时挂在首个无签名的 `functionCall` part（满足 Gemini 3/4 工具调用签名校验，且兼顾并行工具调用）；
+/// 无 `functionCall` 时对齐原版 agy（`ccpa.attachMasterMessageThoughtSignature`）：
+/// 1) 首个非 `thought` 的普通 part；2) 否则 `parts[0]`（若尚未带签名）。
+fn attach_gemini_thought_signature(parts: &mut [Value], sig: &str) {
+    if sig.is_empty() || parts.is_empty() {
+        return;
+    }
+    if let Some(first_call) = parts.iter_mut().find(|p| p.get("functionCall").is_some()) {
+        if extract_gemini_part_thought_signature(first_call).is_none() {
+            first_call["thoughtSignature"] = json!(sig);
+        }
+        return;
+    }
+    if let Some(first_non_thought) = parts
+        .iter_mut()
+        .find(|p| p.get("thought").and_then(Value::as_bool) != Some(true))
+    {
+        if extract_gemini_part_thought_signature(first_non_thought).is_none() {
+            first_non_thought["thoughtSignature"] = json!(sig);
+        }
+        return;
+    }
+    if extract_gemini_part_thought_signature(&parts[0]).is_none() {
+        parts[0]["thoughtSignature"] = json!(sig);
     }
 }
 
@@ -2885,6 +2955,8 @@ pub fn anthropic_to_gemini(body: &Value) -> Result<Value> {
             let role = msg.get("role").and_then(Value::as_str).unwrap_or("user");
             let gemini_role = if role == "assistant" { "model" } else { "user" };
             let mut parts = Vec::new();
+            let mut gemini_thought_sig: Option<String> = None;
+            let mut gemini_thought_texts: Vec<String> = Vec::new();
 
             match msg.get("content") {
                 Some(Value::String(text)) => {
@@ -2943,7 +3015,23 @@ pub fn anthropic_to_gemini(body: &Value) -> Result<Value> {
                                     }
                                 }
                             }
-                            "thinking" | "redacted_thinking" | "server_tool_use" => {}
+                            "thinking" => {
+                                if gemini_role == "model" {
+                                    if let Some(raw_sig) = block
+                                        .get("signature")
+                                        .and_then(Value::as_str)
+                                        .and_then(decode_gemini_thought_signature)
+                                    {
+                                        gemini_thought_sig = Some(raw_sig.to_string());
+                                    }
+                                    if let Some(text) = block.get("thinking").and_then(Value::as_str)
+                                        && !text.trim().is_empty()
+                                    {
+                                        gemini_thought_texts.push(text.to_string());
+                                    }
+                                }
+                            }
+                            "redacted_thinking" | "server_tool_use" => {}
                             "web_search_tool_result" => {
                                 let summary = summarize_web_search_result_block(block);
                                 if !summary.is_empty() {
@@ -2955,6 +3043,18 @@ pub fn anthropic_to_gemini(body: &Value) -> Result<Value> {
                     }
                 }
                 _ => {}
+            }
+
+            // 对齐原版 agy（`ccpa.BuildRequest`）：仅当本条 model 消息携带真实 Gemini thoughtSignature 时，
+            // 将非空 thinking 摘要还原为 `{ "text": ..., "thought": true }` 置于 parts 头部，再挂载签名。
+            if gemini_role == "model"
+                && let Some(sig) = gemini_thought_sig
+            {
+                if !gemini_thought_texts.is_empty() {
+                    let thought_text = gemini_thought_texts.join("\n");
+                    parts.insert(0, json!({ "text": thought_text, "thought": true }));
+                }
+                attach_gemini_thought_signature(&mut parts, &sig);
             }
 
             if parts.is_empty() {
@@ -3142,20 +3242,17 @@ pub fn gemini_to_anthropic_with_web_search(body: &Value, web_search_name: Option
     }
 
     if let Some(parts) = candidate.pointer("/content/parts").and_then(Value::as_array) {
+        let mut thinking_indices: Vec<usize> = Vec::new();
         for part in parts {
             if part.get("thought").and_then(Value::as_bool) == Some(true) {
                 if let Some(text) = part.get("text").and_then(Value::as_str)
                     && !text.is_empty()
                 {
                     let mut blk = json!({"type": "thinking", "thinking": text});
-                    if let Some(sig) = part
-                        .get("thoughtSignature")
-                        .or_else(|| part.get("thought_signature"))
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.is_empty())
-                    {
-                        blk["signature"] = json!(sig);
+                    if let Some(sig) = extract_gemini_part_thought_signature(part) {
+                        blk["signature"] = json!(encode_gemini_thought_signature(sig));
                     }
+                    thinking_indices.push(content.len());
                     content.push(blk);
                 }
                 continue;
@@ -3185,6 +3282,14 @@ pub fn gemini_to_anthropic_with_web_search(body: &Value, web_search_name: Option
                     "name": name,
                     "input": args,
                 }));
+            }
+        }
+        if let Some((_, turn_sig)) = extract_gemini_parts_thought_signature(parts) {
+            let encoded = encode_gemini_thought_signature(turn_sig);
+            if let Some(&last_thinking_idx) = thinking_indices.last() {
+                content[last_thinking_idx]["signature"] = json!(encoded);
+            } else {
+                content.insert(0, json!({"type": "thinking", "thinking": "", "signature": encoded}));
             }
         }
     }
@@ -3217,6 +3322,7 @@ pub fn collect_gemini_sse_to_anthropic_with_web_search(bytes: &[u8], web_search_
     let mut model = String::new();
     let mut acc_thinking = String::new();
     let mut thinking_sig = String::new();
+    let mut captured_fc_sig = false;
     let mut acc_text = String::new();
     let mut tools: Vec<Value> = Vec::new();
     let mut grounding_queries: Vec<String> = Vec::new();
@@ -3257,6 +3363,14 @@ pub fn collect_gemini_sse_to_anthropic_with_web_search(bytes: &[u8], web_search_
         if let Some(cand) = chunk.get("candidates").and_then(Value::as_array).and_then(|c| c.first()) {
             extract_gemini_grounding(cand, &mut grounding_queries, &mut grounding_results);
             if let Some(parts) = cand.pointer("/content/parts").and_then(Value::as_array) {
+                if let Some((from_fc, sig)) = extract_gemini_parts_thought_signature(parts)
+                    && !captured_fc_sig
+                {
+                    thinking_sig = sig.to_string();
+                    if from_fc {
+                        captured_fc_sig = true;
+                    }
+                }
                 for p in parts {
                     if p.get("thought").and_then(Value::as_bool) == Some(true) {
                         if let Some(t) = p.get("text").and_then(Value::as_str)
@@ -3267,14 +3381,6 @@ pub fn collect_gemini_sse_to_anthropic_with_web_search(bytes: &[u8], web_search_
                             } else {
                                 acc_thinking.push_str(t);
                             }
-                        }
-                        if let Some(sig) = p
-                            .get("thoughtSignature")
-                            .or_else(|| p.get("thought_signature"))
-                            .and_then(Value::as_str)
-                            .filter(|s| !s.is_empty())
-                        {
-                            thinking_sig = sig.to_string();
                         }
                         continue;
                     }
@@ -3306,10 +3412,10 @@ pub fn collect_gemini_sse_to_anthropic_with_web_search(bytes: &[u8], web_search_
     }
 
     let mut content = Vec::new();
-    if !acc_thinking.is_empty() {
+    if !acc_thinking.is_empty() || !thinking_sig.is_empty() {
         let mut blk = json!({ "type": "thinking", "thinking": acc_thinking });
         if !thinking_sig.is_empty() {
-            blk["signature"] = json!(thinking_sig);
+            blk["signature"] = json!(encode_gemini_thought_signature(&thinking_sig));
         }
         content.push(blk);
     }
@@ -3366,6 +3472,12 @@ pub struct GeminiSseConverter {
     active_block: Option<GeminiActiveBlock>,
     accumulated_thinking: String,
     accumulated_text: String,
+    /// 待写入 `thinking` 块的原始 Gemini `thoughtSignature`（关闭 thinking 块或收尾时发一次 `signature_delta`）。
+    pending_thought_sig: Option<String>,
+    /// 最近已发送的原始 `thoughtSignature`，防止跨 chunk 重复发相同签名。
+    emitted_thought_sig: Option<String>,
+    /// 已从 `functionCall` part 捕获到首个签名后，不再被后续并行调用或非 tool part 覆盖。
+    captured_fc_thought_sig: bool,
     tool_calls: Vec<GeminiToolSnap>,
     grounding_queries: Vec<String>,
     grounding_results: Vec<Value>,
@@ -3398,6 +3510,9 @@ impl GeminiSseConverter {
             active_block: None,
             accumulated_thinking: String::new(),
             accumulated_text: String::new(),
+            pending_thought_sig: None,
+            emitted_thought_sig: None,
+            captured_fc_thought_sig: false,
             tool_calls: Vec::new(),
             grounding_queries: Vec::new(),
             grounding_results: Vec::new(),
@@ -3559,21 +3674,15 @@ impl GeminiSseConverter {
             return;
         };
 
-        // 1. 提取思考内容（thought: true）→ Anthropic thinking / thinking_delta
+        // 1. 提取思考内容（thought: true）与所有 part 上的 thoughtSignature
         let thought_text: String = parts
             .iter()
             .filter(|p| p.get("thought").and_then(Value::as_bool) == Some(true))
             .filter_map(|p| p.get("text").and_then(Value::as_str))
             .collect();
-        let thought_sig: Option<&str> = parts
-            .iter()
-            .filter(|p| p.get("thought").and_then(Value::as_bool) == Some(true))
-            .find_map(|p| {
-                p.get("thoughtSignature")
-                    .or_else(|| p.get("thought_signature"))
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-            });
+        if let Some((from_fc, sig)) = extract_gemini_parts_thought_signature(parts) {
+            self.record_thought_signature(sig, from_fc);
+        }
         if !thought_text.is_empty() {
             let is_cumulative =
                 !self.accumulated_thinking.is_empty() && thought_text.starts_with(&self.accumulated_thinking);
@@ -3598,18 +3707,6 @@ impl GeminiSseConverter {
                     self.accumulated_thinking.push_str(delta);
                 }
             }
-        }
-        if let Some(sig) = thought_sig
-            && let Some(GeminiActiveBlock::Thinking(idx)) = self.active_block
-        {
-            out.push(format_sse(
-                "content_block_delta",
-                &json!({
-                    "type": "content_block_delta",
-                    "index": idx,
-                    "delta": { "type": "signature_delta", "signature": sig }
-                }),
-            ));
         }
 
         // 2. 提取可见文本（跳过 thought: true）→ Anthropic text / text_delta
@@ -3708,10 +3805,46 @@ impl GeminiSseConverter {
         ));
     }
 
+    fn record_thought_signature(&mut self, sig: &str, from_fc: bool) {
+        if sig.is_empty() || self.captured_fc_thought_sig {
+            return;
+        }
+        if from_fc {
+            self.captured_fc_thought_sig = true;
+        }
+        if self.emitted_thought_sig.as_deref() == Some(sig) {
+            return;
+        }
+        self.pending_thought_sig = Some(sig.to_string());
+    }
+
+    fn flush_pending_thought_sig(&mut self, out: &mut Vec<String>) {
+        if self.pending_thought_sig.is_none() {
+            return;
+        }
+        self.ensure_thinking_block(out);
+        self.close_active_block(out);
+    }
+
     fn close_active_block(&mut self, out: &mut Vec<String>) {
         if let Some(active) = self.active_block.take() {
             let idx = match active {
-                GeminiActiveBlock::Thinking(i) | GeminiActiveBlock::Text(i) => i,
+                GeminiActiveBlock::Thinking(i) => {
+                    if let Some(sig) = self.pending_thought_sig.take() {
+                        let encoded = encode_gemini_thought_signature(&sig);
+                        out.push(format_sse(
+                            "content_block_delta",
+                            &json!({
+                                "type": "content_block_delta",
+                                "index": i,
+                                "delta": { "type": "signature_delta", "signature": encoded }
+                            }),
+                        ));
+                        self.emitted_thought_sig = Some(sig);
+                    }
+                    i
+                }
+                GeminiActiveBlock::Text(i) => i,
             };
             out.push(format_sse(
                 "content_block_stop",
@@ -3743,7 +3876,11 @@ impl GeminiSseConverter {
         if let Some(GeminiActiveBlock::Text(i)) = self.active_block {
             return i;
         }
-        self.close_active_block(out);
+        if self.active_block.is_none() && self.pending_thought_sig.is_some() {
+            self.flush_pending_thought_sig(out);
+        } else {
+            self.close_active_block(out);
+        }
         let i = self.next_block_index;
         self.next_block_index += 1;
         self.active_block = Some(GeminiActiveBlock::Text(i));
@@ -3782,6 +3919,13 @@ impl GeminiSseConverter {
         }
 
         self.close_active_block(out);
+        // 仅在尚未发出可见正文（含托管 web_search 缓冲模式）或后续还有 tool_use 块时，
+        // 才补发迟到的 thoughtSignature；纯文本 end_turn 轮次不在 text 块之后追加尾部 thinking 块，
+        // 避免 Claude Code `-p` / SDK 因末尾块不是 text 而将最终回复判为空。
+        let text_already_emitted = self.hosted_web_search_name.is_none() && !self.accumulated_text.is_empty();
+        if !text_already_emitted || !self.tool_calls.is_empty() {
+            self.flush_pending_thought_sig(out);
+        }
 
         let ws_name = self.hosted_web_search_name.as_deref().unwrap_or("web_search");
         let mut ws_count = 0u64;
@@ -5065,5 +5209,394 @@ mod tests {
             map_gemini_usage(Some(&json!({"promptTokenCount": 20, "candidatesTokenCount": 5, "cachedContentTokenCount": 50}))),
             json!({"input_tokens": 0, "output_tokens": 5, "cache_read_input_tokens": 50})
         );
+    }
+
+    /// 辅助：验证 Anthropic SSE 事件序列的 content_block 索引严格递增且 start/delta/stop 配对合法。
+    fn assert_valid_sse_blocks(events: &[(String, Value)]) {
+        let mut expected_next_idx: u64 = 0;
+        let mut open_idx: Option<u64> = None;
+        for (ev, data) in events {
+            match ev.as_str() {
+                "content_block_start" => {
+                    assert!(open_idx.is_none(), "前一个块尚未关闭就开启新块: {data}");
+                    let idx = data["index"].as_u64().expect("content_block_start 缺少 index");
+                    assert_eq!(idx, expected_next_idx, "content_block index 必须严格递增: {data}");
+                    open_idx = Some(idx);
+                    expected_next_idx += 1;
+                }
+                "content_block_delta" => {
+                    let idx = data["index"].as_u64().expect("content_block_delta 缺少 index");
+                    assert_eq!(open_idx, Some(idx), "content_block_delta 的 index 与当前开启块不匹配: {data}");
+                }
+                "content_block_stop" => {
+                    let idx = data["index"].as_u64().expect("content_block_stop 缺少 index");
+                    assert_eq!(open_idx, Some(idx), "content_block_stop 与当前开启块不匹配: {data}");
+                    open_idx = None;
+                }
+                "message_delta" | "message_stop" => {
+                    assert!(open_idx.is_none(), "消息结束时仍有未关闭的块: {open_idx:?}");
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// 辅助：将解析后的 Anthropic SSE 事件重建为 assistant `content` 数组（模拟 Claude Code 落盘）。
+    fn reconstruct_anthropic_content(events: &[(String, Value)]) -> Vec<Value> {
+        let mut blocks: Vec<Value> = Vec::new();
+        for (ev, data) in events {
+            match ev.as_str() {
+                "content_block_start" => {
+                    blocks.push(data["content_block"].clone());
+                }
+                "content_block_delta" => {
+                    let idx = data["index"].as_u64().unwrap() as usize;
+                    let delta = &data["delta"];
+                    match delta["type"].as_str().unwrap_or("") {
+                        "thinking_delta" => {
+                            let cur = blocks[idx]["thinking"].as_str().unwrap_or("").to_string();
+                            blocks[idx]["thinking"] = json!(format!("{cur}{}", delta["thinking"].as_str().unwrap_or("")));
+                        }
+                        "signature_delta" => {
+                            let cur = blocks[idx]["signature"].as_str().unwrap_or("").to_string();
+                            blocks[idx]["signature"] =
+                                json!(format!("{cur}{}", delta["signature"].as_str().unwrap_or("")));
+                        }
+                        "text_delta" => {
+                            let cur = blocks[idx]["text"].as_str().unwrap_or("").to_string();
+                            blocks[idx]["text"] = json!(format!("{cur}{}", delta["text"].as_str().unwrap_or("")));
+                        }
+                        "input_json_delta" => {
+                            if let Ok(parsed) = serde_json::from_str::<Value>(delta["partial_json"].as_str().unwrap_or("{}")) {
+                                blocks[idx]["input"] = parsed;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+        }
+        blocks
+    }
+
+    #[test]
+    fn gemini_sse_thought_signature_on_function_call_only() {
+        // 无 thought: true 文本、未触发 start_early_thinking，签名仅挂在 functionCall part 上
+        let sse = concat!(
+            "data: {\"response\":{\"responseId\":\"g-sig-1\",\"modelVersion\":\"gemini-4-neon\",\"candidates\":[{\"content\":{\"parts\":[{\"functionCall\":{\"id\":\"fc_read_1\",\"name\":\"Read\",\"args\":{\"file_path\":\"tauri.conf.json\"}},\"thoughtSignature\":\"RAW_SIG_FC_ONLY\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":30,\"candidatesTokenCount\":10}}}\n\n"
+        );
+        let mut conv = GeminiSseConverter::new();
+        let mut raw = String::new();
+        for ev in conv.push_bytes(sse.as_bytes()) {
+            raw.push_str(&ev);
+        }
+        for ev in conv.finish() {
+            raw.push_str(&ev);
+        }
+        let events = parse_sse(&raw);
+        assert_valid_sse_blocks(&events);
+        let names: Vec<&str> = events.iter().map(|(e, _)| e.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "message_start",
+                "content_block_start", // thinking 0
+                "content_block_delta", // signature_delta 0
+                "content_block_stop",  // stop 0
+                "content_block_start", // tool_use 1
+                "content_block_delta", // input_json_delta 1
+                "content_block_stop",  // stop 1
+                "message_delta",
+                "message_stop",
+            ]
+        );
+        assert_eq!(events[1].1["content_block"], json!({"type": "thinking", "thinking": ""}));
+        assert_eq!(
+            events[2].1["delta"],
+            json!({"type": "signature_delta", "signature": "clade_gemini_sig:RAW_SIG_FC_ONLY"})
+        );
+        assert_eq!(events[4].1["content_block"]["type"], "tool_use");
+        assert_eq!(events[4].1["content_block"]["id"], "fc_read_1");
+        assert_eq!(events[7].1["delta"]["stop_reason"], "tool_use");
+    }
+
+    #[test]
+    fn gemini_sse_early_thinking_receives_function_call_thought_signature() {
+        // start_early_thinking 抢先开启空 thinking 块 0，随后上游仅返回带 thoughtSignature 的 functionCall
+        let mut conv = GeminiSseConverter::new();
+        let mut raw = conv.start_early_thinking("gemini-4-neon-high").concat();
+        let sse = "data: {\"response\":{\"responseId\":\"g-sig-2\",\"modelVersion\":\"gemini-4-neon\",\"candidates\":[{\"content\":{\"parts\":[{\"functionCall\":{\"id\":\"fc_early\",\"name\":\"Read\",\"args\":{\"file_path\":\"Cargo.toml\"}},\"thoughtSignature\":\"EARLY_FC_SIG\"}]},\"finishReason\":\"STOP\"}]}}\n\n";
+        for ev in conv.push_bytes(sse.as_bytes()) {
+            raw.push_str(&ev);
+        }
+        for ev in conv.finish() {
+            raw.push_str(&ev);
+        }
+        let events = parse_sse(&raw);
+        assert_valid_sse_blocks(&events);
+        let thinking_starts = events
+            .iter()
+            .filter(|(e, v)| e == "content_block_start" && v.pointer("/content_block/type") == Some(&json!("thinking")))
+            .count();
+        assert_eq!(thinking_starts, 1, "应直接复用抢先开启的 thinking 块，不重复开块");
+        let sig_deltas: Vec<&Value> = events
+            .iter()
+            .filter(|(e, v)| e == "content_block_delta" && v.pointer("/delta/type") == Some(&json!("signature_delta")))
+            .map(|(_, v)| v)
+            .collect();
+        assert_eq!(sig_deltas.len(), 1);
+        assert_eq!(sig_deltas[0]["index"], 0);
+        assert_eq!(sig_deltas[0]["delta"]["signature"], "clade_gemini_sig:EARLY_FC_SIG");
+    }
+
+    #[test]
+    fn gemini_sse_thought_text_and_signature_split_across_chunks() {
+        // 1. 先 thought: true 文本 chunk，后 functionCall chunk 带 thoughtSignature（同一 thinking 块衔接）
+        let sse1 = concat!(
+            "data: {\"response\":{\"responseId\":\"g-sig-3\",\"modelVersion\":\"gemini-4-neon\",\"candidates\":[{\"content\":{\"parts\":[{\"thought\":true,\"text\":\"先检查配置\"}]}}]}}\n\n",
+            "data: {\"response\":{\"candidates\":[{\"content\":{\"parts\":[{\"functionCall\":{\"id\":\"fc_1\",\"name\":\"Read\",\"args\":{\"file_path\":\"a.json\"}},\"thoughtSignature\":\"SPLIT_SIG_1\"},{\"functionCall\":{\"id\":\"fc_2\",\"name\":\"Read\",\"args\":{\"file_path\":\"b.json\"}}}]},\"finishReason\":\"STOP\"}]}}\n\n"
+        );
+        let mut conv1 = GeminiSseConverter::new();
+        let mut raw1 = String::new();
+        for ev in conv1.push_bytes(sse1.as_bytes()) {
+            raw1.push_str(&ev);
+        }
+        for ev in conv1.finish() {
+            raw1.push_str(&ev);
+        }
+        let events1 = parse_sse(&raw1);
+        assert_valid_sse_blocks(&events1);
+        let content1 = reconstruct_anthropic_content(&events1);
+        assert_eq!(content1.len(), 3);
+        assert_eq!(
+            content1[0],
+            json!({"type": "thinking", "thinking": "先检查配置", "signature": "clade_gemini_sig:SPLIT_SIG_1"})
+        );
+        assert_eq!(content1[1]["id"], "fc_1");
+        assert_eq!(content1[2]["id"], "fc_2");
+
+        // 2. 先 thought 文本、再可见 text（关闭了 thinking 0）、最后 functionCall 才带 thoughtSignature（不丢弃签名且不重复发）
+        let sse2 = concat!(
+            "data: {\"response\":{\"responseId\":\"g-sig-4\",\"modelVersion\":\"gemini-4-neon\",\"candidates\":[{\"content\":{\"parts\":[{\"thought\":true,\"text\":\"推理中\"}]}}]}}\n\n",
+            "data: {\"response\":{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"马上读取文件\"}]}}]}}\n\n",
+            "data: {\"response\":{\"candidates\":[{\"content\":{\"parts\":[{\"functionCall\":{\"id\":\"fc_after_text\",\"name\":\"Read\",\"args\":{}},\"thoughtSignature\":\"AFTER_TEXT_SIG\"}]},\"finishReason\":\"STOP\"}]}}\n\n"
+        );
+        let mut conv2 = GeminiSseConverter::new();
+        let mut raw2 = String::new();
+        for ev in conv2.push_bytes(sse2.as_bytes()) {
+            raw2.push_str(&ev);
+        }
+        for ev in conv2.finish() {
+            raw2.push_str(&ev);
+        }
+        let events2 = parse_sse(&raw2);
+        assert_valid_sse_blocks(&events2);
+        let content2 = reconstruct_anthropic_content(&events2);
+        assert_eq!(content2.len(), 4);
+        assert_eq!(content2[0], json!({"type": "thinking", "thinking": "推理中"}));
+        assert_eq!(content2[1], json!({"type": "text", "text": "马上读取文件"}));
+        assert_eq!(
+            content2[2],
+            json!({"type": "thinking", "thinking": "", "signature": "clade_gemini_sig:AFTER_TEXT_SIG"})
+        );
+        assert_eq!(content2[3]["id"], "fc_after_text");
+
+        // 3. 相同签名在 thought 与 functionCall 上重复出现时，不重复发送 signature_delta
+        let sse3 = concat!(
+            "data: {\"response\":{\"candidates\":[{\"content\":{\"parts\":[{\"thought\":true,\"text\":\"想好了\",\"thoughtSignature\":\"DUP_SIG\"}]}}]}}\n\n",
+            "data: {\"response\":{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"执行\"}]}}]}}\n\n",
+            "data: {\"response\":{\"candidates\":[{\"content\":{\"parts\":[{\"functionCall\":{\"id\":\"fc_dup\",\"name\":\"Read\",\"args\":{}},\"thoughtSignature\":\"DUP_SIG\"}]},\"finishReason\":\"STOP\"}]}}\n\n"
+        );
+        let mut conv3 = GeminiSseConverter::new();
+        let mut raw3 = String::new();
+        for ev in conv3.push_bytes(sse3.as_bytes()) {
+            raw3.push_str(&ev);
+        }
+        for ev in conv3.finish() {
+            raw3.push_str(&ev);
+        }
+        let events3 = parse_sse(&raw3);
+        assert_valid_sse_blocks(&events3);
+        let sig_count = events3
+            .iter()
+            .filter(|(e, v)| e == "content_block_delta" && v.pointer("/delta/type") == Some(&json!("signature_delta")))
+            .count();
+        assert_eq!(sig_count, 1, "重复出现的相同 thoughtSignature 不应重复发送");
+
+        // 4. 纯文本 end_turn 轮次：签名在终包 text 之后才到达时，不在 text 块后再追加尾部 thinking 块（避免 -p / SDK 吞输出）
+        let sse4 = concat!(
+            "data: {\"response\":{\"responseId\":\"g-sig-5\",\"modelVersion\":\"gemini-4-neon\",\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"你好\"}]}}]}}\n\n",
+            "data: {\"response\":{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"\",\"thoughtSignature\":\"LATE_TEXT_END_SIG\"}]},\"finishReason\":\"STOP\"}]}}\n\n"
+        );
+        let mut conv4 = GeminiSseConverter::new();
+        let mut raw4 = conv4.start_early_thinking("gemini-4-neon-high").concat();
+        for ev in conv4.push_bytes(sse4.as_bytes()) {
+            raw4.push_str(&ev);
+        }
+        for ev in conv4.finish() {
+            raw4.push_str(&ev);
+        }
+        let events4 = parse_sse(&raw4);
+        assert_valid_sse_blocks(&events4);
+        let content4 = reconstruct_anthropic_content(&events4);
+        assert_eq!(content4.len(), 2);
+        assert_eq!(content4[0]["type"], "thinking");
+        assert_eq!(content4[1], json!({"type": "text", "text": "你好"}));
+    }
+
+    #[test]
+    fn gemini_non_streaming_and_collect_sse_capture_function_call_signature() {
+        // 1. 非流式：仅 functionCall 带 thoughtSignature（无 thought 文本）
+        let non_stream_fc_only = json!({
+            "response": {
+                "responseId": "g-ns-1",
+                "modelVersion": "gemini-4-neon",
+                "candidates": [{
+                    "content": {
+                        "role": "model",
+                        "parts": [
+                            {"functionCall": {"id": "fc_ns_1", "name": "Read", "args": {"path": "a.rs"}}, "thoughtSignature": "NS_SIG_1"}
+                        ]
+                    },
+                    "finishReason": "STOP"
+                }]
+            }
+        });
+        let anth1 = gemini_to_anthropic(&non_stream_fc_only).unwrap();
+        assert_eq!(
+            anth1["content"][0],
+            json!({"type": "thinking", "thinking": "", "signature": "clade_gemini_sig:NS_SIG_1"})
+        );
+        assert_eq!(anth1["content"][1]["type"], "tool_use");
+        assert_eq!(anth1["content"][1]["id"], "fc_ns_1");
+
+        // 2. 非流式：thought 文本无签名，签名挂在 functionCall 上 → 合并到已有 thinking 块
+        let non_stream_with_thought = json!({
+            "responseId": "g-ns-2",
+            "modelVersion": "gemini-4-neon",
+            "candidates": [{
+                "content": {
+                    "role": "model",
+                    "parts": [
+                        {"thought": true, "text": "思考过程"},
+                        {"functionCall": {"id": "fc_ns_2", "name": "Read", "args": {}}, "thoughtSignature": "NS_SIG_2"}
+                    ]
+                },
+                "finishReason": "STOP"
+            }]
+        });
+        let anth2 = gemini_to_anthropic(&non_stream_with_thought).unwrap();
+        assert_eq!(anth2["content"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            anth2["content"][0],
+            json!({"type": "thinking", "thinking": "思考过程", "signature": "clade_gemini_sig:NS_SIG_2"})
+        );
+
+        // 3. collect_gemini_sse_to_anthropic：签名在 functionCall 上且无 thought 文本
+        let sse = "data: {\"response\":{\"responseId\":\"g-col-1\",\"modelVersion\":\"gemini-4-neon\",\"candidates\":[{\"content\":{\"parts\":[{\"functionCall\":{\"id\":\"fc_col_1\",\"name\":\"Read\",\"args\":{\"path\":\"x\"}},\"thoughtSignature\":\"COL_SIG_1\"}]},\"finishReason\":\"STOP\"}]}}\n\n";
+        let collected = collect_gemini_sse_to_anthropic(sse.as_bytes()).unwrap();
+        assert_eq!(
+            collected["content"][0],
+            json!({"type": "thinking", "thinking": "", "signature": "clade_gemini_sig:COL_SIG_1"})
+        );
+        assert_eq!(collected["content"][1]["type"], "tool_use");
+        assert_eq!(collected["content"][1]["id"], "fc_col_1");
+    }
+
+    #[test]
+    fn gemini_thought_signature_round_trip_and_cross_model_isolation() {
+        // 1. 完整流式往返：Gemini SSE（并行双 tool call，仅首个带真实签名）→ Anthropic assistant 消息 → 下轮 anthropic_to_gemini
+        let sse_turn1 = concat!(
+            "data: {\"response\":{\"responseId\":\"g-rt-1\",\"modelVersion\":\"gemini-4-neon\",\"candidates\":[{\"content\":{\"parts\":[{\"thought\":true,\"text\":\"读取两个文件\"}]}}]}}\n\n",
+            "data: {\"response\":{\"candidates\":[{\"content\":{\"parts\":[{\"functionCall\":{\"id\":\"fc_a\",\"name\":\"Read\",\"args\":{\"file_path\":\"a.rs\"}},\"thoughtSignature\":\"REAL_BASE64_SIG_TURN1==\"},{\"functionCall\":{\"id\":\"fc_b\",\"name\":\"Read\",\"args\":{\"file_path\":\"b.rs\"}}}]},\"finishReason\":\"STOP\"}]}}\n\n"
+        );
+        let mut conv = GeminiSseConverter::new();
+        let mut raw = String::new();
+        for ev in conv.push_bytes(sse_turn1.as_bytes()) {
+            raw.push_str(&ev);
+        }
+        for ev in conv.finish() {
+            raw.push_str(&ev);
+        }
+        let assistant_content = reconstruct_anthropic_content(&parse_sse(&raw));
+
+        // 下一轮请求：同时包含纯文本多段轮次带真实签名 + 并行工具调用轮次带真实签名
+        let next_req = json!({
+            "model": "gemini-4-neon-high",
+            "messages": [
+                {"role": "user", "content": "先打个招呼"},
+                {
+                    "role": "assistant",
+                    "content": [
+                        {"type": "thinking", "thinking": "", "signature": "clade_gemini_sig:REAL_TEXT_SIG=="},
+                        {"type": "text", "text": "你好！"},
+                        {"type": "text", "text": "第二段"}
+                    ]
+                },
+                {"role": "user", "content": "读取 a.rs 和 b.rs"},
+                {"role": "assistant", "content": assistant_content},
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "tool_result", "tool_use_id": "fc_a", "content": "a content"},
+                        {"type": "tool_result", "tool_use_id": "fc_b", "content": "b content"}
+                    ]
+                }
+            ]
+        });
+        let gemini_req = anthropic_to_gemini(&next_req).unwrap();
+        let contents = gemini_req["contents"].as_array().unwrap();
+        // 纯文本多段 model turn 对齐 agy：thoughtSignature 挂在首个非 thought 的 text part 上
+        assert_eq!(contents[1]["role"], "model");
+        assert_eq!(contents[1]["parts"][0]["text"], "你好！");
+        assert_eq!(contents[1]["parts"][0]["thoughtSignature"], "REAL_TEXT_SIG==");
+        assert_eq!(contents[1]["parts"][1]["text"], "第二段");
+        assert!(contents[1]["parts"][1].get("thoughtSignature").is_none());
+        // 工具调用 model turn 对齐 agy：有真实签名时将非空 thinking 摘要还原为 thought: true part 置于头部，
+        // 真实签名挂在首个 functionCall，不替换成 skip_thought_signature_validator，且第二个并行调用不重复挂
+        assert_eq!(contents[3]["role"], "model");
+        assert_eq!(contents[3]["parts"][0], json!({"text": "读取两个文件", "thought": true}));
+        assert_eq!(contents[3]["parts"][1]["functionCall"]["id"], "fc_a");
+        assert_eq!(contents[3]["parts"][1]["thoughtSignature"], "REAL_BASE64_SIG_TURN1==");
+        assert_eq!(contents[3]["parts"][2]["functionCall"]["id"], "fc_b");
+        assert!(contents[3]["parts"][2].get("thoughtSignature").is_none());
+
+        // 2. 跨模型安全隔离：Anthropic 原生签名 / 空签名 / 空载荷前缀 绝不透传给 Gemini，也不还原外模型 thinking 文本，
+        // 安全回退为 skip_thought_signature_validator
+        let cross_model_req = json!({
+            "model": "gemini-4-neon-high",
+            "messages": [
+                {"role": "user", "content": "继续排查"},
+                {
+                    "role": "assistant",
+                    "content": [
+                        {"type": "thinking", "thinking": "Claude 推理", "signature": "EqoBCkgIARgCIkD_anthropic_native_sig"},
+                        {"type": "tool_use", "id": "toolu_claude_1", "name": "Read", "input": {"file_path": "x.rs"}}
+                    ]
+                },
+                {
+                    "role": "user",
+                    "content": [{"type": "tool_result", "tool_use_id": "toolu_claude_1", "content": "ok"}]
+                },
+                {
+                    "role": "assistant",
+                    "content": [
+                        {"type": "thinking", "thinking": "", "signature": "clade_gemini_sig:"},
+                        {"type": "tool_use", "id": "toolu_empty_1", "name": "Read", "input": {"file_path": "y.rs"}}
+                    ]
+                },
+                {
+                    "role": "user",
+                    "content": [{"type": "tool_result", "tool_use_id": "toolu_empty_1", "content": "ok"}]
+                }
+            ]
+        });
+        let safe_req = anthropic_to_gemini(&cross_model_req).unwrap();
+        let safe_contents = safe_req["contents"].as_array().unwrap();
+        assert_eq!(safe_contents[1]["parts"].as_array().unwrap().len(), 1);
+        assert_eq!(safe_contents[1]["parts"][0]["thoughtSignature"], "skip_thought_signature_validator");
+        assert_eq!(safe_contents[3]["parts"].as_array().unwrap().len(), 1);
+        assert_eq!(safe_contents[3]["parts"][0]["thoughtSignature"], "skip_thought_signature_validator");
     }
 }

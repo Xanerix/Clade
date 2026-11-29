@@ -8,7 +8,6 @@
     "beforeDevCommand": "bun --bun vite",
     "devUrl": "http://127.0.0.1:1420",
     "beforeBuildCommand": "bun run build",
-    "beforeBundleCommand": "cargo build --manifest-path src-tauri/Cargo.toml --release --bin clade",
     "frontendDist": "../dist"
   },
   "app": {
@@ -29,9 +28,6 @@
   "bundle": {
     "active": true,
     "targets": ["nsis", "msi"],
-    "resources": {
-      "target/release/clade.exe": "clade.exe"
-    },
     "windows": {
       "nsis": {
         "languages": ["SimpChinese", "English"],

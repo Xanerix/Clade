@@ -7,7 +7,9 @@
     "dev": "bun --bun vite",
     "build": "tsc && vite build",
     "preview": "vite preview",
-    "tauri": "tauri"
+    "tauri": "tauri",
+    "build:cli": "cargo build --manifest-path src-tauri/Cargo.toml --release --bin clade",
+    "build:release": "bun run build:cli && bun run tauri build --config src-tauri/tauri.bundle.conf.json"
   },
   "dependencies": {
     "@tauri-apps/api": "^2",
