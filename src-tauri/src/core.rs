@@ -2732,6 +2732,11 @@ pub fn command(name: &str, cwd: &Path, extra: &[String]) -> Result<Command> {
                 log: Some(dir.join("clade-gateway.log")),
                 proxy,
                 classifier_prompt: effective_classifier_prompt(&store.global, p),
+                usage: Some(crate::gateway::UsageContext {
+                    profile: p.name.clone(),
+                    project: cwd.display().to_string(),
+                    db_path: None,
+                }),
             })?;
             cmd.env("ANTHROPIC_BASE_URL", format!("http://127.0.0.1:{port}"));
             cmd.env("ANTHROPIC_AUTH_TOKEN", token);

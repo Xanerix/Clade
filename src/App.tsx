@@ -41,10 +41,11 @@ import ProfileForm from "./ProfileForm";
 import CardForm from "./CardForm";
 import GlobalForm from "./GlobalForm";
 import Launcher from "./Launcher";
+import UsageView from "./UsageView";
 import PageBackdrop from "./PageBackdrop";
 
-type TopView = "launch" | "profiles" | "cards" | "global";
-const TOP_VIEW_INDEX: Record<TopView, number> = { launch: 0, profiles: 1, cards: 2, global: 3 };
+type TopView = "launch" | "profiles" | "cards" | "usage" | "global";
+const TOP_VIEW_INDEX: Record<TopView, number> = { launch: 0, profiles: 1, cards: 2, usage: 3, global: 4 };
 type Theme = "light" | "dark";
 type ToastItem = { id: number; text: string; bad?: boolean };
 
@@ -588,6 +589,7 @@ export default function App() {
                 ["launch", "启动台"],
                 ["profiles", "环境"],
                 ["cards", "模型卡"],
+                ["usage", "用量"],
                 ["global", "设置"],
               ] as [TopView, string][]
             ).map(([id, lbl]) => (
@@ -896,6 +898,19 @@ export default function App() {
                   </motion.div>
                 </div>
               </div>
+            </motion.div>
+          )}
+
+          {view === "usage" && (
+            <motion.div
+              key="view-usage"
+              className="stage-pane"
+              variants={STAGE_CONTAINER_VARIANTS}
+              initial="hidden"
+              animate="show"
+              exit="exit"
+            >
+              <UsageView getViewMotion={getViewMotion} onToast={toast} />
             </motion.div>
           )}
 

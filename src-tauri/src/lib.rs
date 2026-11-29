@@ -5,6 +5,7 @@ pub mod core;
 pub mod gateway;
 pub mod oauth;
 pub mod openai_oauth;
+pub mod usage_store;
 
 use core::{ApiFormat, Auth, AuthStatus, Card, CardKind, DirCheck, Global, GlobalPolicyState, Library, Profile, Switch, SwitchDef, Usage};
 use openai_oauth::DeviceFlowStart;
@@ -414,6 +415,100 @@ fn import_claude() -> Res<Vec<String>> {
     core::import_from_claude().map_err(err)
 }
 
+// ---------- 用量记录与统计 ----------
+
+#[tauri::command]
+async fn sync_usage_sessions() -> Res<usage_store::SyncSummary> {
+    tauri::async_runtime::spawn_blocking(usage_store::sync_all_sessions)
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(err)
+}
+
+#[tauri::command]
+async fn get_usage_dashboard(filter: usage_store::UsageFilter) -> Res<usage_store::UsageDashboard> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let conn = usage_store::open_db()?;
+        usage_store::query_dashboard(&conn, &filter)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(err)
+}
+
+#[tauri::command]
+async fn get_usage_logs(
+    filter: usage_store::UsageFilter,
+    limit: u32,
+    offset: u32,
+) -> Res<usage_store::UsageLogsPage> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let conn = usage_store::open_db()?;
+        usage_store::query_logs(&conn, &filter, limit, offset)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(err)
+}
+
+#[tauri::command]
+async fn list_model_prices() -> Res<Vec<usage_store::ModelPrice>> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let conn = usage_store::open_db()?;
+        usage_store::list_model_prices(&conn)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(err)
+}
+
+#[tauri::command]
+async fn save_model_price(price: usage_store::ModelPrice) -> Res<()> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let conn = usage_store::open_db()?;
+        usage_store::save_model_price(&conn, &price)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(err)
+}
+
+#[tauri::command]
+async fn delete_model_price(model_id: String) -> Res<()> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let conn = usage_store::open_db()?;
+        usage_store::delete_model_price(&conn, &model_id)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(err)
+}
+
+#[tauri::command]
+async fn export_usage_csv(filter: usage_store::UsageFilter, path: String) -> Res<usize> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let conn = usage_store::open_db()?;
+        let csv = usage_store::export_logs_csv(&conn, &filter)?;
+        let rows = csv.lines().count().saturating_sub(1);
+        std::fs::write(&path, csv)?;
+        Ok::<usize, anyhow::Error>(rows)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(err)
+}
+
+#[tauri::command]
+async fn clear_usage_records() -> Res<()> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let conn = usage_store::open_db()?;
+        usage_store::clear_all_usage(&conn)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(err)
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -446,7 +541,15 @@ pub fn run() {
             open_dir,
             open_url,
             add_to_path,
-            import_claude
+            import_claude,
+            sync_usage_sessions,
+            get_usage_dashboard,
+            get_usage_logs,
+            list_model_prices,
+            save_model_price,
+            delete_model_price,
+            export_usage_csv,
+            clear_usage_records
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

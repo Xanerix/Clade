@@ -300,6 +300,7 @@ fn forward() {
         log: Some(log.clone()),
         proxy: Proxy::Env,
         classifier_prompt: None,
+        usage: None,
     })
     .unwrap();
     let base = format!("http://127.0.0.1:{port}");
@@ -378,6 +379,7 @@ fn forward() {
         log: None,
         proxy: Proxy::Env,
         classifier_prompt: None,
+        usage: None,
     })
     .unwrap();
     let r = http.post(format!("http://127.0.0.1:{port2}/v1/messages")).bearer_auth("tok-9f3a").json(&json!({ "model": "cl-claude-c--m" })).send().unwrap();
@@ -415,6 +417,7 @@ fn openai_chat_forward() {
         log: Some(log.clone()),
         proxy: Proxy::Env,
         classifier_prompt: None,
+        usage: None,
     })
     .unwrap();
     let base = format!("http://127.0.0.1:{port}");
@@ -542,6 +545,7 @@ fn openai_responses_forward() {
         log: Some(log.clone()),
         proxy: Proxy::Env,
         classifier_prompt: None,
+        usage: None,
     })
     .unwrap();
     let base = format!("http://127.0.0.1:{port}");
@@ -637,6 +641,7 @@ fn gemini_native_forward() {
         log: Some(log.clone()),
         proxy: Proxy::Env,
         classifier_prompt: None,
+        usage: None,
     })
     .unwrap();
     let base = format!("http://127.0.0.1:{port}");
@@ -722,6 +727,7 @@ fn log_in_use() {
         log: Some(log.clone()),
         proxy: Proxy::Env,
         classifier_prompt: None,
+        usage: None,
     };
     let _p1 = gateway::start(cfg()).unwrap();
     let p2 = gateway::start(cfg()).unwrap();
@@ -747,6 +753,7 @@ fn id_collision() {
         log: None,
         proxy: Proxy::Env,
         classifier_prompt: None,
+        usage: None,
     });
     assert!(r.is_err());
 }
@@ -786,6 +793,7 @@ fn openai_oauth_card_forwards_codex_responses() {
         log: Some(log.clone()),
         proxy: Proxy::Env,
         classifier_prompt: None,
+        usage: None,
     })
     .unwrap();
 
@@ -886,6 +894,7 @@ fn antigravity_card_forwards_code_assist() {
         log: Some(log.clone()),
         proxy: Proxy::Env,
         classifier_prompt: None,
+        usage: None,
     })
     .unwrap();
 
@@ -992,6 +1001,7 @@ fn antigravity_slow_stream_opens_early_thinking() {
         log: None,
         proxy: Proxy::Env,
         classifier_prompt: None,
+        usage: None,
     })
     .unwrap();
 
@@ -1150,6 +1160,7 @@ fn classifier_prompt_rewrite_unit_and_e2e() {
         log: None,
         proxy: Proxy::Env,
         classifier_prompt: Some("CUSTOM MINI CLASSIFIER".into()),
+        usage: None,
     })
     .unwrap();
     let http = reqwest::blocking::Client::builder().no_proxy().build().unwrap();
@@ -1292,6 +1303,7 @@ fn system_prompt_and_reminder_policies() {
         log: None,
         proxy: Proxy::Env,
         classifier_prompt: None,
+        usage: None,
     })
     .unwrap();
     let http = reqwest::blocking::Client::builder().no_proxy().build().unwrap();
@@ -1401,6 +1413,7 @@ fn web_search_e2e_antigravity_and_codex_oauth() {
         log: None,
         proxy: Proxy::Env,
         classifier_prompt: None,
+        usage: None,
     })
     .unwrap();
 
@@ -1510,6 +1523,7 @@ fn live_openai_oauth_e2e() {
         log: None,
         proxy: Proxy::Env,
         classifier_prompt: None,
+        usage: None,
     })
     .unwrap();
 
@@ -1591,3 +1605,100 @@ fn live_openai_oauth_e2e() {
     assert!(tool_sse.contains("\"type\":\"tool_use\""), "{tool_sse}");
     assert!(tool_sse.contains("get_weather"), "{tool_sse}");
 }
+
+#[test]
+fn gateway_records_realtime_usage_to_sqlite() {
+    let seen: Seen = Arc::new(Mutex::new(Vec::new()));
+    let up_port = fake_upstream(seen);
+    let tmp_dir = std::env::temp_dir().join(format!("clade-gw-usage-{}", uuid::Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let db_path = tmp_dir.join("usage.db");
+
+    let card = Card {
+        id: "oa1".into(),
+        name: "OpenAI 测试卡".into(),
+        kind: CardKind::Api,
+        protocol: ApiFormat::OpenAiChat,
+        base_url: format!("http://127.0.0.1:{up_port}/openai"),
+        auth: Auth::Bearer,
+        model_list: vec![CardModel { id: "gpt-4o".into(), context: 128_000 }],
+        strip_system_prompt: None,
+        system_prompt_policy: None,
+        preserve_memory_prompt: None,
+        system_reminder_policy: None,
+    };
+    let pub_model = gateway::model_id("oa1", &card.model_list[0]);
+    let port = gateway::start(Config {
+        routes: vec![Route {
+            card,
+            auth: RouteAuth::ApiKey("sk-test".into()),
+            protocol: ApiFormat::OpenAiChat,
+        }],
+        token: "gw-tok".into(),
+        log: None,
+        proxy: Proxy::Env,
+        classifier_prompt: None,
+        usage: Some(gateway::UsageContext {
+            profile: "dev".into(),
+            project: "C:\\repo\\demo".into(),
+            db_path: Some(db_path.clone()),
+        }),
+    })
+    .unwrap();
+
+    let http = reqwest::blocking::Client::builder().no_proxy().build().unwrap();
+    let url = format!("http://127.0.0.1:{port}/v1/messages");
+
+    // 1. 流式成功请求
+    let r1 = http
+        .post(&url)
+        .bearer_auth("gw-tok")
+        .json(&json!({
+            "model": pub_model,
+            "max_tokens": 64,
+            "stream": true,
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .send()
+        .unwrap();
+    assert_eq!(r1.status(), 200);
+    let _ = r1.text().unwrap();
+
+    // 2. 非流式成功请求
+    let r2 = http
+        .post(&url)
+        .bearer_auth("gw-tok")
+        .json(&json!({
+            "model": pub_model,
+            "max_tokens": 64,
+            "stream": false,
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .send()
+        .unwrap();
+    assert_eq!(r2.status(), 200);
+    let _ = r2.text().unwrap();
+
+    // 等待后台 spawn_blocking 写库完成
+    let mut total = 0u64;
+    for _ in 0..30 {
+        if db_path.exists() {
+            let conn = clade_lib::usage_store::open_db_at(&db_path).unwrap();
+            let dash = clade_lib::usage_store::query_dashboard(&conn, &Default::default()).unwrap();
+            total = dash.overview.total_requests;
+            if total >= 2 {
+                assert!(dash.overview.input_tokens > 0);
+                assert!(dash.overview.output_tokens > 0);
+                assert!(dash.overview.total_cost_usd > 0.0);
+                assert_eq!(dash.by_card.len(), 1);
+                assert_eq!(dash.by_card[0].key, "oa1");
+                assert_eq!(dash.by_profile[0].key, "dev");
+                break;
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert_eq!(total, 2, "网关应实时记录 2 条用量");
+    let _ = std::fs::remove_dir_all(tmp_dir);
+}
+

@@ -196,3 +196,31 @@ export function WrenchIcon(props: IconProps) {
     </svg>
   );
 }
+
+export function RefreshIcon(props: IconProps) {
+  return (
+    <svg {...BASE_PROPS} {...props}>
+      <path d="M16.25 10a6.25 6.25 0 1 1-1.6-4.2" />
+      <path d="M16.25 3.75v2.75h-2.75" />
+    </svg>
+  );
+}
+
+export function DownloadIcon(props: IconProps) {
+  return (
+    <svg {...BASE_PROPS} {...props}>
+      <path d="M10 3.75v8.5" />
+      <path d="M6.75 9.25 10 12.5l3.25-3.25" />
+      <path d="M4 14.25v1.25a1 1 0 0 0 1 1h10a1 1 0 0 0 1-1v-1.25" />
+    </svg>
+  );
+}
+
+export function TagIcon(props: IconProps) {
+  return (
+    <svg {...BASE_PROPS} {...props}>
+      <path d="M3.75 9.6V4.75a1 1 0 0 1 1-1H9.6a1 1 0 0 1 .7.3l6.15 6.15a1 1 0 0 1 0 1.4l-4.85 4.85a1 1 0 0 1-1.4 0L4.05 10.3a1 1 0 0 1-.3-.7Z" />
+      <circle cx="7.25" cy="7.25" r="0.85" fill="currentColor" stroke="none" />
+    </svg>
+  );
+}

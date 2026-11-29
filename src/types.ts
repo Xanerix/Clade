@@ -193,3 +193,118 @@ export const blankProfile = (): Profile => ({
 export type UsageWindow = { label: string; percent: number; resetsAt: string };
 export type Usage = { windows: UsageWindow[]; fetchedAtMs: number; credentialExpiresAt: string };
 
+// ---------- 用量记录与统计 ----------
+
+export type ModelPrice = {
+  modelId: string;
+  displayName: string;
+  inputPerMillion: number;
+  outputPerMillion: number;
+  cacheReadPerMillion: number;
+  cacheCreationPerMillion: number;
+  isCustom: boolean;
+};
+
+export type UsageFilter = {
+  startMs?: number | null;
+  endMs?: number | null;
+  profile?: string | null;
+  cardId?: string | null;
+  model?: string | null;
+  source?: string | null;
+  includeClassifier?: boolean | null;
+  onlyErrors?: boolean | null;
+  search?: string | null;
+};
+
+export type UsageOverview = {
+  totalRequests: number;
+  successRequests: number;
+  errorRequests: number;
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens: number;
+  cacheCreationTokens: number;
+  totalTokens: number;
+  cacheHitRate: number;
+  totalCostUsd: number;
+  avgLatencyMs: number;
+};
+
+export type UsageTrendPoint = {
+  bucket: string;
+  requests: number;
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens: number;
+  cacheCreationTokens: number;
+  totalTokens: number;
+  cacheHitRate: number;
+  costUsd: number;
+};
+
+export type UsageBreakdownRow = {
+  key: string;
+  label: string;
+  requests: number;
+  errorRequests: number;
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens: number;
+  cacheCreationTokens: number;
+  totalTokens: number;
+  cacheHitRate: number;
+  costUsd: number;
+  avgLatencyMs: number;
+  share: number;
+};
+
+export type UsageDashboard = {
+  overview: UsageOverview;
+  granularity: "hour" | "day" | string;
+  trend: UsageTrendPoint[];
+  byModel: UsageBreakdownRow[];
+  byCard: UsageBreakdownRow[];
+  byProfile: UsageBreakdownRow[];
+  byProject: UsageBreakdownRow[];
+  availableProfiles: string[];
+  availableCards: [string, string][];
+  availableModels: string[];
+};
+
+export type UsageLogRow = {
+  id: string;
+  source: string;
+  createdAt: number;
+  profile: string;
+  cardId: string;
+  cardName: string;
+  model: string;
+  protocol: string;
+  project: string;
+  sessionId: string;
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens: number;
+  cacheCreationTokens: number;
+  totalTokens: number;
+  costUsd: number;
+  statusCode: number;
+  latencyMs: number;
+  firstTokenMs: number | null;
+  isStreaming: boolean;
+  isClassifier: boolean;
+  errorMessage: string | null;
+};
+
+export type UsageLogsPage = {
+  total: number;
+  items: UsageLogRow[];
+};
+
+export type SyncSummary = {
+  filesScanned: number;
+  imported: number;
+  skipped: number;
+  errors: string[];
+};

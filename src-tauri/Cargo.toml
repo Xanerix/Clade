@@ -49,6 +49,7 @@ chrono = "0.4"
 bytes = "1"
 futures = "0.3"
 async-stream = "0.3"
+rusqlite = { version = "0.32", features = ["bundled"] }
 
 
 # Read the optimization guideline for more details: https://tauri.app/concept/size/#cargo-configuration

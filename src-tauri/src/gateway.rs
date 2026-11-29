@@ -9,6 +9,7 @@ use crate::core::{
 };
 use crate::oauth;
 use crate::openai_oauth::{self, OpenAiOAuthCreds};
+use crate::usage_store::{self, AnthropicSseUsageTap, RecordInput};
 use anyhow::{bail, Result};
 use axum::{
     body::{to_bytes, Body},
@@ -28,6 +29,15 @@ use std::{
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
+
+/// 用量采集上下文（跟随每次聚合会话传给网关；None 表示关闭写库，如网关单元测试）
+#[derive(Debug, Clone)]
+pub struct UsageContext {
+    pub profile: String,
+    pub project: String,
+    /// 指定数据库路径；None 时使用默认 `~/.clade/usage.db`
+    pub db_path: Option<PathBuf>,
+}
 
 pub enum RouteAuth {
     ApiKey(String),
@@ -60,6 +70,8 @@ pub struct Config {
     pub proxy: Proxy,
     /// 非空时拦截 auto 模式分类器请求，将 ~14 万字符的默认 system 提示词替换为该文本
     pub classifier_prompt: Option<String>,
+    /// 实时用量采集上下文（None 时不写入 usage.db）
+    pub usage: Option<UsageContext>,
 }
 
 pub enum Proxy {
@@ -178,6 +190,7 @@ struct Gateway {
     oauth_client: reqwest::Client,
     /// 非空时替换 auto 模式分类器请求的 system 提示词
     classifier_prompt: Option<String>,
+    usage: Option<UsageContext>,
     log: Option<Mutex<File>>,
 }
 
@@ -211,6 +224,7 @@ impl Gateway {
             client,
             oauth_client,
             classifier_prompt,
+            usage: cfg.usage,
             log,
         })
     }
@@ -323,7 +337,19 @@ async fn forward(gw: Arc<Gateway>, req: Request) -> Response {
         return api_error(StatusCode::NOT_FOUND, "not_found_error", format!("clade 网关：未知模型 {asked}"));
     };
     let route = &gw.routes[*i];
-    v["model"] = Value::String(upstream_model.clone());
+    let card_id = route.card.id.clone();
+    let card_name = if route.card.name.is_empty() {
+        route.card.id.clone()
+    } else {
+        route.card.name.clone()
+    };
+    let proto_label = match route.card.kind {
+        CardKind::OpenAiOAuth => "openai_oauth",
+        CardKind::Antigravity => "antigravity",
+        _ => route.protocol.as_str(),
+    };
+    let upstream_model_owned = upstream_model.clone();
+    v["model"] = Value::String(upstream_model_owned.clone());
     // 先判定并替换 auto 模式分类器提示词（须在主对话 system 改写之前，避免分类器请求被主对话策略覆盖）
     let is_classifier = is_auto_mode_classifier_request(&v);
     if is_classifier {
@@ -345,19 +371,178 @@ async fn forward(gw: Arc<Gateway>, req: Request) -> Response {
         }
     }
 
-    if route.card.kind == CardKind::OpenAiOAuth {
-        return forward_openai_oauth(&gw, route, &parts, path, upstream_model, &v, start).await;
-    }
-    if route.card.kind == CardKind::Antigravity {
-        return forward_antigravity(gw.clone(), *i, &parts, path, upstream_model, &v, start).await;
+    let resp = if route.card.kind == CardKind::OpenAiOAuth {
+        forward_openai_oauth(&gw, route, &parts, path, &upstream_model_owned, &v, start).await
+    } else if route.card.kind == CardKind::Antigravity {
+        forward_antigravity(gw.clone(), *i, &parts, path, &upstream_model_owned, &v, start).await
+    } else {
+        match route.protocol {
+            ApiFormat::Anthropic => forward_anthropic(&gw, route, &parts, path, &upstream_model_owned, &v, start).await,
+            ApiFormat::OpenAiChat => forward_openai_chat(&gw, route, &parts, path, &upstream_model_owned, &v, start).await,
+            ApiFormat::OpenAiResponses => forward_openai_responses(&gw, route, &parts, path, &upstream_model_owned, &v, start).await,
+            ApiFormat::GeminiNative => forward_gemini_native(&gw, route, &parts, path, &upstream_model_owned, &v, start).await,
+        }
+    };
+
+    // 仅对 /v1/messages 记录用量（跳过 count_tokens 等辅助端点）
+    if path == "/v1/messages"
+        && let Some(usage_ctx) = gw.usage.clone()
+    {
+        // Antigravity 卡会根据 effort 动态切换实际模型后缀（如 -xhigh -> -high），记录实际出站模型名
+        let effective_model = if route.card.kind == CardKind::Antigravity {
+            apply_antigravity_effort(&upstream_model_owned, convert::anthropic_effort(&v))
+        } else {
+            upstream_model_owned
+        };
+        return tap_response_usage(
+            resp,
+            usage_ctx,
+            card_id,
+            card_name,
+            effective_model,
+            proto_label.to_string(),
+            is_classifier,
+            start,
+        )
+        .await;
     }
 
-    match route.protocol {
-        ApiFormat::Anthropic => forward_anthropic(&gw, route, &parts, path, upstream_model, &v, start).await,
-        ApiFormat::OpenAiChat => forward_openai_chat(&gw, route, &parts, path, upstream_model, &v, start).await,
-        ApiFormat::OpenAiResponses => forward_openai_responses(&gw, route, &parts, path, upstream_model, &v, start).await,
-        ApiFormat::GeminiNative => forward_gemini_native(&gw, route, &parts, path, upstream_model, &v, start).await,
+    resp
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn tap_response_usage(
+    resp: Response,
+    usage_ctx: UsageContext,
+    card_id: String,
+    card_name: String,
+    model: String,
+    protocol: String,
+    is_classifier: bool,
+    start: Instant,
+) -> Response {
+    let status = resp.status();
+    let status_code = status.as_u16();
+    let created_at = usage_store::now_millis();
+    let is_sse = resp
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| ct.contains("text/event-stream"));
+
+    let (parts, body) = resp.into_parts();
+
+    if is_sse && status.is_success() {
+        let mut inner = body.into_data_stream();
+        let tapped = async_stream::stream! {
+            let mut tap = AnthropicSseUsageTap::default();
+            let mut first_token_ms: Option<u64> = None;
+            let mut stream_err: Option<String> = None;
+            while let Some(item) = inner.next().await {
+                match item {
+                    Ok(chunk) => {
+                        let had_content = tap.saw_content;
+                        tap.push(&chunk);
+                        if !had_content && tap.saw_content && first_token_ms.is_none() {
+                            first_token_ms = Some(start.elapsed().as_millis() as u64);
+                        }
+                        yield Ok::<Bytes, axum::Error>(chunk);
+                    }
+                    Err(e) => {
+                        stream_err = Some(e.to_string());
+                        yield Err(e);
+                        break;
+                    }
+                }
+            }
+            tap.finish();
+            let rec = RecordInput {
+                id: format!("gw:{}", uuid::Uuid::new_v4().simple()),
+                source: "gateway".into(),
+                created_at,
+                profile: usage_ctx.profile,
+                card_id,
+                card_name,
+                model,
+                protocol,
+                project: usage_ctx.project,
+                session_id: String::new(),
+                message_id: tap.message_id,
+                input_tokens: tap.input_tokens,
+                output_tokens: tap.output_tokens,
+                cache_read_tokens: tap.cache_read_tokens,
+                cache_creation_tokens: tap.cache_creation_tokens,
+                cache_creation_1h_tokens: tap.cache_creation_1h_tokens,
+                status_code,
+                latency_ms: start.elapsed().as_millis() as u64,
+                first_token_ms,
+                is_streaming: true,
+                is_classifier,
+                error_message: stream_err,
+            };
+            spawn_record_usage(usage_ctx.db_path, rec);
+        };
+        return Response::from_parts(parts, Body::from_stream(tapped));
     }
+
+    // 非流式或错误响应：收集响应体解析 usage / 错误摘要，再原样返给客户端
+    let bytes = to_bytes(body, usize::MAX).await.unwrap_or_default();
+    let latency_ms = start.elapsed().as_millis() as u64;
+    let parsed_json: Option<Value> = serde_json::from_slice(&bytes).ok();
+    let (message_id, input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens, cache_creation_1h_tokens) =
+        parsed_json
+            .as_ref()
+            .and_then(usage_store::extract_anthropic_json_usage)
+            .unwrap_or_default();
+    let error_message = if !status.is_success() {
+        parsed_json
+            .as_ref()
+            .and_then(|v| v.pointer("/error/message").and_then(Value::as_str))
+            .map(|s| s.chars().take(500).collect())
+            .or_else(|| {
+                let s = String::from_utf8_lossy(&bytes).trim().chars().take(500).collect::<String>();
+                if s.is_empty() { None } else { Some(s) }
+            })
+    } else {
+        None
+    };
+
+    let rec = RecordInput {
+        id: format!("gw:{}", uuid::Uuid::new_v4().simple()),
+        source: "gateway".into(),
+        created_at,
+        profile: usage_ctx.profile,
+        card_id,
+        card_name,
+        model,
+        protocol,
+        project: usage_ctx.project,
+        session_id: String::new(),
+        message_id,
+        input_tokens,
+        output_tokens,
+        cache_read_tokens,
+        cache_creation_tokens,
+        cache_creation_1h_tokens,
+        status_code,
+        latency_ms,
+        first_token_ms: None,
+        is_streaming: false,
+        is_classifier,
+        error_message,
+    };
+    spawn_record_usage(usage_ctx.db_path, rec);
+    Response::from_parts(parts, Body::from(bytes))
+}
+
+fn spawn_record_usage(db_path: Option<PathBuf>, rec: RecordInput) {
+    tokio::task::spawn_blocking(move || {
+        let res = match db_path {
+            Some(p) => usage_store::open_db_at(&p).and_then(|c| usage_store::insert_record(&c, &rec)),
+            None => usage_store::record_gateway_usage(rec),
+        };
+        let _ = res;
+    });
 }
 
 async fn forward_anthropic(

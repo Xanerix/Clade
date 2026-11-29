@@ -2,7 +2,7 @@ import { memo, useEffect, useId, useLayoutEffect, useRef, useState, type RefObje
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { AnimatePresence, usePresence, useReducedMotion } from "motion/react";
 
-export type BackdropView = "launch" | "profiles" | "cards" | "global";
+export type BackdropView = "launch" | "profiles" | "cards" | "usage" | "global";
 
 function useWindowActive(): boolean {
   const [active, setActive] = useState(
