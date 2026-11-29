@@ -46,6 +46,7 @@ jobs:
           if ($LASTEXITCODE -eq 0) {
             throw "Release $env:TAG 已存在，请先更新版本号或删除旧 Release"
           }
+          exit 0
 
       - name: Setup Bun
         uses: oven-sh/setup-bun@v2
