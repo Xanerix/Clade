@@ -31,6 +31,7 @@ export type Global = {
   preserveMemoryPrompt: boolean;
   systemReminderPolicy?: PromptPolicy | null;
   inheritClaudeMd: boolean;
+  skipPermissions: boolean;
 };
 
 export type Auth = "bearer" | "x-api-key";
@@ -74,6 +75,7 @@ export type Profile = {
   inheritSettings: boolean;
   writebackUiPrefs: boolean;
   inheritClaudeMd: boolean | null;
+  skipPermissions: boolean | null;
   claudeMdExcludes: string[];
   disableAutoMode: Switch | null;
   disableBypassMode: Switch | null;
@@ -184,6 +186,7 @@ export const blankProfile = (): Profile => ({
   inheritSettings: true,
   writebackUiPrefs: false,
   inheritClaudeMd: null,
+  skipPermissions: null,
   claudeMdExcludes: [],
   disableAutoMode: null,
   disableBypassMode: null,

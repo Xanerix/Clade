@@ -54,6 +54,12 @@ jobs:
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.27'
+          cache-dependency-path: sidecar/agy-proxy/go.mod
+
       - name: Rust cache
         uses: swatinem/rust-cache@v2
         with:
@@ -83,7 +89,7 @@ jobs:
           $portableStage = Join-Path $env:RUNNER_TEMP "clade-portable"
           Remove-Item -Recurse -Force $portableStage -ErrorAction SilentlyContinue
           New-Item -ItemType Directory -Force -Path $portableStage | Out-Null
-          Copy-Item "src-tauri/target/release/clade-gui.exe", "src-tauri/target/release/clade.exe" -Destination $portableStage
+          Copy-Item "src-tauri/target/release/clade-gui.exe", "src-tauri/target/release/clade.exe", "src-tauri/resources/agy-proxy.exe" -Destination $portableStage
 
           $zipPath = Join-Path $outDir "clade_$($env:VERSION)_x64_portable.zip"
           Compress-Archive -Path "$portableStage/*" -DestinationPath $zipPath -Force

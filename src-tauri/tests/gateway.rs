@@ -41,7 +41,26 @@ fn fake_upstream(seen: Seen) -> u16 {
                             let path = uri.path().to_string();
                             let stream = path.contains("streamGenerateContent");
                             let model = v["model"].as_str().unwrap_or("").to_string();
-                            seen.lock().unwrap().push((path, h, v));
+                            seen.lock().unwrap().push((path.clone(), h, v.clone()));
+                            if path.contains("generateContent") && !path.contains("streamGenerateContent") {
+                                let resp = json!({
+                                    "response": {
+                                        "candidates": [{
+                                            "content": {"parts": [{"text": "最新 Rust 为 1.100.0"}]},
+                                            "groundingMetadata": {
+                                                "webSearchQueries": ["rust latest"],
+                                                "groundingChunks": [{"web": {"title": "rust-lang.org", "uri": "https://example.com/rust"}}]
+                                            }
+                                        }],
+                                        "usageMetadata": {"promptTokenCount": 10, "candidatesTokenCount": 5}
+                                    }
+                                });
+                                return (StatusCode::OK, [("content-type", "application/json")], resp.to_string()).into_response();
+                            }
+                            if model == "agy-tool" {
+                                let sse = "data: {\"response\":{\"responseId\":\"ca-tool\",\"modelVersion\":\"agy-tool\",\"candidates\":[{\"content\":{\"parts\":[{\"functionCall\":{\"name\":\"read_file\",\"args\":{\"Path\":\"a.rs\",\"StartLine\":11,\"EndLine\":15}}}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":30,\"candidatesTokenCount\":8}}}\n\n";
+                                return ([("content-type", "text/event-stream")], sse).into_response();
+                            }
                             if model == "slow-think" {
                                 tokio::time::sleep(std::time::Duration::from_millis(2400)).await;
                                 let sse = concat!(
@@ -59,11 +78,28 @@ fn fake_upstream(seen: Seen) -> u16 {
                                 )
                                     .into_response();
                             }
-                            if model == "ws-search" {
-                                let sse = concat!(
-                                    "data: {\"response\":{\"responseId\":\"ca-ws\",\"modelVersion\":\"ws-search\",\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"最新 Rust 为 1.100.0\"}]}}]}}\n\n",
-                                    "data: {\"response\":{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"\"}]},\"finishReason\":\"STOP\",\"groundingMetadata\":{\"webSearchQueries\":[\"rust latest\"],\"groundingChunks\":[{\"web\":{\"title\":\"rust-lang.org\",\"uri\":\"https://example.com/rust\"}}]}}],\"usageMetadata\":{\"promptTokenCount\":20,\"candidatesTokenCount\":6}}}\n\n"
-                                );
+                            if model == "ws-mixed" {
+                                let sse = "data: {\"response\":{\"responseId\":\"ca-wsm\",\"modelVersion\":\"ws-mixed\",\"candidates\":[{\"content\":{\"parts\":[{\"functionCall\":{\"name\":\"search_web\",\"args\":{\"query\":\"rust latest\"}}},{\"functionCall\":{\"name\":\"read_file\",\"args\":{\"Path\":\"a.rs\"}}}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":20,\"candidatesTokenCount\":6}}}\n\n";
+                                return ([("content-type", "text/event-stream")], sse).into_response();
+                            }
+                            if model == "ws-search" || model == "gemini-4-ws-parallel" {
+                                let second = v
+                                    .pointer("/request/contents")
+                                    .and_then(Value::as_array)
+                                    .is_some_and(|cs| {
+                                        cs.iter().any(|c| {
+                                            c.pointer("/parts").and_then(Value::as_array).is_some_and(|ps| {
+                                                ps.iter().any(|p| p.get("functionResponse").is_some())
+                                            })
+                                        })
+                                    });
+                                let sse = if second {
+                                    "data: {\"response\":{\"responseId\":\"ca-ws2\",\"modelVersion\":\"ws-search\",\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"最新 Rust 为 1.100.0\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":30,\"candidatesTokenCount\":8}}}\n\n"
+                                } else if model == "gemini-4-ws-parallel" {
+                                    "data: {\"response\":{\"responseId\":\"ca-wsp\",\"modelVersion\":\"gemini-4-ws-parallel\",\"candidates\":[{\"content\":{\"parts\":[{\"functionCall\":{\"name\":\"search_web\",\"args\":{\"query\":\"rust latest\"}}},{\"functionCall\":{\"name\":\"search_web\",\"args\":{\"query\":\"cargo clippy\"}}}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":20,\"candidatesTokenCount\":6}}}\n\n"
+                                } else {
+                                    "data: {\"response\":{\"responseId\":\"ca-ws\",\"modelVersion\":\"ws-search\",\"candidates\":[{\"content\":{\"parts\":[{\"functionCall\":{\"name\":\"search_web\",\"args\":{\"query\":\"rust latest\"}}}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":20,\"candidatesTokenCount\":6}}}\n\n"
+                                };
                                 return ([("content-type", "text/event-stream")], sse).into_response();
                             }
                             if stream {
@@ -301,6 +337,7 @@ fn forward() {
         proxy: Proxy::Env,
         classifier_prompt: None,
         usage: None,
+        agy_sidecar: false,
     })
     .unwrap();
     let base = format!("http://127.0.0.1:{port}");
@@ -380,6 +417,7 @@ fn forward() {
         proxy: Proxy::Env,
         classifier_prompt: None,
         usage: None,
+        agy_sidecar: false,
     })
     .unwrap();
     let r = http.post(format!("http://127.0.0.1:{port2}/v1/messages")).bearer_auth("tok-9f3a").json(&json!({ "model": "cl-claude-c--m" })).send().unwrap();
@@ -418,6 +456,7 @@ fn openai_chat_forward() {
         proxy: Proxy::Env,
         classifier_prompt: None,
         usage: None,
+        agy_sidecar: false,
     })
     .unwrap();
     let base = format!("http://127.0.0.1:{port}");
@@ -546,6 +585,7 @@ fn openai_responses_forward() {
         proxy: Proxy::Env,
         classifier_prompt: None,
         usage: None,
+        agy_sidecar: false,
     })
     .unwrap();
     let base = format!("http://127.0.0.1:{port}");
@@ -619,6 +659,55 @@ fn openai_responses_forward() {
 }
 
 #[test]
+fn gemini_native_vertex_global_forward() {
+    let seen: Seen = Default::default();
+    let up = fake_upstream(seen.clone());
+    let upstream_base = format!("http://127.0.0.1:{up}/gemini/v1/projects/test-project/locations/global/publishers/google");
+    let mut card = openai_card("vertex-global", upstream_base, &[("gemini-test", 200_000)]);
+    card.protocol = ApiFormat::GeminiNative;
+    let port = gateway::start(Config {
+        routes: vec![Route { card, auth: RouteAuth::ApiKey("test-vertex-key".into()), protocol: ApiFormat::GeminiNative }],
+        token: "tok-vertex-global".into(),
+        log: None,
+        proxy: Proxy::Off,
+        classifier_prompt: None,
+        usage: None,
+        agy_sidecar: false,
+    })
+    .unwrap();
+    let http = reqwest::blocking::Client::builder().no_proxy().build().unwrap();
+
+    for stream in [false, true] {
+        let response = http
+            .post(format!("http://127.0.0.1:{port}/v1/messages"))
+            .bearer_auth("tok-vertex-global")
+            .json(&json!({
+                "model": "cl-claude-vertex-global--gemini-test",
+                "messages": [{"role": "user", "content": "Hi"}],
+                "stream": stream,
+                "max_tokens": 128
+            }))
+            .send()
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        if stream {
+            let text = response.text().unwrap();
+            assert!(text.contains("event: message_stop"), "{text}");
+        } else {
+            let value: Value = response.json().unwrap();
+            assert_eq!(value["content"][0]["text"], "hello from gemini");
+        }
+        let requests = seen.lock().unwrap();
+        let (path, headers, body) = requests.last().unwrap();
+        let action = if stream { "streamGenerateContent" } else { "generateContent" };
+        assert_eq!(path, &format!("/gemini/v1/projects/test-project/locations/global/publishers/google/models/gemini-test:{action}"));
+        assert_eq!(headers["x-goog-api-key"], "test-vertex-key");
+        assert!(headers.get("authorization").is_none());
+        assert_eq!(body["contents"][0]["parts"][0]["text"], "Hi");
+    }
+}
+
+#[test]
 fn gemini_native_forward() {
     unsafe { std::env::set_var("NO_PROXY", "127.0.0.1") };
     assert_eq!(
@@ -642,6 +731,7 @@ fn gemini_native_forward() {
         proxy: Proxy::Env,
         classifier_prompt: None,
         usage: None,
+        agy_sidecar: false,
     })
     .unwrap();
     let base = format!("http://127.0.0.1:{port}");
@@ -728,6 +818,7 @@ fn log_in_use() {
         proxy: Proxy::Env,
         classifier_prompt: None,
         usage: None,
+        agy_sidecar: false,
     };
     let _p1 = gateway::start(cfg()).unwrap();
     let p2 = gateway::start(cfg()).unwrap();
@@ -754,6 +845,7 @@ fn id_collision() {
         proxy: Proxy::Env,
         classifier_prompt: None,
         usage: None,
+        agy_sidecar: false,
     });
     assert!(r.is_err());
 }
@@ -794,6 +886,7 @@ fn openai_oauth_card_forwards_codex_responses() {
         proxy: Proxy::Env,
         classifier_prompt: None,
         usage: None,
+        agy_sidecar: false,
     })
     .unwrap();
 
@@ -871,7 +964,10 @@ fn antigravity_card_forwards_code_assist() {
         protocol: ApiFormat::GeminiNative,
         base_url: format!("http://127.0.0.1:{up}/codeassist"),
         auth: Auth::Bearer,
-        model_list: vec![CardModel { id: "gemini-2.5-pro".into(), context: 1_000_000 }],
+        model_list: vec![
+            CardModel { id: "gemini-2.5-pro".into(), context: 1_000_000 },
+            CardModel { id: "gemini-4-neon-high".into(), context: 1_000_000 },
+        ],
         strip_system_prompt: None,
         ..Default::default()
     };
@@ -895,6 +991,7 @@ fn antigravity_card_forwards_code_assist() {
         proxy: Proxy::Env,
         classifier_prompt: None,
         usage: None,
+        agy_sidecar: false,
     })
     .unwrap();
 
@@ -934,33 +1031,172 @@ fn antigravity_card_forwards_code_assist() {
     let body: Value = r.json().unwrap();
     assert_eq!(body["content"][0]["text"], "来自CodeAssist");
 
+    // 3. Gemini 4 现代模型应下发 128000 与 thinkingLevel
+    let r = http
+        .post(format!("{base}/v1/messages"))
+        .bearer_auth("tok-agy")
+        .json(&json!({
+            "model": "cl-claude-agy-login--gemini-4-neon-high[1m]",
+            "max_tokens": 128,
+            "stream": true,
+            "messages": [{"role": "user", "content": "hi g4"}]
+        }))
+        .send()
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let _ = r.text().unwrap();
+
     let calls = seen.lock().unwrap();
-    assert_eq!(calls.len(), 2);
+    assert_eq!(calls.len(), 3);
     assert_eq!(calls[0].0, "/codeassist/v1internal:streamGenerateContent");
     assert_eq!(calls[1].0, "/codeassist/v1internal:streamGenerateContent");
-    assert_eq!(
-        calls[0].1.get("x-aicode-trajectory-id").unwrap(),
-        calls[1].1.get("x-aicode-trajectory-id").unwrap(),
-        "同一会话应复用稳定的 X-Aicode-Trajectory-Id"
-    );
-    for (_, headers, req_body) in calls.iter() {
+    assert_eq!(calls[2].0, "/codeassist/v1internal:streamGenerateContent");
+    for (idx, (_, headers, req_body)) in calls.iter().enumerate() {
         assert_eq!(headers.get("authorization").unwrap(), "Bearer agy-access-secret");
-        assert!(headers.get("user-agent").unwrap().to_str().unwrap().starts_with("antigravity/cli/"));
-        assert!(headers.get("x-aicode-request-id").is_some());
-        assert_eq!(req_body["model"], "gemini-2.5-pro");
-        assert_eq!(req_body["project"], "proj-abc");
+        let ua = headers.get("user-agent").unwrap().to_str().unwrap();
+        assert!(ua.starts_with("antigravity/cli/"), "{ua}");
+        assert!(ua.contains("(aidev_client; os_type=windows; arch=amd64; cl="), "{ua}");
+        assert!(headers.get("x-aicode-trajectory-id").is_none());
+        assert!(headers.get("x-aicode-request-id").is_none());
+        assert_ne!(
+            headers.get("accept").and_then(|v| v.to_str().ok()),
+            Some("text/event-stream")
+        );
+        assert_eq!(req_body["project"], "aicode-consumers");
         assert_eq!(req_body["userAgent"], "antigravity");
         assert_eq!(req_body["requestType"], "agent");
-        assert!(req_body["requestId"].as_str().unwrap().starts_with("agent-"));
+        let rid = req_body["requestId"].as_str().unwrap();
+        assert!(rid.starts_with("agent/"), "{rid}");
+        assert_eq!(rid.matches('/').count(), 4, "{rid}");
         assert!(req_body["request"]["sessionId"].as_str().unwrap().starts_with('-'));
         assert!(req_body["request"]["contents"].is_array());
-        assert_eq!(req_body["request"]["toolConfig"]["functionCallingConfig"]["mode"], "VALIDATED");
+        assert!(req_body["request"].get("toolConfig").is_none());
+        if idx < 2 {
+            // gemini-2.5-pro：不发 thinkingLevel，maxOutputTokens 沿用请求值（上限 65536）
+            assert_eq!(req_body["model"], "gemini-2.5-pro");
+            let expected_max = if idx == 0 { 128 } else { 64 };
+            assert_eq!(req_body["request"]["generationConfig"]["maxOutputTokens"], expected_max);
+            assert_eq!(req_body["request"]["generationConfig"]["thinkingConfig"]["includeThoughts"], true);
+            assert!(req_body["request"]["generationConfig"]["thinkingConfig"].get("thinkingLevel").is_none());
+        } else {
+            // gemini-4-neon-high：支持 128000 与 thinkingLevel
+            assert_eq!(req_body["model"], "gemini-4-neon-high");
+            assert_eq!(req_body["request"]["generationConfig"]["maxOutputTokens"], 128000);
+            assert_eq!(req_body["request"]["generationConfig"]["thinkingConfig"]["includeThoughts"], true);
+            assert_eq!(req_body["request"]["generationConfig"]["thinkingConfig"]["thinkingLevel"], "HIGH");
+        }
+        assert!(req_body["request"]["labels"]["cascade_id"].is_string());
+        assert!(req_body["request"]["labels"]["trajectory_id"].is_string());
+        assert_eq!(req_body["request"]["labels"]["trajectory_source"], "CORTEX_TRAJECTORY_SOURCE_CLI");
+        let sys = req_body["request"]["systemInstruction"]["parts"][0]["text"].as_str().unwrap();
+        assert!(sys.contains("You are Antigravity"), "{sys}");
+        assert!(sys.contains("<tool_scope>"), "{sys}");
+        assert!(sys.contains("<user_information>"), "{sys}");
+        let contents = req_body["request"]["contents"].as_array().unwrap();
+        assert!(
+            contents[0]["parts"][0]["text"].as_str().unwrap().starts_with("<USER_REQUEST>"),
+            "{:?}",
+            contents[0]
+        );
     }
 
     let text = std::fs::read_to_string(&log).unwrap();
     assert!(text.contains("proto=antigravity"), "{text}");
     assert!(!text.contains("agy-access-secret") && !text.contains("tok-agy"), "日志里不能有 token：{text}");
     let _ = std::fs::remove_file(&log);
+}
+
+#[test]
+fn antigravity_maps_tools_and_history() {
+    let seen: Seen = Default::default();
+    let up = fake_upstream(seen.clone());
+    let acard = Card {
+        id: "agy-tool".into(),
+        name: "Antigravity".into(),
+        kind: CardKind::Antigravity,
+        protocol: ApiFormat::GeminiNative,
+        base_url: format!("http://127.0.0.1:{up}/codeassist"),
+        auth: Auth::Bearer,
+        model_list: vec![CardModel { id: "agy-tool".into(), context: 1_000_000 }],
+        strip_system_prompt: None,
+        ..Default::default()
+    };
+    let creds = AntigravityCreds {
+        access_token: "agy-access-secret".into(),
+        refresh_token: String::new(),
+        email: "dev@gmail.com".into(),
+        project_id: "proj-abc".into(),
+        plan: "AI Pro".into(),
+        expires_at_ms: chrono::Utc::now().timestamp_millis() + 3_600_000,
+        updated_at_ms: chrono::Utc::now().timestamp_millis(),
+    };
+    let port = gateway::start(Config {
+        routes: vec![Route {
+            card: acard,
+            auth: RouteAuth::Antigravity(Arc::new(tokio::sync::Mutex::new(creds))),
+            protocol: ApiFormat::GeminiNative,
+        }],
+        token: "tok-agy".into(),
+        log: None,
+        proxy: Proxy::Env,
+        classifier_prompt: None,
+        usage: None,
+        agy_sidecar: false,
+    })
+    .unwrap();
+    let http = reqwest::blocking::Client::builder().no_proxy().build().unwrap();
+    let r = http
+        .post(format!("http://127.0.0.1:{port}/v1/messages"))
+        .bearer_auth("tok-agy")
+        .json(&json!({
+            "model": "cl-claude-agy-tool--agy-tool",
+            "max_tokens": 128,
+            "stream": true,
+            "tools": [{
+                "name": "Read",
+                "description": "Read a file",
+                "input_schema": {"type": "object", "properties": {"file_path": {"type": "string"}}}
+            }],
+            "messages": [
+                {"role": "user", "content": "read a.rs"},
+                {"role": "assistant", "content": [{"type": "tool_use", "id": "toolu_1", "name": "Read", "input": {"file_path": "a.rs", "offset": 10, "limit": 5}}]},
+                {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": "line 11"}]},
+                {"role": "user", "content": "continue"}
+            ]
+        }))
+        .send()
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let sse = r.text().unwrap();
+    assert!(sse.contains("\"type\":\"tool_use\""), "{sse}");
+    assert!(sse.contains("\"name\":\"Read\""), "{sse}");
+    assert!(sse.contains("\"input_json_delta\""), "{sse}");
+    assert!(sse.contains("file_path"), "{sse}");
+    assert!(sse.contains("a.rs"), "{sse}");
+
+    let calls = seen.lock().unwrap();
+    let body = &calls[0].2;
+    let decls = body["request"]["tools"][0]["functionDeclarations"].as_array().unwrap();
+    assert!(decls.iter().any(|d| d["name"] == "read_file"), "{decls:?}");
+    assert!(decls.iter().all(|d| d["name"] != "Read"), "{decls:?}");
+    let mut saw_fc = false;
+    let mut saw_fr = false;
+    for c in body["request"]["contents"].as_array().unwrap() {
+        for p in c["parts"].as_array().unwrap() {
+            if let Some(fc) = p.get("functionCall") {
+                assert_eq!(fc["name"], "read_file");
+                assert_eq!(fc["args"]["Path"], "a.rs");
+                assert_eq!(fc["args"]["StartLine"], 10);
+                assert_eq!(fc["args"]["EndLine"], 14);
+                saw_fc = true;
+            }
+            if let Some(fr) = p.get("functionResponse") {
+                assert_eq!(fr["name"], "read_file");
+                saw_fr = true;
+            }
+        }
+    }
+    assert!(saw_fc && saw_fr);
 }
 
 #[test]
@@ -1002,6 +1238,7 @@ fn antigravity_slow_stream_opens_early_thinking() {
         proxy: Proxy::Env,
         classifier_prompt: None,
         usage: None,
+        agy_sidecar: false,
     })
     .unwrap();
 
@@ -1161,6 +1398,7 @@ fn classifier_prompt_rewrite_unit_and_e2e() {
         proxy: Proxy::Env,
         classifier_prompt: Some("CUSTOM MINI CLASSIFIER".into()),
         usage: None,
+        agy_sidecar: false,
     })
     .unwrap();
     let http = reqwest::blocking::Client::builder().no_proxy().build().unwrap();
@@ -1304,6 +1542,7 @@ fn system_prompt_and_reminder_policies() {
         proxy: Proxy::Env,
         classifier_prompt: None,
         usage: None,
+        agy_sidecar: false,
     })
     .unwrap();
     let http = reqwest::blocking::Client::builder().no_proxy().build().unwrap();
@@ -1414,13 +1653,14 @@ fn web_search_e2e_antigravity_and_codex_oauth() {
         proxy: Proxy::Env,
         classifier_prompt: None,
         usage: None,
+        agy_sidecar: false,
     })
     .unwrap();
 
     let http = reqwest::blocking::Client::builder().no_proxy().build().unwrap();
     let base = format!("http://127.0.0.1:{port}");
 
-    // 1. Antigravity 流式 WebSearch：发 googleSearch，收回 server_tool_use + web_search_tool_result
+    // 1. Antigravity 流式托管 WebSearch：内部走 search_web 循环，同时返回 server_tool_use + web_search_tool_result 与用量
     let r = http
         .post(format!("{base}/v1/messages"))
         .bearer_auth("tok-ws")
@@ -1439,8 +1679,10 @@ fn web_search_e2e_antigravity_and_codex_oauth() {
     assert!(sse.contains("\"type\":\"server_tool_use\""), "{sse}");
     assert!(sse.contains("\"type\":\"web_search_tool_result\""), "{sse}");
     assert!(sse.contains("https://example.com/rust"), "{sse}");
-    assert!(sse.contains("最新 Rust 为 1.100.0"), "{sse}");
     assert!(sse.contains("\"web_search_requests\":1"), "{sse}");
+    assert!(sse.contains("\"output_tokens\":14"), "应跨轮累加 output_tokens (6+8=14)：{sse}");
+    assert!(sse.contains("最新 Rust 为 1.100.0"), "{sse}");
+    assert!(!sse.contains("\"type\":\"tool_use\""), "{sse}");
 
     // 2. OpenAI Codex OAuth 流式 WebSearch：发 web_search + external_web_access + include，收回结果块
     let r = http
@@ -1464,11 +1706,247 @@ fn web_search_e2e_antigravity_and_codex_oauth() {
     assert!(sse.contains("Rust 1.100.0"), "{sse}");
 
     let calls = seen.lock().unwrap();
-    assert_eq!(calls.len(), 2);
-    assert_eq!(calls[0].2["request"]["tools"], json!([{ "googleSearch": {} }]));
-    assert_eq!(calls[1].2["tools"][0]["type"], "web_search");
-    assert_eq!(calls[1].2["tools"][0]["external_web_access"], true);
-    assert_eq!(calls[1].2["tool_choice"], "required");
+    // Antigravity：第一轮 stream、搜索 generateContent、第二轮 stream；OpenAI：1 次
+    assert_eq!(calls.len(), 4);
+    assert_eq!(calls[0].0, "/codeassist/v1internal:streamGenerateContent");
+    let agy_tools = &calls[0].2["request"]["tools"];
+    assert_eq!(agy_tools[0]["functionDeclarations"][0]["name"], "search_web");
+    assert!(agy_tools[0].get("googleSearch").is_none());
+
+    assert_eq!(calls[1].0, "/codeassist/v1internal:generateContent");
+    assert_eq!(calls[1].2["requestType"], "web_search");
+    assert_eq!(calls[1].2["model"], "gemini-3.5-flash-lite");
+    assert_eq!(
+        calls[1].2["request"]["tools"][0]["googleSearch"]["enhancedContent"]["imageSearch"]["maxResultCount"],
+        5
+    );
+
+    assert_eq!(calls[2].0, "/codeassist/v1internal:streamGenerateContent");
+    let contents = calls[2].2["request"]["contents"].as_array().unwrap();
+    assert!(contents.iter().any(|c| {
+        c.pointer("/parts")
+            .and_then(Value::as_array)
+            .is_some_and(|ps| ps.iter().any(|p| p.get("functionResponse").is_some()))
+    }));
+
+    assert_eq!(calls[3].2["tools"][0]["type"], "web_search");
+    assert_eq!(calls[3].2["tools"][0]["external_web_access"], true);
+    assert_eq!(calls[3].2["tool_choice"], "required");
+}
+
+#[test]
+fn antigravity_parallel_search_web_merges_turn_and_sets_part_signature() {
+    let seen: Seen = Default::default();
+    let up = fake_upstream(seen.clone());
+    let agy_card = Card {
+        id: "agy-wsp".into(),
+        name: "Antigravity Parallel WS".into(),
+        kind: CardKind::Antigravity,
+        protocol: ApiFormat::GeminiNative,
+        base_url: format!("http://127.0.0.1:{up}/codeassist"),
+        auth: Auth::Bearer,
+        model_list: vec![CardModel { id: "gemini-4-ws-parallel".into(), context: 1_000_000 }],
+        ..Default::default()
+    };
+    let agy_creds = AntigravityCreds {
+        access_token: "at-wsp".into(),
+        refresh_token: String::new(),
+        email: "u@gmail.com".into(),
+        project_id: "proj-wsp".into(),
+        plan: "AI Pro".into(),
+        expires_at_ms: chrono::Utc::now().timestamp_millis() + 3_600_000,
+        updated_at_ms: 0,
+    };
+    let port = gateway::start(Config {
+        routes: vec![Route {
+            card: agy_card,
+            auth: RouteAuth::Antigravity(Arc::new(tokio::sync::Mutex::new(agy_creds))),
+            protocol: ApiFormat::GeminiNative,
+        }],
+        token: "tok-wsp".into(),
+        log: None,
+        proxy: Proxy::Env,
+        classifier_prompt: None,
+        usage: None,
+        agy_sidecar: false,
+    })
+    .unwrap();
+
+    let http = reqwest::blocking::Client::builder().no_proxy().build().unwrap();
+    let r = http
+        .post(format!("http://127.0.0.1:{port}/v1/messages"))
+        .bearer_auth("tok-wsp")
+        .json(&json!({
+            "model": "cl-claude-agy-wsp--gemini-4-ws-parallel",
+            "max_tokens": 128,
+            "stream": true,
+            "tools": [{"type": "web_search_20250305", "name": "web_search"}],
+            "messages": [{"role": "user", "content": "check rust and clippy"}]
+        }))
+        .send()
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let sse = r.text().unwrap();
+    assert!(sse.contains("最新 Rust 为 1.100.0"), "{sse}");
+
+    let calls = seen.lock().unwrap();
+    // 第 1 轮 stream + 2 次并行 search generateContent + 第 2 轮 stream
+    assert_eq!(calls.len(), 4);
+    assert_eq!(calls[0].0, "/codeassist/v1internal:streamGenerateContent");
+    assert_eq!(calls[1].0, "/codeassist/v1internal:generateContent");
+    assert_eq!(calls[2].0, "/codeassist/v1internal:generateContent");
+    assert_eq!(calls[3].0, "/codeassist/v1internal:streamGenerateContent");
+
+    // 续接轮次应推进 requestId 和 labels.last_step_index
+    assert_ne!(calls[0].2["requestId"], calls[3].2["requestId"]);
+    assert_eq!(calls[0].2["request"]["labels"]["last_step_index"], "0");
+    assert_eq!(calls[3].2["request"]["labels"]["last_step_index"], "1");
+
+    // 并行 2 个 search_web 合并进单个 model turn 和单个 user turn，
+    // thoughtSignature 挂在首个 Part（与 functionCall 同级），不放在 functionCall 内部
+    let contents = calls[3].2["request"]["contents"].as_array().unwrap();
+    assert_eq!(contents.len(), 3, "{contents:?}");
+    let model_parts = contents[1]["parts"].as_array().unwrap();
+    let user_parts = contents[2]["parts"].as_array().unwrap();
+    assert_eq!(contents[1]["role"], "model");
+    assert_eq!(contents[2]["role"], "user");
+    assert_eq!(model_parts.len(), 2);
+    assert_eq!(user_parts.len(), 2);
+    assert_eq!(model_parts[0]["thoughtSignature"], "skip_thought_signature_validator");
+    assert!(model_parts[0]["functionCall"].get("thoughtSignature").is_none());
+    assert!(model_parts[1].get("thoughtSignature").is_none());
+    assert_eq!(model_parts[0]["functionCall"]["id"], user_parts[0]["functionResponse"]["id"]);
+    assert_eq!(model_parts[1]["functionCall"]["id"], user_parts[1]["functionResponse"]["id"]);
+}
+
+#[test]
+fn antigravity_search_web_mixed_round_and_non_stream() {
+    let seen: Seen = Default::default();
+    let up = fake_upstream(seen.clone());
+    let agy_card = Card {
+        id: "agy-wsx".into(),
+        name: "Antigravity WS Extra".into(),
+        kind: CardKind::Antigravity,
+        protocol: ApiFormat::GeminiNative,
+        base_url: format!("http://127.0.0.1:{up}/codeassist"),
+        auth: Auth::Bearer,
+        model_list: vec![
+            CardModel { id: "ws-mixed".into(), context: 200_000 },
+            CardModel { id: "ws-search".into(), context: 200_000 },
+        ],
+        ..Default::default()
+    };
+    let agy_creds = AntigravityCreds {
+        access_token: "at-wsx".into(),
+        refresh_token: String::new(),
+        email: "u@gmail.com".into(),
+        project_id: "proj-wsx".into(),
+        plan: "AI Pro".into(),
+        expires_at_ms: chrono::Utc::now().timestamp_millis() + 3_600_000,
+        updated_at_ms: 0,
+    };
+    let log = std::env::temp_dir().join(format!("clade-gateway-test-wsx-{}.log", std::process::id()));
+    let port = gateway::start(Config {
+        routes: vec![Route {
+            card: agy_card,
+            auth: RouteAuth::Antigravity(Arc::new(tokio::sync::Mutex::new(agy_creds))),
+            protocol: ApiFormat::GeminiNative,
+        }],
+        token: "tok-wsx".into(),
+        log: Some(log.clone()),
+        proxy: Proxy::Env,
+        classifier_prompt: None,
+        usage: None,
+        agy_sidecar: false,
+    })
+    .unwrap();
+    let http = reqwest::blocking::Client::builder().no_proxy().build().unwrap();
+    let tools = json!([
+        {"name": "Read", "input_schema": {"type": "object"}},
+        {"name": "WebSearch", "input_schema": {"type": "object"}}
+    ]);
+
+    // 1. 同一轮 search_web + read_file：不在网关内部搜索，两个调用都交给客户端
+    let r = http
+        .post(format!("http://127.0.0.1:{port}/v1/messages"))
+        .bearer_auth("tok-wsx")
+        .json(&json!({
+            "model": "cl-claude-agy-wsx--ws-mixed",
+            "max_tokens": 128,
+            "stream": true,
+            "tools": tools,
+            "messages": [{"role": "user", "content": "search and read"}]
+        }))
+        .send()
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let sse = r.text().unwrap();
+    assert!(sse.contains("\"name\":\"WebSearch\""), "{sse}");
+    assert!(sse.contains("\"name\":\"Read\""), "{sse}");
+    {
+        let calls = seen.lock().unwrap();
+        assert_eq!(calls.len(), 1, "混合轮次不应触发内部搜索");
+    }
+
+    // 2. stream:false 也执行内部搜索并续接，不把 search_web 交给客户端
+    let r = http
+        .post(format!("http://127.0.0.1:{port}/v1/messages"))
+        .bearer_auth("tok-wsx")
+        .json(&json!({
+            "model": "cl-claude-agy-wsx--ws-search",
+            "max_tokens": 128,
+            "stream": false,
+            "tools": tools,
+            "messages": [{"role": "user", "content": "latest rust"}]
+        }))
+        .send()
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let body: Value = r.json().unwrap();
+    let content = body["content"].as_array().unwrap();
+    assert!(content.iter().all(|b| b["type"] != "tool_use"), "{body}");
+    assert!(content.iter().any(|b| b["text"] == "最新 Rust 为 1.100.0"), "{body}");
+    assert_eq!(body["stop_reason"], "end_turn", "{body}");
+    assert_eq!(body["usage"]["output_tokens"], 14, "非流式也应跨轮累加 output_tokens (6+8=14)：{body}");
+    {
+        let calls = seen.lock().unwrap();
+        let paths: Vec<&str> = calls[1..].iter().map(|c| c.0.as_str()).collect();
+        assert_eq!(
+            paths,
+            [
+                "/codeassist/v1internal:streamGenerateContent",
+                "/codeassist/v1internal:generateContent",
+                "/codeassist/v1internal:streamGenerateContent",
+            ]
+        );
+        assert_eq!(calls[3].2["request"]["labels"]["last_step_index"], "1");
+    }
+
+    // 2b. stream:false 且请求托管 web_search_20250305 时，同样返回 server_tool_use + web_search_tool_result 与用量
+    let r = http
+        .post(format!("http://127.0.0.1:{port}/v1/messages"))
+        .bearer_auth("tok-wsx")
+        .json(&json!({
+            "model": "cl-claude-agy-wsx--ws-search",
+            "max_tokens": 128,
+            "stream": false,
+            "tools": [{"type": "web_search_20250305", "name": "web_search"}],
+            "messages": [{"role": "user", "content": "latest rust hosted"}]
+        }))
+        .send()
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let hosted_body: Value = r.json().unwrap();
+    let hosted_content = hosted_body["content"].as_array().unwrap();
+    assert!(hosted_content.iter().any(|b| b["type"] == "server_tool_use" && b["name"] == "web_search"), "{hosted_body}");
+    assert!(hosted_content.iter().any(|b| b["type"] == "web_search_tool_result"), "{hosted_body}");
+    assert_eq!(hosted_body["usage"]["server_tool_use"]["web_search_requests"], 1, "{hosted_body}");
+    assert_eq!(hosted_body["usage"]["output_tokens"], 14, "{hosted_body}");
+
+    // 3. 日志不记搜索 query
+    let text = std::fs::read_to_string(&log).unwrap();
+    assert!(text.contains("search_web round=1"), "{text}");
+    assert!(!text.contains("rust latest"), "{text}");
 }
 
 /// 实机联调：使用 ~/.clade 里已登录的 OpenAI 登录卡测试状态、拉取模型、查额度、流式/非流式/工具调用转发。
@@ -1524,6 +2002,7 @@ fn live_openai_oauth_e2e() {
         proxy: Proxy::Env,
         classifier_prompt: None,
         usage: None,
+        agy_sidecar: false,
     })
     .unwrap();
 
@@ -1643,6 +2122,7 @@ fn gateway_records_realtime_usage_to_sqlite() {
             project: "C:\\repo\\demo".into(),
             db_path: Some(db_path.clone()),
         }),
+        agy_sidecar: false,
     })
     .unwrap();
 

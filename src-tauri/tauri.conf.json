@@ -2,10 +2,10 @@
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "clade",
   "mainBinaryName": "clade-gui",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "identifier": "dev.xanerix.clade",
   "build": {
-    "beforeDevCommand": "bun --bun vite",
+    "beforeDevCommand": "bun run build:sidecar && bun --bun vite",
     "devUrl": "http://127.0.0.1:1420",
     "beforeBuildCommand": "bun run build",
     "frontendDist": "../dist"

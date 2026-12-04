@@ -295,6 +295,30 @@ fn apply_launch_and_cleanup() {
     for k in core::CONFLICT_ENV.iter().filter(|k| **k != "CLAUDE_SECURESTORAGE_CONFIG_DIR") {
         assert!(envs.contains(&(k.to_string(), None)), "{k} 应被清除");
     }
+    // 跳过权限确认只控制启动参数，profile 可覆盖全局，用户显式传参时不重复追加。
+    let settings_before = fs::read(dir.join("settings.json")).unwrap();
+    for (global, profile, expected) in [
+        (false, None, false),
+        (false, Some(true), true),
+        (true, None, true),
+        (true, Some(false), false),
+    ] {
+        store.global.skip_permissions = global;
+        store.profiles.last_mut().unwrap().skip_permissions = profile;
+        core::save(&store).unwrap();
+        let args = args_of(&core::command(name, &cwd, &["--version".into()]).unwrap());
+        assert_eq!(args.iter().filter(|a| *a == "--dangerously-skip-permissions").count(), usize::from(expected));
+        assert_eq!(args.last().unwrap(), "--version", "启动开关在用户参数之前追加");
+        assert_eq!(fs::read(dir.join("settings.json")).unwrap(), settings_before, "启动开关不修改 settings.json");
+    }
+    store.profiles.last_mut().unwrap().skip_permissions = Some(true);
+    core::save(&store).unwrap();
+    let args = args_of(&core::command(name, &cwd, &["--dangerously-skip-permissions".into(), "--version".into()]).unwrap());
+    assert_eq!(args.iter().filter(|a| *a == "--dangerously-skip-permissions").count(), 1);
+    store.global.skip_permissions = false;
+    store.profiles.last_mut().unwrap().skip_permissions = None;
+    core::save(&store).unwrap();
+
     // 共享 projects 时注入 CLAUDE_CODE_REMOTE_MEMORY_DIR=~/.claude，避免写 memory 经过 junction 触发 symlink 确认
     store.profiles.last_mut().unwrap().shared.projects = Some(true);
     core::save(&store).unwrap();

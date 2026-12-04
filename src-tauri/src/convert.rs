@@ -40,7 +40,7 @@ pub fn anthropic_web_search_tool_name(body: &Value) -> Option<&str> {
         .filter(|s| !s.is_empty())
 }
 
-fn make_web_search_result(url: &str, title: Option<&str>, page_age: Option<&Value>) -> Value {
+pub(crate) fn make_web_search_result(url: &str, title: Option<&str>, page_age: Option<&Value>) -> Value {
     let title = title.filter(|t| !t.is_empty()).unwrap_or(url);
     let page_age = page_age.filter(|v| v.is_string()).cloned().unwrap_or(Value::Null);
     json!({
@@ -52,7 +52,7 @@ fn make_web_search_result(url: &str, title: Option<&str>, page_age: Option<&Valu
     })
 }
 
-fn merge_web_search_results(target: &mut Vec<Value>, incoming: Vec<Value>) {
+pub(crate) fn merge_web_search_results(target: &mut Vec<Value>, incoming: Vec<Value>) {
     for item in incoming {
         let Some(url) = item.get("url").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
             continue;
@@ -78,7 +78,7 @@ fn merge_web_search_results(target: &mut Vec<Value>, incoming: Vec<Value>) {
     }
 }
 
-fn attach_web_search_usage(usage: &mut Value, web_search_requests: u64) {
+pub(crate) fn attach_web_search_usage(usage: &mut Value, web_search_requests: u64) {
     if web_search_requests > 0
         && let Some(obj) = usage.as_object_mut()
     {
@@ -2689,7 +2689,7 @@ fn is_synth_gemini_tool_id(id: &str) -> bool {
 }
 
 /// 判断模型名是否属于 Gemini 3 及以上（多轮无签名 tool call 需补 skip_thought_signature_validator）。
-fn requires_gemini_thought_signature(model: &str) -> bool {
+pub(crate) fn requires_gemini_thought_signature(model: &str) -> bool {
     let name = model.rsplit('/').next().unwrap_or(model).trim().to_ascii_lowercase();
     let Some((ver, _)) = name.strip_prefix("gemini-").and_then(|rest| rest.split_once('-')) else {
         return false;
@@ -2716,7 +2716,7 @@ fn needs_gemini_json_schema(schema: &Value) -> bool {
     }
 }
 
-fn build_gemini_function_declaration(name: &str, description: Option<&str>, input_schema: Value) -> Value {
+pub(crate) fn build_gemini_function_declaration(name: &str, description: Option<&str>, input_schema: Value) -> Value {
     let mut schema = clean_schema(input_schema, true);
     if let Some(obj) = schema.as_object_mut() {
         obj.remove("$id");
@@ -2903,7 +2903,18 @@ fn convert_image_block_gemini(block: &Value) -> Option<Value> {
 }
 
 /// Anthropic Messages 请求体 → Google Gemini Native `generateContent` 请求体。
+/// 工具名/参数映射（Antigravity 用）：输入 `(name, input)`，命中时返回 `(新名字, 新参数)`。
+pub type ToolMap = fn(&str, &Value) -> Option<(String, Value)>;
+
 pub fn anthropic_to_gemini(body: &Value) -> Result<Value> {
+    anthropic_to_gemini_mapped(body, None, None)
+}
+
+pub fn anthropic_to_gemini_mapped(
+    body: &Value,
+    tools_override: Option<&Value>,
+    map_use: Option<ToolMap>,
+) -> Result<Value> {
     let mut result = Map::new();
     let supports_multimodal_fr = body
         .get("model")
@@ -2944,7 +2955,12 @@ pub fn anthropic_to_gemini(body: &Value) -> Result<Value> {
                         let id = b.get("id").and_then(Value::as_str).unwrap_or("");
                         let name = b.get("name").and_then(Value::as_str).unwrap_or("");
                         if !id.is_empty() && !name.is_empty() {
-                            tool_name_by_id.insert(id.to_string(), name.to_string());
+                            let input = b.get("input").cloned().unwrap_or_else(|| json!({}));
+                            let mapped = match map_use.and_then(|f| f(name, &input)) {
+                                Some((n, _)) => n,
+                                None => name.to_string(),
+                            };
+                            tool_name_by_id.insert(id.to_string(), mapped);
                         }
                     }
                 }
@@ -2981,6 +2997,10 @@ pub fn anthropic_to_gemini(body: &Value) -> Result<Value> {
                                 let id = block.get("id").and_then(Value::as_str).unwrap_or("");
                                 let name = block.get("name").and_then(Value::as_str).unwrap_or("");
                                 let args = block.get("input").cloned().unwrap_or_else(|| json!({}));
+                                let (name, args) = match map_use.and_then(|f| f(name, &args)) {
+                                    Some((n, a)) => (n, a),
+                                    None => (name.to_string(), args),
+                                };
                                 let mut fc = json!({ "name": name, "args": args });
                                 if !id.is_empty() && !is_synth_gemini_tool_id(id) {
                                     fc["id"] = json!(id);
@@ -3104,7 +3124,12 @@ pub fn anthropic_to_gemini(body: &Value) -> Result<Value> {
     // 仅在请求里只有 web_search 工具（如 Claude Code 内置 WebSearch 专用请求）时启用 googleSearch。
     let mut web_search_names: Vec<&str> = Vec::new();
     let mut has_function_decls = false;
-    if let Some(tools) = body.get("tools").and_then(Value::as_array) {
+    if let Some(tools_val) = tools_override {
+        if tools_val.as_array().is_some_and(|a| !a.is_empty()) {
+            has_function_decls = true;
+            result.insert("tools".into(), tools_val.clone());
+        }
+    } else if let Some(tools) = body.get("tools").and_then(Value::as_array) {
         let mut decls: Vec<Value> = Vec::new();
         for t in tools {
             if is_anthropic_web_search_tool(t) {
@@ -3172,6 +3197,24 @@ fn extract_gemini_grounding(candidate: &Value, queries: &mut Vec<String>, result
     }
 }
 
+/// 按单次托管搜索的 query 与结果内容（数组或错误对象）构造 Anthropic 的 `server_tool_use` + `web_search_tool_result` 块对。
+pub(crate) fn build_hosted_web_search_blocks(tool_name: &str, query: &str, result_content: Value) -> (Value, Value) {
+    let sid = format!("srvtoolu_{}", uuid::Uuid::new_v4().simple());
+    let input = if query.is_empty() { json!({}) } else { json!({ "query": query }) };
+    let use_blk = json!({
+        "type": "server_tool_use",
+        "id": sid,
+        "name": tool_name,
+        "input": input,
+    });
+    let res_blk = json!({
+        "type": "web_search_tool_result",
+        "tool_use_id": sid,
+        "content": result_content,
+    });
+    (use_blk, res_blk)
+}
+
 /// 按 Gemini `groundingMetadata` 构造 Anthropic 的 `server_tool_use` + `web_search_tool_result` 块对。
 fn build_gemini_grounding_blocks(
     web_search_name: &str,
@@ -3181,21 +3224,12 @@ fn build_gemini_grounding_blocks(
     if queries.is_empty() && results.is_empty() {
         return None;
     }
-    let sid = format!("srvtoolu_{}", uuid::Uuid::new_v4().simple());
     let query = queries.join("; ");
-    let input = if query.is_empty() { json!({}) } else { json!({ "query": query }) };
-    let use_blk = json!({
-        "type": "server_tool_use",
-        "id": sid,
-        "name": web_search_name,
-        "input": input,
-    });
-    let res_blk = json!({
-        "type": "web_search_tool_result",
-        "tool_use_id": sid,
-        "content": Value::Array(results.to_vec()),
-    });
-    Some((use_blk, res_blk))
+    Some(build_hosted_web_search_blocks(
+        web_search_name,
+        &query,
+        Value::Array(results.to_vec()),
+    ))
 }
 
 /// Google Gemini Native 非流式响应 → Anthropic Messages 响应。
@@ -3204,6 +3238,14 @@ pub fn gemini_to_anthropic(body: &Value) -> Result<Value> {
 }
 
 pub fn gemini_to_anthropic_with_web_search(body: &Value, web_search_name: Option<&str>) -> Result<Value> {
+    gemini_to_anthropic_mapped(body, web_search_name, None)
+}
+
+pub fn gemini_to_anthropic_mapped(
+    body: &Value,
+    web_search_name: Option<&str>,
+    map_call: Option<ToolMap>,
+) -> Result<Value> {
     // Cloud Code Assist (v1internal) 把真实 Gemini 响应包在 {"response": {...}} 里
     let body = body.get("response").filter(|r| r.is_object()).unwrap_or(body);
     let id = ensure_msg_id(body.get("responseId").and_then(Value::as_str).unwrap_or(""));
@@ -3276,6 +3318,10 @@ pub fn gemini_to_anthropic_with_web_search(body: &Value, web_search_name: Option
                     Some(v @ Value::Object(_)) => v.clone(),
                     _ => json!({}),
                 };
+                let (name, args) = match map_call.and_then(|f| f(name, &args)) {
+                    Some((n, a)) => (n, a),
+                    None => (name.to_string(), args),
+                };
                 content.push(json!({
                     "type": "tool_use",
                     "id": call_id,
@@ -3317,6 +3363,14 @@ pub fn collect_gemini_sse_to_anthropic(bytes: &[u8]) -> Result<Value> {
 }
 
 pub fn collect_gemini_sse_to_anthropic_with_web_search(bytes: &[u8], web_search_name: Option<&str>) -> Result<Value> {
+    collect_gemini_sse_to_anthropic_mapped(bytes, web_search_name, None)
+}
+
+pub fn collect_gemini_sse_to_anthropic_mapped(
+    bytes: &[u8],
+    web_search_name: Option<&str>,
+    map_call: Option<ToolMap>,
+) -> Result<Value> {
     let text = String::from_utf8_lossy(bytes);
     let mut id = String::new();
     let mut model = String::new();
@@ -3401,6 +3455,10 @@ pub fn collect_gemini_sse_to_anthropic_with_web_search(bytes: &[u8], web_search_
                             .map(String::from)
                             .unwrap_or_else(|| format!("call_{}", tools.len()));
                         let args = fc.get("args").cloned().filter(|v| v.is_object()).unwrap_or_else(|| json!({}));
+                        let (name, args) = match map_call.and_then(|f| f(&name, &args)) {
+                            Some((n, a)) => (n, a),
+                            None => (name, args),
+                        };
                         tools.push(json!({ "type": "tool_use", "id": call_id, "name": name, "input": args }));
                     }
                 }
@@ -3479,8 +3537,14 @@ pub struct GeminiSseConverter {
     /// 已从 `functionCall` part 捕获到首个签名后，不再被后续并行调用或非 tool part 覆盖。
     captured_fc_thought_sig: bool,
     tool_calls: Vec<GeminiToolSnap>,
+    /// Antigravity 用：把 agy 原生 functionCall 映射回 Claude Code 的 tool_use。
+    tool_mapper: Option<ToolMap>,
     grounding_queries: Vec<String>,
     grounding_results: Vec<Value>,
+    /// 已通过 `emit_hosted_web_search` 显式发出的托管搜索次数（用于统计 `web_search_requests`）。
+    emitted_web_search_count: u64,
+    /// 多轮内部搜索续接时，前序隐藏轮次累计的 `output_tokens`。
+    prior_output_tokens: u64,
     latest_usage: Option<Value>,
     finish_reason: Option<String>,
     blocked_text: Option<String>,
@@ -3514,14 +3578,147 @@ impl GeminiSseConverter {
             emitted_thought_sig: None,
             captured_fc_thought_sig: false,
             tool_calls: Vec::new(),
+            tool_mapper: None,
             grounding_queries: Vec::new(),
             grounding_results: Vec::new(),
+            emitted_web_search_count: 0,
+            prior_output_tokens: 0,
             latest_usage: None,
             finish_reason: None,
             blocked_text: None,
             finished: false,
             ended_with_error: false,
         }
+    }
+
+    /// 构造时启用工具名/参数映射（Antigravity 用）。
+    pub fn with_tool_mapping(mapper: ToolMap) -> Self {
+        let mut conv = Self::with_web_search_name(None);
+        conv.tool_mapper = Some(mapper);
+        conv
+    }
+
+    /// 取出并移除本轮所有 `search_web` 调用参数。只在 `has_only_search_web_calls()` 为真时调用，
+    /// 否则其他工具会随后被 `end_round()` 清空。
+    pub fn take_search_web_queries(&mut self) -> Vec<Value> {
+        let mut out = Vec::new();
+        self.tool_calls.retain(|tc| {
+            if tc.name == "search_web" {
+                out.push(tc.args.clone());
+                false
+            } else {
+                true
+            }
+        });
+        out
+    }
+
+    /// 本轮工具调用是否全是 `search_web`（才能由网关内部执行并续接）。
+    /// 混有其他工具时整轮原样交给客户端，`search_web` 映射成 WebSearch，避免其他调用丢失。
+    pub fn has_only_search_web_calls(&self) -> bool {
+        !self.tool_calls.is_empty() && self.tool_calls.iter().all(|tc| tc.name == "search_web")
+    }
+
+    /// 刷新行缓冲中尾部未换行的残留数据（不结束消息）。
+    /// 用于在判断 `has_only_search_web_calls()` 前消费完本轮上游流的最后一行。
+    pub fn flush_buf(&mut self) -> Vec<String> {
+        let mut out = Vec::new();
+        if self.finished || self.buf.is_empty() {
+            return out;
+        }
+        let mut line_bytes = std::mem::take(&mut self.buf);
+        if line_bytes.last() == Some(&b'\r') {
+            line_bytes.pop();
+        }
+        let line = String::from_utf8_lossy(&line_bytes);
+        self.process_line(&line, &mut out);
+        out
+    }
+
+    /// 结束当前轮次但不结束消息：丢弃隐藏轮的待发签名、关闭活动块、累加本轮 output_tokens 并清空本轮状态。
+    /// 用于 Antigravity 内部 `search_web` 搜索后续接下一轮；`tool_calls` 一并清空，
+    /// 避免残留工具被下一轮无 id 的 functionCall 按位置覆盖。
+    pub fn end_round(&mut self) -> Vec<String> {
+        let mut out = Vec::new();
+        // 先丢弃隐藏 search_web 轮次的 thoughtSignature，再关闭活动块，避免把隐藏轮签名泄漏到客户端 thinking 块
+        // 导致下一轮回传签名与内容块错配触发 400 Invalid thought signature。
+        self.pending_thought_sig = None;
+        self.close_active_block(&mut out);
+        if let Some(u) = self.latest_usage.as_mut() {
+            let round_out = u.get("output_tokens").and_then(Value::as_u64).unwrap_or(0);
+            self.prior_output_tokens = self.prior_output_tokens.saturating_add(round_out);
+            u["output_tokens"] = json!(0);
+        }
+        self.tool_calls.clear();
+        self.finish_reason = None;
+        self.buf.clear();
+        self.accumulated_text.clear();
+        self.accumulated_thinking.clear();
+        self.blocked_text = None;
+        self.emitted_thought_sig = None;
+        self.captured_fc_thought_sig = false;
+        out
+    }
+
+    /// 向流中直接写入一对托管搜索块（`server_tool_use` + `web_search_tool_result`），
+    /// 供 Antigravity 内部 `search_web` 循环响应托管 `web_search_*` 请求时使用。
+    pub fn emit_hosted_web_search(&mut self, tool_name: &str, query: &str, result_content: Value) -> Vec<String> {
+        let mut out = Vec::new();
+        if self.finished {
+            return out;
+        }
+        self.emit_message_start(None, &mut out);
+        self.close_active_block(&mut out);
+        self.emitted_web_search_count = self.emitted_web_search_count.saturating_add(1);
+
+        let (use_blk, res_blk) = build_hosted_web_search_blocks(tool_name, query, result_content);
+        let use_idx = self.next_block_index;
+        self.next_block_index += 1;
+        let sid = use_blk["id"].as_str().unwrap_or("");
+        let input_json = serde_json::to_string(&use_blk["input"]).unwrap_or_else(|_| "{}".into());
+        out.push(format_sse(
+            "content_block_start",
+            &json!({
+                "type": "content_block_start",
+                "index": use_idx,
+                "content_block": {
+                    "type": "server_tool_use",
+                    "id": sid,
+                    "name": tool_name,
+                    "input": {}
+                }
+            }),
+        ));
+        if input_json != "{}" {
+            out.push(format_sse(
+                "content_block_delta",
+                &json!({
+                    "type": "content_block_delta",
+                    "index": use_idx,
+                    "delta": { "type": "input_json_delta", "partial_json": input_json }
+                }),
+            ));
+        }
+        out.push(format_sse(
+            "content_block_stop",
+            &json!({ "type": "content_block_stop", "index": use_idx }),
+        ));
+
+        let res_idx = self.next_block_index;
+        self.next_block_index += 1;
+        out.push(format_sse(
+            "content_block_start",
+            &json!({
+                "type": "content_block_start",
+                "index": res_idx,
+                "content_block": res_blk
+            }),
+        ));
+        out.push(format_sse(
+            "content_block_stop",
+            &json!({ "type": "content_block_stop", "index": res_idx }),
+        ));
+        out
     }
 
     /// 抢先发出 `message_start` 和一个空的 `thinking` 内容块，让客户端尽早切入 thinking 态，
@@ -3584,14 +3781,7 @@ impl GeminiSseConverter {
         if self.finished {
             return out;
         }
-        if !self.buf.is_empty() {
-            let mut line_bytes = std::mem::take(&mut self.buf);
-            if line_bytes.last() == Some(&b'\r') {
-                line_bytes.pop();
-            }
-            let line = String::from_utf8_lossy(&line_bytes);
-            self.process_line(&line, &mut out);
-        }
+        out.extend(self.flush_buf());
         if !self.finished && !self.ended_with_error {
             self.emit_final(&mut out);
         }
@@ -3619,7 +3809,10 @@ impl GeminiSseConverter {
             return;
         }
         if data == "[DONE]" {
-            self.emit_final(out);
+            // Antigravity 的 tool_mapper 模式要先检查 search_web，由网关决定是否续接下一轮。
+            if self.tool_mapper.is_none() {
+                self.emit_final(out);
+            }
             return;
         }
         let Ok(chunk) = serde_json::from_str::<Value>(data) else {
@@ -3997,6 +4190,10 @@ impl GeminiSseConverter {
         }
 
         for tc in &self.tool_calls {
+            let (tc_name, tc_args) = match self.tool_mapper.and_then(|f| f(&tc.name, &tc.args)) {
+                Some((n, a)) => (n, a),
+                None => (tc.name.clone(), tc.args.clone()),
+            };
             let idx = self.next_block_index;
             self.next_block_index += 1;
             out.push(format_sse(
@@ -4007,7 +4204,7 @@ impl GeminiSseConverter {
                     "content_block": {
                         "type": "tool_use",
                         "id": tc.id,
-                        "name": tc.name,
+                        "name": tc_name,
                         "input": {}
                     }
                 }),
@@ -4019,7 +4216,7 @@ impl GeminiSseConverter {
                     "index": idx,
                     "delta": {
                         "type": "input_json_delta",
-                        "partial_json": serde_json::to_string(&tc.args).unwrap_or_else(|_| "{}".into())
+                        "partial_json": serde_json::to_string(&tc_args).unwrap_or_else(|_| "{}".into())
                     }
                 }),
             ));
@@ -4035,7 +4232,11 @@ impl GeminiSseConverter {
             self.blocked_text.is_some(),
         );
         let mut usage = self.latest_usage.clone().unwrap_or_else(|| map_gemini_usage(None));
-        attach_web_search_usage(&mut usage, ws_count);
+        if self.prior_output_tokens > 0 {
+            let cur = usage.get("output_tokens").and_then(Value::as_u64).unwrap_or(0);
+            usage["output_tokens"] = json!(self.prior_output_tokens.saturating_add(cur));
+        }
+        attach_web_search_usage(&mut usage, ws_count.saturating_add(self.emitted_web_search_count));
         out.push(format_sse(
             "message_delta",
             &json!({
@@ -4071,8 +4272,20 @@ pub fn gemini_sse_to_anthropic_sse_with_options<E: std::fmt::Display + Send + 's
     keepalive: Option<std::time::Duration>,
     web_search_name: Option<String>,
 ) -> impl Stream<Item = std::result::Result<Bytes, std::io::Error>> + Send {
+    gemini_sse_to_anthropic_sse_with_mapping(upstream, keepalive, web_search_name, None)
+}
+
+pub fn gemini_sse_to_anthropic_sse_with_mapping<E: std::fmt::Display + Send + 'static>(
+    upstream: impl Stream<Item = std::result::Result<Bytes, E>> + Send + 'static,
+    keepalive: Option<std::time::Duration>,
+    web_search_name: Option<String>,
+    map_call: Option<ToolMap>,
+) -> impl Stream<Item = std::result::Result<Bytes, std::io::Error>> + Send {
     async_stream::stream! {
-        let mut conv = GeminiSseConverter::with_web_search_name(web_search_name);
+        let mut conv = match map_call {
+            Some(mapper) => GeminiSseConverter::with_tool_mapping(mapper),
+            None => GeminiSseConverter::with_web_search_name(web_search_name),
+        };
         tokio::pin!(upstream);
 
         loop {
@@ -5598,5 +5811,52 @@ mod tests {
         assert_eq!(safe_contents[1]["parts"][0]["thoughtSignature"], "skip_thought_signature_validator");
         assert_eq!(safe_contents[3]["parts"].as_array().unwrap().len(), 1);
         assert_eq!(safe_contents[3]["parts"][0]["thoughtSignature"], "skip_thought_signature_validator");
+    }
+
+    #[test]
+    fn gemini_sse_search_web_round_flushes_buf_drops_hidden_sig_and_accumulates_output_tokens() {
+        let mut conv = GeminiSseConverter::with_tool_mapping(|name, args| {
+            if name == "search_web" {
+                Some(("WebSearch".into(), args.clone()))
+            } else {
+                None
+            }
+        });
+        // 第 1 轮：思考 + 无尾随换行的 search_web（携带隐藏轮 thoughtSignature）
+        let mut emitted = conv.push_bytes(
+            "data: {\"response\":{\"responseId\":\"r1\",\"modelVersion\":\"gemini-4-neon-high\",\"candidates\":[{\"content\":{\"parts\":[{\"thought\":true,\"text\":\"先搜一下\"}]}}]}}\n".as_bytes(),
+        );
+        // 故意不带末尾 \n，验证 flush_buf 能识别最后一帧 search_web
+        emitted.extend(conv.push_bytes(
+            b"data: {\"response\":{\"candidates\":[{\"content\":{\"parts\":[{\"functionCall\":{\"id\":\"sw1\",\"name\":\"search_web\",\"args\":{\"query\":\"rust\"}},\"thoughtSignature\":\"HIDDEN_ROUND_SIG==\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":20,\"candidatesTokenCount\":6}}}",
+        ));
+        assert!(!conv.has_only_search_web_calls(), "未刷新缓冲前最后一帧尚未解析");
+        emitted.extend(conv.flush_buf());
+        assert!(conv.has_only_search_web_calls(), "刷新缓冲后应识别 search_web");
+        let queries = conv.take_search_web_queries();
+        assert_eq!(queries, vec![json!({"query": "rust"})]);
+        emitted.extend(conv.end_round());
+
+        // 托管搜索结果块
+        emitted.extend(conv.emit_hosted_web_search(
+            "web_search",
+            "rust",
+            json!([make_web_search_result("https://rust-lang.org", Some("Rust"), None)]),
+        ));
+
+        // 第 2 轮：纯文本回答（无 thoughtSignature），output_tokens = 9
+        emitted.extend(conv.push_bytes(
+            "data: {\"response\":{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Rust 很棒\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":40,\"candidatesTokenCount\":9}}}\n\n".as_bytes(),
+        ));
+        emitted.extend(conv.finish());
+
+        let all = emitted.concat();
+        assert!(!all.contains("HIDDEN_ROUND_SIG=="), "隐藏轮 thoughtSignature 不应泄漏给客户端：{all}");
+        assert!(!all.contains("\"signature_delta\""), "隐藏轮不应发出 signature_delta：{all}");
+        assert!(all.contains("\"type\":\"server_tool_use\""), "{all}");
+        assert!(all.contains("\"type\":\"web_search_tool_result\""), "{all}");
+        assert!(all.contains("https://rust-lang.org"), "{all}");
+        assert!(all.contains("\"output_tokens\":15"), "应累加两轮 output_tokens (6+9=15)：{all}");
+        assert!(all.contains("\"web_search_requests\":1"), "{all}");
     }
 }

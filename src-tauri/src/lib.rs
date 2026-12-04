@@ -1,4 +1,6 @@
+pub mod agy_sidecar;
 pub mod antigravity;
+pub mod antigravity_sim;
 pub mod cli;
 pub mod convert;
 pub mod core;

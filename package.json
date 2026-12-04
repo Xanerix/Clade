@@ -1,14 +1,15 @@
 {
   "name": "clade",
   "private": true,
-  "version": "0.2.0",
+  "version": "0.3.0",
   "type": "module",
   "scripts": {
     "dev": "bun --bun vite",
     "build": "tsc && vite build",
     "preview": "vite preview",
     "tauri": "tauri",
-    "build:cli": "cargo build --manifest-path src-tauri/Cargo.toml --release --bin clade",
+    "build:sidecar": "cd sidecar/agy-proxy && go build -trimpath -ldflags \"-s -w\" -o ../../src-tauri/resources/agy-proxy.exe .",
+    "build:cli": "bun run build:sidecar && cargo build --manifest-path src-tauri/Cargo.toml --release --bin clade",
     "build:release": "bun run build:cli && bun run tauri build --config src-tauri/tauri.bundle.conf.json"
   },
   "dependencies": {

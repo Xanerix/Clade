@@ -3,6 +3,7 @@
 //! 把模型名换回原名、换上这张卡的真 key 转发，响应原样流式返回。不重试，只设连接超时。
 
 use crate::antigravity::{self, AntigravityCreds};
+use crate::antigravity_sim;
 use crate::convert;
 use crate::core::{
     ApiFormat, Auth, Card, CardKind, CardModel, PromptPolicy, CONTEXT_1M, SCRATCHPAD_PROMPT_PREFIX, SCRATCHPAD_PROMPT_SUFFIX,
@@ -72,6 +73,8 @@ pub struct Config {
     pub classifier_prompt: Option<String>,
     /// 实时用量采集上下文（None 时不写入 usage.db）
     pub usage: Option<UsageContext>,
+    /// 是否启动 Go sidecar 转发 Antigravity 上游请求（TLS 指纹与请求头对齐真实 agy）
+    pub agy_sidecar: bool,
 }
 
 pub enum Proxy {
@@ -128,12 +131,12 @@ pub fn openai_responses_url(base_url: &str) -> String {
 }
 
 /// 拼接 Gemini Native 上游地址：
-/// base_url 去末尾 / 后，已以 /v1beta 或 /v1 结尾直接拼 /models/<model>:<action>，否则补 /v1beta。
+/// base_url 去末尾 / 后，已以 /v1beta、/v1 或 Vertex 的 /publishers/google 结尾时直接拼 /models/<model>:<action>，保留项目和区域，否则补 /v1beta。
 pub fn gemini_url(base_url: &str, model: &str, stream: bool) -> String {
     let base = base_url.trim_end_matches('/');
     let model = model.strip_prefix("models/").unwrap_or(model);
     let action = if stream { "streamGenerateContent?alt=sse" } else { "generateContent" };
-    if base.ends_with("/v1beta") || base.ends_with("/v1") {
+    if base.ends_with("/v1beta") || base.ends_with("/v1") || base.ends_with("/publishers/google") {
         format!("{base}/models/{model}:{action}")
     } else {
         format!("{base}/v1beta/models/{model}:{action}")
@@ -152,14 +155,26 @@ fn url_path(url: &str) -> &str {
     }
 }
 
-/// 这些头不原样转发：认证换成卡的 key，长度和连接由 HTTP 库处理；不转发 accept-encoding，让上游返回未压缩的内容
+/// 这些头不原样转发：认证换成卡的 key，长度和连接由 HTTP 库处理；accept-encoding 交给 reqwest 的 gzip feature 统一处理
 const SKIP_REQ: &[&str] = &["host", "authorization", "x-api-key", "content-length", "connection", "accept-encoding", "transfer-encoding"];
 const SKIP_OPENAI_REQ: &[&str] = &["anthropic-version", "anthropic-beta", "content-type"];
 const SKIP_RESP: &[&str] = &["content-length", "connection", "transfer-encoding"];
 
 /// 按代理配置和可选总超时构建 reqwest::Client（网关上游、OAuth 刷新、拉取模型、查额度共用）。
 pub fn build_http_client(proxy: &Proxy, timeout: Option<Duration>) -> Result<reqwest::Client> {
+    build_http_client_with(proxy, timeout, false)
+}
+
+/// 同 [`build_http_client`]，`http1_only` 用于 Antigravity 上游（真实 agy 的 ALPN 只协商 http/1.1）。
+pub fn build_http_client_with(
+    proxy: &Proxy,
+    timeout: Option<Duration>,
+    http1_only: bool,
+) -> Result<reqwest::Client> {
     let mut builder = reqwest::Client::builder().connect_timeout(Duration::from_secs(10));
+    if http1_only {
+        builder = builder.http1_only();
+    }
     if let Some(t) = timeout {
         builder = builder.timeout(t);
     }
@@ -177,15 +192,35 @@ pub fn build_http_client(proxy: &Proxy, timeout: Option<Duration>) -> Result<req
     Ok(builder.build()?)
 }
 
+/// sidecar 访问上游时用的代理地址（None 表示直连），并补齐 http:// 协议头。
+fn sidecar_proxy(proxy: &Proxy) -> Option<String> {
+    let raw = match proxy {
+        Proxy::Off => None,
+        Proxy::Env => std::env::var("HTTPS_PROXY")
+            .or_else(|_| std::env::var("HTTP_PROXY"))
+            .ok(),
+        Proxy::System => {
+            let url = reqwest::Url::parse("https://daily-cloudcode-pa.googleapis.com/").ok()?;
+            crate::core::resolve_auto_proxy_for_url(&url)
+        }
+        Proxy::Set { https, .. } => Some(https.clone()),
+    };
+    raw.and_then(|s| crate::core::normalize_http_proxy(&s))
+}
+
 struct Gateway {
     routes: Vec<Route>,
     /// 去掉 [1m] 的发布 ID -> (第几张卡, 上游模型名)
     models: HashMap<String, (usize, String)>,
     token: String,
-    /// 本次会话稳定的轨迹 ID（用于 Antigravity 的 X-Aicode-Trajectory-Id）
-    trajectory_id: String,
     /// 转发上游请求用：只设连接超时，不设总时长（流式响应可能持续很久）
     client: reqwest::Client,
+    /// Antigravity 上游专用：只走 HTTP/1.1（真实 agy 的 ALPN 只协商 http/1.1）
+    agy_client: reqwest::Client,
+    /// Antigravity 上游的 Go 转发进程；None 时回退为 reqwest 直连
+    agy_sidecar: Option<crate::agy_sidecar::AgySidecar>,
+    /// Antigravity 会话级 cascade / trajectory / step
+    agy_sessions: antigravity_sim::SessionRegistry,
     /// OAuth 刷新 token 专用：带 30 秒总超时，避免持锁刷新时卡死整张卡的请求
     oauth_client: reqwest::Client,
     /// 非空时替换 auto 模式分类器请求的 system 提示词
@@ -211,7 +246,29 @@ impl Gateway {
         };
         let client = build_http_client(&cfg.proxy, None)?;
         let oauth_client = build_http_client(&cfg.proxy, Some(oauth::OAUTH_HTTP_TIMEOUT))?;
-        let trajectory_id = uuid::Uuid::new_v4().to_string();
+        let agy_sidecar = if cfg.agy_sidecar {
+            match crate::agy_sidecar::AgySidecar::start(sidecar_proxy(&cfg.proxy).as_deref()) {
+                Ok(s) => {
+                    if let Some(f) = &log {
+                        let now = chrono::Local::now().format("%Y-%m-%d %H:%M:%S");
+                        let _ = writeln!(f.lock().unwrap(), "{now} agy sidecar 已启动 port={}", s.port());
+                    }
+                    Some(s)
+                }
+                Err(e) => {
+                    if let Some(f) = &log {
+                        let now = chrono::Local::now().format("%Y-%m-%d %H:%M:%S");
+                        let _ = writeln!(f.lock().unwrap(), "{now} agy sidecar 启动失败，回退直连：{e}");
+                    }
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        // 启用本机 sidecar 时 agy_client 直连 127.0.0.1（不走外部代理，避免回环或双重代理），由 sidecar 自己走代理连上游。
+        let agy_proxy = if agy_sidecar.is_some() { &Proxy::Off } else { &cfg.proxy };
+        let agy_client = build_http_client_with(agy_proxy, None, true)?;
         let classifier_prompt = cfg
             .classifier_prompt
             .map(|s| s.trim().to_string())
@@ -220,8 +277,10 @@ impl Gateway {
             routes: cfg.routes,
             models,
             token: cfg.token,
-            trajectory_id,
             client,
+            agy_client,
+            agy_sidecar,
+            agy_sessions: antigravity_sim::SessionRegistry::default(),
             oauth_client,
             classifier_prompt,
             usage: cfg.usage,
@@ -233,6 +292,17 @@ impl Gateway {
         if let Some(f) = &self.log {
             let now = chrono::Local::now().format("%Y-%m-%d %H:%M:%S");
             let _ = writeln!(f.lock().unwrap(), "{now} {line}");
+        }
+    }
+
+    /// Antigravity 上游实际请求 URL：走 sidecar 时指向本机，并返回需要附带的 X-Clade-Upstream。
+    fn agy_endpoint(&self, upstream_base: &str, path: &str) -> (String, Option<String>) {
+        match &self.agy_sidecar {
+            Some(s) => (
+                format!("http://127.0.0.1:{}{}", s.port(), path),
+                Some(upstream_base.to_string()),
+            ),
+            None => (format!("{}{}", upstream_base.trim_end_matches('/'), path), None),
         }
     }
 
@@ -374,7 +444,7 @@ async fn forward(gw: Arc<Gateway>, req: Request) -> Response {
     let resp = if route.card.kind == CardKind::OpenAiOAuth {
         forward_openai_oauth(&gw, route, &parts, path, &upstream_model_owned, &v, start).await
     } else if route.card.kind == CardKind::Antigravity {
-        forward_antigravity(gw.clone(), *i, &parts, path, &upstream_model_owned, &v, start).await
+        forward_antigravity(gw.clone(), *i, &parts, path, &upstream_model_owned, &v, is_classifier, start).await
     } else {
         match route.protocol {
             ApiFormat::Anthropic => forward_anthropic(&gw, route, &parts, path, &upstream_model_owned, &v, start).await,
@@ -1125,7 +1195,11 @@ const ANTIGRAVITY_EARLY_THINKING_DELAY: Duration = Duration::from_secs(2);
 /// Claude Code 字节流看门狗默认 20 秒无字节即弹「Waiting for API response · will retry in ...」，
 /// 内层 OMs 心跳检查周期为 10 秒，8 秒发一次标准 `event: ping` 可稳定刷新字节到达时间而不污染内容块。
 const ANTIGRAVITY_SSE_KEEPALIVE: Duration = Duration::from_secs(8);
+/// Antigravity 内部 `search_web` 请求总超时（含连接、响应头与响应体读取），
+/// 避免搜索连接卡死时外层 ping 保活导致流式会话永久挂起。
+const ANTIGRAVITY_SEARCH_WEB_TIMEOUT: Duration = Duration::from_secs(45);
 
+#[allow(clippy::too_many_arguments)]
 async fn forward_antigravity(
     gw: Arc<Gateway>,
     route_idx: usize,
@@ -1133,6 +1207,7 @@ async fn forward_antigravity(
     path: &str,
     upstream_model: &str,
     v: &Value,
+    is_classifier: bool,
     start: Instant,
 ) -> Response {
     let route = &gw.routes[route_idx];
@@ -1158,75 +1233,122 @@ async fn forward_antigravity(
     // Antigravity 的 effort 写在模型名后缀上（如 gemini-4-neon-low / -medium / -high / -xhigh）：
     // 若 Claude Code 传了 output_config.effort（/effort 或 --effort），按档位动态切换模型后缀。
     let effective_model = apply_antigravity_effort(upstream_model, convert::anthropic_effort(v));
-    let url = format!("{base}/v1internal:streamGenerateContent?alt=sse");
-    let up_path = url_path(&url);
+    let upstream_url = format!("{base}/v1internal:streamGenerateContent?alt=sse");
+    let up_path = url_path(&upstream_url);
+    // 走 sidecar 时实际请求本机，X-Clade-Upstream 带上真正的上游 base。
+    let (url, sidecar_upstream) = gw.agy_endpoint(base, "/v1internal:streamGenerateContent?alt=sse");
     let tag = format!("POST {path} proto=antigravity upstream={up_path} model={effective_model} card={card_id}");
 
-    let mut inner_req = match convert::anthropic_to_gemini(v) {
+    let tools_override = if is_classifier {
+        None
+    } else {
+        v.get("tools")
+            .and_then(Value::as_array)
+            .and_then(|tools| antigravity_sim::tools_for_request(tools))
+    };
+    let mut inner_req = match convert::anthropic_to_gemini_mapped(
+        v,
+        tools_override.as_ref(),
+        if is_classifier {
+            None
+        } else {
+            Some(antigravity_sim::claude_tool_to_agy)
+        },
+    ) {
         Ok(b) => b,
         Err(e) => {
             gw.log(&format!("{tag} 400 {}ms 转换请求失败：{e}", start.elapsed().as_millis()));
             return api_error(StatusCode::BAD_REQUEST, "invalid_request_error", format!("clade 网关转换请求失败：{e}"));
         }
     };
-    let include_thoughts = !thinking_disabled
-        && (v.get("thinking").is_some()
-            || ["-xhigh", "-high", "-medium", "-low"]
-                .iter()
-                .any(|s| effective_model.ends_with(s)));
-    prepare_antigravity_inner_request(&mut inner_req, include_thoughts);
+    // 真实 agy 默认 includeThoughts: true；只有 Claude Code 显式 thinking.type=disabled 时才省略。
+    let include_thoughts = !thinking_disabled;
+    let session_key = stable_antigravity_session_id(&inner_req);
+    let (cascade_id, trajectory_id, step) = gw.agy_sessions.next(&session_key);
+    let requested_max_tokens = v.get("max_tokens").and_then(Value::as_u64);
+    let generation = antigravity_sim::generation_config(
+        &effective_model,
+        include_thoughts,
+        requested_max_tokens,
+    );
+    let prompt_ctx = if is_classifier {
+        None
+    } else {
+        let cwd = gw
+            .usage
+            .as_ref()
+            .map(|u| std::path::PathBuf::from(&u.project))
+            .filter(|p| p.is_dir())
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
+        let app_data_dir = match gw.usage.as_ref().map(|u| u.profile.as_str()).filter(|s| !s.is_empty()) {
+            Some(profile) => dirs::home_dir()
+                .unwrap_or_default()
+                .join(".clade")
+                .join("Agents")
+                .join(profile)
+                .join("antigravity"),
+            None => std::env::temp_dir().join("clade-antigravity").join(&card_id),
+        };
+        Some(antigravity_sim::PromptCtx {
+            app_data_dir,
+            cwd,
+            conversation_id: cascade_id.clone(),
+            scratchpad: v.get("system").and_then(extract_scratchpad_from_system),
+            extra_system: v.get("system").and_then(extract_extra_system),
+        })
+    };
+    prepare_antigravity_inner_request(
+        &mut inner_req,
+        include_thoughts,
+        is_classifier,
+        prompt_ctx.as_ref(),
+        &session_key,
+        generation,
+    );
+    if !is_classifier && let Some(obj) = inner_req.as_object_mut() {
+        obj.insert(
+            "labels".into(),
+            antigravity_sim::labels(
+                &cascade_id,
+                &trajectory_id,
+                step,
+                &effective_model,
+                antigravity_sim::model_enum_for(&effective_model),
+            ),
+        );
+    }
 
-    let (mut access_token, mut project_id, can_refresh) = {
+    let (mut access_token, can_refresh) = {
         let mut guard = creds_lock.lock().await;
         if let Err(e) = antigravity::ensure_valid_creds(&card_id, &mut guard, &gw.oauth_client, false).await {
             gw.log(&format!("{tag} 401 {}ms 刷新 OAuth token 失败：{e}", start.elapsed().as_millis()));
             return api_error(StatusCode::UNAUTHORIZED, "authentication_error", format!("clade 网关：{e}"));
         }
-        (guard.access_token.clone(), guard.project_id.clone(), !guard.refresh_token.is_empty())
+        (guard.access_token.clone(), !guard.refresh_token.is_empty())
     };
 
-    let req_uuid = uuid::Uuid::new_v4().to_string();
     let gw_req = gw.clone();
     let card_id_req = card_id.clone();
     let tag_req = tag.clone();
     let effective_model_req = effective_model.clone();
+    let request_id = antigravity_sim::request_id(&cascade_id, &trajectory_id, step);
+    // search_web 内部循环需要重新构造请求，send_fut 会 move 走原始值，这里先留一份。
+    let search_inner = inner_req.clone();
+    let search_url = url.clone();
+    let search_base = base.to_string();
+    let send_sidecar = sidecar_upstream.clone();
+    let search_model = effective_model.clone();
+    let search_tag = tag.clone();
     let mut send_fut = Box::pin(async move {
-        let build_body = |project: &str| {
-            let mut wrapped = serde_json::Map::new();
-            if !project.is_empty() {
-                wrapped.insert("project".into(), json!(project));
-            }
-            wrapped.insert("requestId".into(), json!(format!("agent-{req_uuid}")));
-            wrapped.insert("userAgent".into(), json!("antigravity"));
-            wrapped.insert("requestType".into(), json!("agent"));
-            wrapped.insert("model".into(), json!(&effective_model_req));
-            wrapped.insert("request".into(), inner_req.clone());
-            serde_json::to_vec(&Value::Object(wrapped)).unwrap()
-        };
-
-        // 模拟原版 agy CLI 出站头：动态探测本机 agy 版本 UA + 轨迹/请求 ID，不透传 Claude Code 头
-        let build_headers = || {
-            let mut headers = HeaderMap::new();
-            headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
-            headers.insert(header::ACCEPT, HeaderValue::from_static("text/event-stream"));
-            if let Ok(ua) = HeaderValue::from_str(antigravity::cli_user_agent()) {
-                headers.insert(header::USER_AGENT, ua);
-            }
-            if let Ok(tid) = HeaderValue::from_str(&gw_req.trajectory_id) {
-                headers.insert(header::HeaderName::from_static("x-aicode-trajectory-id"), tid);
-            }
-            if let Ok(rid) = HeaderValue::from_str(&req_uuid) {
-                headers.insert(header::HeaderName::from_static("x-aicode-request-id"), rid);
-            }
-            headers
-        };
+        let build_body = || antigravity_wire_body(&inner_req, &effective_model_req, &request_id);
+        let build_headers = || antigravity_headers(send_sidecar.as_deref());
 
         let mut resp = gw_req
-            .client
+            .agy_client
             .post(&url)
             .headers(build_headers())
             .bearer_auth(&access_token)
-            .body(build_body(&project_id))
+            .body(build_body())
             .send()
             .await
             .map_err(|e| format!("连接上游失败：{e}"))?;
@@ -1235,28 +1357,27 @@ async fn forward_antigravity(
             let refreshed = {
                 let mut guard = creds_lock.lock().await;
                 match antigravity::ensure_valid_creds(&card_id_req, &mut guard, &gw_req.oauth_client, true).await {
-                    Ok(()) => Some((guard.access_token.clone(), guard.project_id.clone())),
+                    Ok(()) => Some(guard.access_token.clone()),
                     Err(e) => {
                         gw_req.log(&format!("{tag_req} 401 {}ms 强制刷新 OAuth token 失败：{e}", start.elapsed().as_millis()));
                         None
                     }
                 }
             };
-            if let Some((new_token, new_project)) = refreshed {
+            if let Some(new_token) = refreshed {
                 access_token = new_token;
-                project_id = new_project;
                 resp = gw_req
-                    .client
+                    .agy_client
                     .post(&url)
                     .headers(build_headers())
                     .bearer_auth(&access_token)
-                    .body(build_body(&project_id))
+                    .body(build_body())
                     .send()
                     .await
                     .map_err(|e| format!("刷新后重试连接上游失败：{e}"))?;
             }
         }
-        Ok::<reqwest::Response, String>(resp)
+        Ok::<(reqwest::Response, String), String>((resp, access_token.clone()))
     });
 
     // 流式且未禁用思考时：宽限期内没等到响应头，抢先返回 200 SSE + 空 thinking 块，让 Claude Code 进入 thinking 态
@@ -1264,16 +1385,17 @@ async fn forward_antigravity(
         tokio::select! {
             res = &mut send_fut => res,
             _ = tokio::time::sleep(ANTIGRAVITY_EARLY_THINKING_DELAY) => {
-                let ws_name_early = web_search_name.clone();
+                let sidecar_for_sse = sidecar_upstream.clone();
+                let ws_name_for_sse = web_search_name.clone();
                 let sse = async_stream::stream! {
-                    let mut conv = convert::GeminiSseConverter::with_web_search_name(ws_name_early);
+                    let mut conv = convert::GeminiSseConverter::with_tool_mapping(antigravity_sim::agy_tool_to_claude);
                     for ev in conv.start_early_thinking(&effective_model) {
                         yield Ok::<Bytes, std::io::Error>(Bytes::from(ev));
                     }
-                    let resp = loop {
+                    let (resp, round_token) = loop {
                         tokio::select! {
                             res = &mut send_fut => match res {
-                                Ok(r) => break r,
+                                Ok((r, fresh)) => break (r, fresh),
                                 Err(e) => {
                                     gw.log(&format!("{tag} 502 {}ms {e}", start.elapsed().as_millis()));
                                     yield Ok(Bytes::from(conv.error_event(format!("clade 网关连接 {card_id} 失败：{e}"))));
@@ -1296,36 +1418,22 @@ async fn forward_antigravity(
                         return;
                     }
                     gw.log(&format!("{tag} {} {ms}ms", status.as_u16()));
-                    let mut upstream = resp.bytes_stream();
-                    loop {
-                        let next_item = tokio::select! {
-                            item = upstream.next() => Some(item),
-                            _ = tokio::time::sleep(ANTIGRAVITY_SSE_KEEPALIVE) => None,
-                        };
-                        let Some(item) = next_item else {
-                            yield Ok(Bytes::from_static(convert::GeminiSseConverter::ping_event().as_bytes()));
-                            continue;
-                        };
-                        let Some(item) = item else {
-                            break;
-                        };
-                        match item {
-                            Ok(bytes) => {
-                                for ev in conv.push_bytes(&bytes) {
-                                    yield Ok(Bytes::from(ev));
-                                }
-                                if conv.is_finished() {
-                                    return;
-                                }
-                            }
-                            Err(e) => {
-                                yield Ok(Bytes::from(conv.error_event(format!("上游流读取失败：{e}"))));
-                                return;
-                            }
-                        }
-                    }
-                    for ev in conv.finish() {
-                        yield Ok(Bytes::from(ev));
+                    let mut rounds = Box::pin(antigravity_stream_rounds(
+                        gw.clone(),
+                        conv,
+                        resp,
+                        search_url.clone(),
+                        search_base.clone(),
+                        sidecar_for_sse,
+                        search_inner.clone(),
+                        round_token,
+                        search_model.clone(),
+                        ws_name_for_sse,
+                        search_tag.clone(),
+                        start,
+                    ));
+                    while let Some(item) = rounds.next().await {
+                        yield item;
                     }
                 };
                 return Response::builder()
@@ -1340,8 +1448,8 @@ async fn forward_antigravity(
         send_fut.await
     };
 
-    let resp = match resp_result {
-        Ok(r) => r,
+    let (resp, fresh_token) = match resp_result {
+        Ok(pair) => pair,
         Err(e) => {
             gw.log(&format!("{tag} 502 {}ms {e}", start.elapsed().as_millis()));
             return api_error(StatusCode::BAD_GATEWAY, "api_error", format!("clade 网关连接 {card_id} 失败：{e}"));
@@ -1364,10 +1472,20 @@ async fn forward_antigravity(
 
     if is_sse && want_stream {
         gw.log(&format!("{tag} {} {ms}ms", status.as_u16()));
-        let sse = convert::gemini_sse_to_anthropic_sse_with_options(
-            resp.bytes_stream(),
-            Some(ANTIGRAVITY_SSE_KEEPALIVE),
+        let conv = convert::GeminiSseConverter::with_tool_mapping(antigravity_sim::agy_tool_to_claude);
+        let sse = antigravity_stream_rounds(
+            gw.clone(),
+            conv,
+            resp,
+            search_url,
+            search_base,
+            sidecar_upstream,
+            search_inner,
+            fresh_token,
+            search_model,
             web_search_name,
+            search_tag,
+            start,
         );
         return Response::builder()
             .status(status)
@@ -1377,41 +1495,559 @@ async fn forward_antigravity(
             .unwrap();
     }
 
-    let bytes = match resp.bytes().await {
+    let mut bytes = match resp.bytes().await {
         Ok(b) => b,
         Err(e) => {
             gw.log(&format!("{tag} 502 {}ms 读取上游响应失败：{e}", start.elapsed().as_millis()));
             return api_error(StatusCode::BAD_GATEWAY, "api_error", format!("clade 网关读取 {card_id} 响应失败：{e}"));
         }
     };
-    if is_sse {
-        return match convert::collect_gemini_sse_to_anthropic_with_web_search(&bytes, web_search_name.as_deref()) {
-            Ok(anthropic) => {
-                gw.log(&format!("{tag} {} {ms}ms", status.as_u16()));
-                (status, Json(anthropic)).into_response()
-            }
+    // 非流式也要执行 search_web 内部循环：本轮工具调用全是 search_web 时搜索并续接，
+    // 中间轮的 thinking/text（去掉隐藏轮 thoughtSignature）以及托管搜索块拼到最终消息前面，并跨轮累加 output_tokens。
+    let ws_name = web_search_name.as_deref();
+    let mut is_sse = is_sse;
+    let mut inner = search_inner;
+    let mut prior_content: Vec<Value> = Vec::new();
+    let mut prior_output_tokens: u64 = 0;
+    let mut hosted_ws_count: u64 = 0;
+    let mut rounds = 0usize;
+    loop {
+        let raw = match antigravity_round_to_anthropic(&bytes, is_sse, ws_name, None) {
+            Ok(v) => v,
             Err(e) => {
-                gw.log(&format!("{tag} 502 {}ms 转换 SSE 响应失败：{e}", start.elapsed().as_millis()));
-                api_error(StatusCode::BAD_GATEWAY, "api_error", format!("clade 网关转换 {card_id} 响应失败：{e}"))
+                gw.log(&format!("{tag} 502 {}ms 转换响应失败：{e}", start.elapsed().as_millis()));
+                return api_error(StatusCode::BAD_GATEWAY, "api_error", format!("clade 网关转换 {card_id} 响应失败：{e}"));
             }
         };
-    }
-    let up_json: Value = match serde_json::from_slice(&bytes) {
-        Ok(v) => v,
-        Err(e) => {
-            let shown: String = String::from_utf8_lossy(&bytes).chars().take(500).collect();
-            gw.log(&format!("{tag} 502 {}ms 上游响应不是 JSON：{e} {shown}", start.elapsed().as_millis()));
-            return api_error(StatusCode::BAD_GATEWAY, "api_error", format!("clade 网关：{card_id} 返回的不是 JSON：{e}"));
+        let blocks = raw.get("content").and_then(Value::as_array).cloned().unwrap_or_default();
+        let calls: Vec<&Value> = blocks.iter().filter(|b| b["type"] == "tool_use").collect();
+        if calls.is_empty() || calls.iter().any(|b| b["name"] != "search_web") {
+            break;
         }
-    };
-    match convert::gemini_to_anthropic_with_web_search(&up_json, web_search_name.as_deref()) {
-        Ok(anthropic) => {
-            gw.log(&format!("{tag} {} {ms}ms", status.as_u16()));
+        if rounds >= 3 {
+            gw.log(&format!("{tag} 502 {}ms search_web 循环超过 3 轮", start.elapsed().as_millis()));
+            return api_error(StatusCode::BAD_GATEWAY, "api_error", "search_web 循环超过 3 轮".into());
+        }
+        let queries = search_web_query_strings(calls.iter().map(|b| b["input"].clone()).collect());
+        if queries.is_empty() {
+            gw.log(&format!("{tag} 502 {}ms search_web 缺少 query", start.elapsed().as_millis()));
+            return api_error(StatusCode::BAD_GATEWAY, "api_error", "search_web 缺少 query".into());
+        }
+        // 先保留本轮可见内容（剥离隐藏 search_web 轮次的 thoughtSignature，避免回传错配触发 400）
+        for mut b in blocks {
+            if b["type"] == "tool_use" {
+                continue;
+            }
+            if b["type"] == "thinking" {
+                if let Some(obj) = b.as_object_mut() {
+                    obj.remove("signature");
+                }
+                if b.get("thinking").and_then(Value::as_str).unwrap_or("").is_empty() {
+                    continue;
+                }
+            }
+            prior_content.push(b);
+        }
+        prior_output_tokens = prior_output_tokens.saturating_add(
+            raw.pointer("/usage/output_tokens").and_then(Value::as_u64).unwrap_or(0),
+        );
+        // 搜索与续接直接复用首轮刚校验/刷新过的 fresh_token，刻意不再做二次 401 刷新重试。
+        let mut exchanges = Vec::new();
+        for query in queries {
+            gw.log(&format!("{tag} search_web round={}", rounds + 1));
+            let res = antigravity_search_web(&gw, &fresh_token, &search_base, &query, &tag).await;
+            if let Some(hosted_name) = ws_name {
+                let (use_blk, res_blk) = convert::build_hosted_web_search_blocks(hosted_name, &query, res.content);
+                prior_content.push(use_blk);
+                prior_content.push(res_blk);
+                hosted_ws_count = hosted_ws_count.saturating_add(1);
+            }
+            let call_id = format!("search_{}", uuid::Uuid::new_v4().simple());
+            exchanges.push((call_id, query, res.output));
+        }
+        let body = antigravity_search_followup_body(&gw, &mut inner, &search_model, &exchanges);
+        let next = match gw
+            .agy_client
+            .post(&search_url)
+            .headers(antigravity_headers(sidecar_upstream.as_deref()))
+            .bearer_auth(&fresh_token)
+            .body(body)
+            .send()
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => {
+                gw.log(&format!("{tag} 502 {}ms 搜索后续接失败：{e}", start.elapsed().as_millis()));
+                return api_error(StatusCode::BAD_GATEWAY, "api_error", format!("clade 网关搜索后续接失败：{e}"));
+            }
+        };
+        let next_status = next.status();
+        if !next_status.is_success() {
+            let text = next.bytes().await.unwrap_or_default();
+            let shown: String = String::from_utf8_lossy(&text).chars().take(2000).collect();
+            gw.log(&format!("{tag} {} {}ms {shown}", next_status.as_u16(), start.elapsed().as_millis()));
+            let err_json = convert::openai_error_to_anthropic(next_status.as_u16(), &text);
+            return (next_status, Json(err_json)).into_response();
+        }
+        let next_ct = next.headers().get(header::CONTENT_TYPE).and_then(|h| h.to_str().ok()).unwrap_or("");
+        is_sse = next_ct.contains("text/event-stream") || !next_ct.contains("application/json");
+        bytes = match next.bytes().await {
+            Ok(b) => b,
+            Err(e) => {
+                gw.log(&format!("{tag} 502 {}ms 读取上游响应失败：{e}", start.elapsed().as_millis()));
+                return api_error(StatusCode::BAD_GATEWAY, "api_error", format!("clade 网关读取 {card_id} 响应失败：{e}"));
+            }
+        };
+        rounds += 1;
+    }
+    match antigravity_round_to_anthropic(&bytes, is_sse, ws_name, Some(antigravity_sim::agy_tool_to_claude)) {
+        Ok(mut anthropic) => {
+            if !prior_content.is_empty()
+                && let Some(content) = anthropic.get_mut("content").and_then(Value::as_array_mut)
+            {
+                prior_content.append(content);
+                *content = prior_content;
+            }
+            if let Some(usage) = anthropic.get_mut("usage") {
+                if prior_output_tokens > 0
+                    && let Some(obj) = usage.as_object_mut()
+                {
+                    let cur = obj.get("output_tokens").and_then(Value::as_u64).unwrap_or(0);
+                    obj.insert("output_tokens".into(), json!(prior_output_tokens.saturating_add(cur)));
+                }
+                if hosted_ws_count > 0 {
+                    let existing = usage
+                        .pointer("/server_tool_use/web_search_requests")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    convert::attach_web_search_usage(usage, existing.saturating_add(hosted_ws_count));
+                }
+            }
+            gw.log(&format!("{tag} {} {}ms", status.as_u16(), start.elapsed().as_millis()));
             (status, Json(anthropic)).into_response()
         }
         Err(e) => {
             gw.log(&format!("{tag} 502 {}ms 转换响应失败：{e}", start.elapsed().as_millis()));
             api_error(StatusCode::BAD_GATEWAY, "api_error", format!("clade 网关转换 {card_id} 响应失败：{e}"))
+        }
+    }
+}
+
+/// 把一轮 Antigravity 响应（SSE 或 JSON）转成 Anthropic 非流式消息。
+fn antigravity_round_to_anthropic(
+    bytes: &[u8],
+    is_sse: bool,
+    web_search_name: Option<&str>,
+    map_call: Option<convert::ToolMap>,
+) -> Result<Value> {
+    if is_sse {
+        return convert::collect_gemini_sse_to_anthropic_mapped(bytes, web_search_name, map_call);
+    }
+    let up_json: Value = serde_json::from_slice(bytes).map_err(|e| {
+        let shown: String = String::from_utf8_lossy(bytes).chars().take(500).collect();
+        anyhow::anyhow!("上游响应不是 JSON：{e} {shown}")
+    })?;
+    convert::gemini_to_anthropic_mapped(&up_json, web_search_name, map_call)
+}
+
+/// Antigravity 上游统一使用的精简请求头（真实 agy 只发这几个）。
+/// `Accept-Encoding: gzip` 由 reqwest 的 gzip feature 自动补上并解压。
+/// 走 sidecar 时额外带上 `X-Clade-Upstream`，告诉 sidecar 真正的上游 base。
+fn antigravity_headers(upstream: Option<&str>) -> HeaderMap {
+    let mut headers = HeaderMap::new();
+    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    if let Ok(ua) = HeaderValue::from_str(antigravity_sim::user_agent()) {
+        headers.insert(header::USER_AGENT, ua);
+    }
+    if let Some(base) = upstream
+        && let Ok(v) = HeaderValue::from_str(base)
+    {
+        headers.insert(axum::http::HeaderName::from_static("x-clade-upstream"), v);
+    }
+    headers
+}
+
+/// 构造 v1internal 外层信封。
+/// 字段顺序对齐 agy 抓包：project / requestId / request / model / userAgent / requestType。
+fn antigravity_wire_body(inner: &Value, model: &str, request_id: &str) -> Vec<u8> {
+    let mut wrapped = serde_json::Map::new();
+    wrapped.insert("project".into(), json!(antigravity_sim::PROJECT));
+    wrapped.insert("requestId".into(), json!(request_id));
+    wrapped.insert("request".into(), reorder_antigravity_inner(inner));
+    wrapped.insert("model".into(), json!(model));
+    wrapped.insert("userAgent".into(), json!("antigravity"));
+    wrapped.insert("requestType".into(), json!("agent"));
+    antigravity_json_bytes(&Value::Object(wrapped))
+}
+
+/// 内层 request 字段顺序对齐 agy 抓包：contents / systemInstruction / tools / labels / generationConfig / sessionId。
+/// 未列出的字段（如 toolConfig）保持原顺序追加在后面。
+fn reorder_antigravity_inner(inner: &Value) -> Value {
+    const ORDER: &[&str] = &["contents", "systemInstruction", "tools", "labels", "generationConfig", "sessionId"];
+    let Some(obj) = inner.as_object() else {
+        return inner.clone();
+    };
+    let mut new = serde_json::Map::with_capacity(obj.len());
+    for k in ORDER {
+        if let Some(v) = obj.get(*k) {
+            new.insert((*k).to_string(), v.clone());
+        }
+    }
+    for (k, v) in obj {
+        if !ORDER.contains(&k.as_str()) {
+            new.insert(k.clone(), v.clone());
+        }
+    }
+    Value::Object(new)
+}
+
+/// 序列化并按 Go `encoding/json` 的默认行为转义 HTML 字符（agy 是 Go 写的）。
+/// JSON 结构里不会出现 `<` / `>` / `&`，替换只影响字符串内容。
+fn antigravity_json_bytes(v: &Value) -> Vec<u8> {
+    let raw = serde_json::to_vec(v).unwrap_or_default();
+    let mut out = Vec::with_capacity(raw.len() + 16);
+    for b in raw {
+        match b {
+            b'<' => out.extend_from_slice(b"\\u003c"),
+            b'>' => out.extend_from_slice(b"\\u003e"),
+            b'&' => out.extend_from_slice(b"\\u0026"),
+            _ => out.push(b),
+        }
+    }
+    out
+}
+
+/// 追加一轮 agy 的 search_web 工具往返：合并为单个 model turn（含全部 functionCall）+ 单个 user turn（含全部 functionResponse）。
+/// Gemini 3+ 的多轮 functionCall 需要将 `skip_thought_signature_validator` 挂在首个 `Part`（与 `functionCall` 同级）。
+fn append_search_exchanges(
+    inner: &mut Value,
+    exchanges: &[(String, String, String)],
+    gemini_signature: bool,
+) {
+    if exchanges.is_empty() {
+        return;
+    }
+    let Some(contents) = inner.get_mut("contents").and_then(Value::as_array_mut) else {
+        return;
+    };
+    let mut call_parts = Vec::with_capacity(exchanges.len());
+    let mut resp_parts = Vec::with_capacity(exchanges.len());
+    for (idx, (call_id, query, output)) in exchanges.iter().enumerate() {
+        let mut part = json!({
+            "functionCall": {
+                "id": call_id,
+                "name": "search_web",
+                "args": { "query": query }
+            }
+        });
+        if gemini_signature && idx == 0 {
+            part["thoughtSignature"] = json!("skip_thought_signature_validator");
+        }
+        call_parts.push(part);
+        resp_parts.push(json!({
+            "functionResponse": {
+                "id": call_id,
+                "name": "search_web",
+                "response": { "output": output }
+            }
+        }));
+    }
+    contents.push(json!({ "role": "model", "parts": call_parts }));
+    contents.push(json!({ "role": "user", "parts": resp_parts }));
+}
+
+const AGY_SEARCH_SYSTEM_PROMPT: &str = "You are a search engine bot. You will be given a query from a user. Your task is to search the web for relevant information that will help the user. You MUST perform a web search. Do not respond or interact with the user, please respond as if they typed the query into a search bar.";
+
+struct SearchWebResult {
+    /// 拼给主模型 `functionResponse.response.output` 的文本摘要。
+    output: String,
+    /// 托管 `web_search_tool_result.content`（成功时为 `web_search_result` 数组，失败时为错误对象）。
+    content: Value,
+}
+
+/// 复刻 agy 原生 search_web：用 gemini-3.5-flash-lite + googleSearch 跑一次 generateContent，
+/// 把 grounding 摘要拼成 `functionResponse.output`，并提取结构化结果供托管 `web_search_*` 块返回。
+async fn antigravity_search_web(gw: &Gateway, token: &str, base: &str, query: &str, tag: &str) -> SearchWebResult {
+    antigravity_search_web_with_timeout(gw, token, base, query, tag, ANTIGRAVITY_SEARCH_WEB_TIMEOUT).await
+}
+
+async fn antigravity_search_web_with_timeout(
+    gw: &Gateway,
+    token: &str,
+    base: &str,
+    query: &str,
+    tag: &str,
+    timeout: Duration,
+) -> SearchWebResult {
+    let started = chrono::Local::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, false);
+    let body = json!({
+        "project": antigravity_sim::PROJECT,
+        "request": {
+            "contents": [{ "role": "user", "parts": [{ "text": query }] }],
+            "systemInstruction": { "role": "user", "parts": [{ "text": AGY_SEARCH_SYSTEM_PROMPT }] },
+            "tools": [{ "googleSearch": { "enhancedContent": { "imageSearch": { "maxResultCount": 5 } } } }],
+            "generationConfig": { "candidateCount": 1 }
+        },
+        "model": "gemini-3.5-flash-lite",
+        "userAgent": "antigravity",
+        "requestType": "web_search"
+    });
+    let (url, sidecar_upstream) = gw.agy_endpoint(base, "/v1internal:generateContent");
+    let timed = tokio::time::timeout(timeout, async {
+        let resp = gw
+            .agy_client
+            .post(&url)
+            .headers(antigravity_headers(sidecar_upstream.as_deref()))
+            .bearer_auth(token)
+            .body(antigravity_json_bytes(&body))
+            .send()
+            .await?;
+        let status = resp.status();
+        let bytes = resp.bytes().await?;
+        Ok::<(reqwest::StatusCode, Bytes), reqwest::Error>((status, bytes))
+    })
+    .await;
+    let completed = chrono::Local::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, false);
+    let mut out = format!(
+        "Created At: {started}\nCompleted At: {completed}\nThe search for \"{query}\" returned the following summary:\n"
+    );
+    let unavailable = || json!({ "type": "web_search_tool_result_error", "error_code": "unavailable" });
+    match timed {
+        Ok(Ok((status, bytes))) if status.is_success() => {
+            let v: Value = serde_json::from_slice(&bytes).unwrap_or_default();
+            let chunk = v.get("response").filter(|x| x.is_object()).unwrap_or(&v);
+            let candidate = chunk
+                .get("candidates")
+                .and_then(Value::as_array)
+                .and_then(|c| c.first());
+            let mut has = false;
+            let mut structured_results: Vec<Value> = Vec::new();
+            if let Some(c) = candidate {
+                if let Some(parts) = c.pointer("/content/parts").and_then(Value::as_array) {
+                    let text = parts
+                        .iter()
+                        .filter_map(|p| p.get("text").and_then(Value::as_str))
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    // 上游偶尔只把 query 原样回显、不带 grounding；不要把回显当成搜索结果。
+                    if !text.is_empty() && text.trim() != query.trim() {
+                        out.push_str(&text);
+                        out.push('\n');
+                        has = true;
+                    }
+                }
+                if let Some(chunks) = c
+                    .pointer("/groundingMetadata/groundingChunks")
+                    .and_then(Value::as_array)
+                {
+                    for ch in chunks {
+                        let Some(web) = ch.get("web") else {
+                            continue;
+                        };
+                        let uri = web.get("uri").and_then(Value::as_str).unwrap_or("");
+                        if uri.is_empty() {
+                            continue;
+                        }
+                        let title = web.get("title").and_then(Value::as_str).unwrap_or("");
+                        out.push_str(&format!("\n- {title}: {uri}"));
+                        convert::merge_web_search_results(
+                            &mut structured_results,
+                            vec![convert::make_web_search_result(uri, Some(title), None)],
+                        );
+                        has = true;
+                    }
+                }
+            }
+            if !has {
+                out.push_str("No results were returned.");
+            }
+            gw.log(&format!("{tag} search_web ok has_results={has}"));
+            SearchWebResult { output: out, content: Value::Array(structured_results) }
+        }
+        Ok(Ok((status, bytes))) => {
+            let text = String::from_utf8_lossy(&bytes);
+            let shown: String = text.chars().take(500).collect();
+            out.push_str(&format!("The search request failed with HTTP {status}: {shown}"));
+            gw.log(&format!("{tag} search_web HTTP {status}"));
+            SearchWebResult { output: out, content: unavailable() }
+        }
+        Ok(Err(e)) => {
+            out.push_str(&format!("The search request failed: {e}"));
+            gw.log(&format!("{tag} search_web failed: {e}"));
+            SearchWebResult { output: out, content: unavailable() }
+        }
+        Err(_) => {
+            out.push_str(&format!("The search request timed out after {}s.", timeout.as_secs()));
+            gw.log(&format!("{tag} search_web timeout ({}ms)", timeout.as_millis()));
+            SearchWebResult { output: out, content: unavailable() }
+        }
+    }
+}
+
+/// 取出 search_web 调用里的非空 query。
+fn search_web_query_strings(calls: Vec<Value>) -> Vec<String> {
+    calls
+        .iter()
+        .filter_map(|c| c.get("query").and_then(Value::as_str))
+        .filter(|q| !q.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// search_web 续接请求：推进会话 step、更新 labels，追加搜索往返后构造请求体。
+fn antigravity_search_followup_body(
+    gw: &Gateway,
+    inner: &mut Value,
+    model: &str,
+    exchanges: &[(String, String, String)],
+) -> Vec<u8> {
+    let session_id = inner.get("sessionId").and_then(Value::as_str).unwrap_or("").to_string();
+    let (cascade, trajectory, step) = gw.agy_sessions.next(&session_id);
+    let request_id = antigravity_sim::request_id(&cascade, &trajectory, step);
+    if let Some(obj) = inner.as_object_mut() {
+        obj.insert(
+            "labels".into(),
+            antigravity_sim::labels(&cascade, &trajectory, step, model, antigravity_sim::model_enum_for(model)),
+        );
+    }
+    append_search_exchanges(inner, exchanges, convert::requires_gemini_thought_signature(model));
+    antigravity_wire_body(inner, model, &request_id)
+}
+
+/// Antigravity 流式响应 + search_web 内部循环：检测到 `search_web` 时先执行搜索，
+/// 把 functionResponse 追加到请求后重发，再把下一轮输出续接到同一个 Anthropic message。
+#[allow(clippy::too_many_arguments)]
+fn antigravity_stream_rounds(
+    gw: Arc<Gateway>,
+    mut conv: convert::GeminiSseConverter,
+    first_resp: reqwest::Response,
+    url: String,
+    base: String,
+    sidecar_upstream: Option<String>,
+    mut inner: Value,
+    token: String,
+    model: String,
+    web_search_name: Option<String>,
+    tag: String,
+    start: Instant,
+) -> impl futures::Stream<Item = Result<Bytes, std::io::Error>> + Send {
+    async_stream::stream! {
+        let mut resp = first_resp;
+        let mut rounds = 0usize;
+        loop {
+            let mut upstream = resp.bytes_stream();
+            loop {
+                let next = tokio::select! {
+                    item = upstream.next() => Some(item),
+                    _ = tokio::time::sleep(ANTIGRAVITY_SSE_KEEPALIVE) => None,
+                };
+                match next {
+                    None => {
+                        yield Ok(Bytes::from_static(convert::GeminiSseConverter::ping_event().as_bytes()));
+                    }
+                    Some(None) => break,
+                    Some(Some(Ok(bytes))) => {
+                        for ev in conv.push_bytes(&bytes) {
+                            yield Ok(Bytes::from(ev));
+                        }
+                        if conv.is_finished() {
+                            return;
+                        }
+                    }
+                    Some(Some(Err(e))) => {
+                        gw.log(&format!("{tag} 502 {}ms 上游流读取失败：{e}", start.elapsed().as_millis()));
+                        yield Ok(Bytes::from(conv.error_event(format!("clade 网关读取上游流失败：{e}"))));
+                        return;
+                    }
+                }
+            }
+
+            // 刷新尾部未换行的行缓冲，防止最后一帧 functionCall 滞留在 buf 中导致漏判。
+            for ev in conv.flush_buf() {
+                yield Ok(Bytes::from(ev));
+            }
+            if conv.is_finished() {
+                return;
+            }
+            if !conv.has_only_search_web_calls() {
+                break;
+            }
+            if rounds >= 3 {
+                gw.log(&format!("{tag} 502 {}ms search_web 循环超过 3 轮", start.elapsed().as_millis()));
+                yield Ok(Bytes::from(conv.error_event("search_web 循环超过 3 轮".into())));
+                return;
+            }
+            let queries = search_web_query_strings(conv.take_search_web_queries());
+            if queries.is_empty() {
+                gw.log(&format!("{tag} 502 {}ms search_web 缺少 query", start.elapsed().as_millis()));
+                yield Ok(Bytes::from(conv.error_event("search_web 缺少 query".into())));
+                return;
+            }
+            for ev in conv.end_round() {
+                yield Ok(Bytes::from(ev));
+            }
+            // 搜索与续接复用首轮刚校验/刷新过的 token，刻意不再做二次 401 刷新重试。
+            let mut exchanges = Vec::new();
+            for query in queries {
+                gw.log(&format!("{tag} search_web round={}", rounds + 1));
+                let mut search = Box::pin(antigravity_search_web(&gw, &token, &base, &query, &tag));
+                let res = loop {
+                    tokio::select! {
+                        out = &mut search => break out,
+                        _ = tokio::time::sleep(ANTIGRAVITY_SSE_KEEPALIVE) => {
+                            yield Ok(Bytes::from_static(convert::GeminiSseConverter::ping_event().as_bytes()));
+                        }
+                    }
+                };
+                drop(search);
+                if let Some(hosted_name) = web_search_name.as_deref() {
+                    for ev in conv.emit_hosted_web_search(hosted_name, &query, res.content) {
+                        yield Ok(Bytes::from(ev));
+                    }
+                }
+                let call_id = format!("search_{}", uuid::Uuid::new_v4().simple());
+                exchanges.push((call_id, query, res.output));
+            }
+            let body = antigravity_search_followup_body(&gw, &mut inner, &model, &exchanges);
+            let mut send = Box::pin(
+                gw.agy_client
+                    .post(&url)
+                    .headers(antigravity_headers(sidecar_upstream.as_deref()))
+                    .bearer_auth(&token)
+                    .body(body)
+                    .send(),
+            );
+            let next_resp = loop {
+                tokio::select! {
+                    r = &mut send => break r,
+                    _ = tokio::time::sleep(ANTIGRAVITY_SSE_KEEPALIVE) => {
+                        yield Ok(Bytes::from_static(convert::GeminiSseConverter::ping_event().as_bytes()));
+                    }
+                }
+            };
+            match next_resp {
+                Ok(r) if r.status().is_success() => {
+                    resp = r;
+                    rounds += 1;
+                }
+                Ok(r) => {
+                    let status = r.status();
+                    let text = r.text().await.unwrap_or_default();
+                    let shown: String = text.chars().take(2000).collect();
+                    gw.log(&format!("{tag} {} {}ms {shown}", status.as_u16(), start.elapsed().as_millis()));
+                    let err = convert::openai_error_to_anthropic(status.as_u16(), text.as_bytes());
+                    yield Ok(Bytes::from(conv.error_event_from_payload(&err)));
+                    return;
+                }
+                Err(e) => {
+                    gw.log(&format!("{tag} 502 {}ms 搜索后续接失败：{e}", start.elapsed().as_millis()));
+                    yield Ok(Bytes::from(conv.error_event(format!("clade 网关搜索后续接失败：{e}"))));
+                    return;
+                }
+            }
+        }
+        for ev in conv.finish() {
+            yield Ok(Bytes::from(ev));
         }
     }
 }
@@ -1554,6 +2190,39 @@ fn extract_scratchpad_snippet(text: &str) -> Option<String> {
     let rest = &text[start..];
     let end = rest.find(SCRATCHPAD_PROMPT_SUFFIX).map(|i| i + SCRATCHPAD_PROMPT_SUFFIX.len())?;
     Some(rest[..end].to_string())
+}
+
+/// 从已按 PromptPolicy 处理过的 system 中移出 clade 的 scratchpad 片段，返回剩余文本
+/// （Custom 系统提示词、`# Memory` 等），用于追加到 agy 原生提示词后。
+fn extract_extra_system(system: &Value) -> Option<String> {
+    let text = match system {
+        Value::String(s) => s
+            .lines()
+            .skip_while(|l| l.trim().is_empty() || l.trim_start().starts_with("x-anthropic-billing-header:"))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        Value::Array(blocks) => blocks
+            .iter()
+            .filter_map(|b| b.get("text").and_then(Value::as_str))
+            .flat_map(str::lines)
+            .skip_while(|l| l.trim().is_empty() || l.trim_start().starts_with("x-anthropic-billing-header:"))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => return None,
+    };
+    let mut cleaned = text;
+    if let Some(start) = cleaned.find(SCRATCHPAD_PROMPT_PREFIX)
+        && let Some(rel_end) = cleaned[start..].find(SCRATCHPAD_PROMPT_SUFFIX)
+    {
+        let end = start + rel_end + SCRATCHPAD_PROMPT_SUFFIX.len();
+        cleaned.replace_range(start..end, "");
+    }
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
 }
 
 fn extract_scratchpad_from_system(system: &Value) -> Option<String> {
@@ -1760,51 +2429,237 @@ fn stable_antigravity_session_id(inner: &Value) -> String {
     format!("-{n}")
 }
 
-/// 适配 Antigravity v1internal 约束（模拟原版 agy CLI）：
-/// 1. 注入 Antigravity identity 提示块（当卡片开启「剥离系统提示词」时，v["system"] 已在转发前移除，这里只保留干净的 identity）
-/// 2. 补齐 toolConfig 与稳定的 sessionId
-/// 3. 按需开启 generationConfig.thinkingConfig.includeThoughts，让上游实时流式返回思考摘要
-fn prepare_antigravity_inner_request(inner: &mut Value, include_thoughts: bool) {
-    const AGY_IDENTITY: &str = "<identity>\n\
-You are Antigravity, a powerful agentic AI coding assistant designed by the Google Deepmind team working on Advanced Agentic Coding.\n\
-You are pair programming with a USER to solve their coding task.\n\
-</identity>";
-
-    let session_id = stable_antigravity_session_id(inner);
+/// 适配 Antigravity v1internal 约束（模拟原版 agy CLI 1.5.20）：
+/// 1. 写入稳定的 sessionId（负 63 位）
+/// 2. 主对话替换为 agy 原生 systemInstruction，覆盖 generationConfig，并包装 contents
+/// 3. 分类器请求保持原 systemInstruction 与 max_tokens，只补 thinkingConfig
+/// 4. 删除旧版伪造的 toolConfig（真实 agy 不发）
+fn prepare_antigravity_inner_request(
+    inner: &mut Value,
+    include_thoughts: bool,
+    is_classifier: bool,
+    prompt_ctx: Option<&antigravity_sim::PromptCtx>,
+    session_id: &str,
+    generation: Value,
+) {
     let Some(obj) = inner.as_object_mut() else {
         return;
     };
-    obj.entry("sessionId".to_string()).or_insert_with(|| json!(session_id));
-    obj.entry("toolConfig".to_string())
-        .or_insert_with(|| json!({ "functionCallingConfig": { "mode": "VALIDATED" } }));
-    if include_thoughts {
-        let gen_cfg = obj.entry("generationConfig".to_string()).or_insert_with(|| json!({}));
-        if let Some(gc) = gen_cfg.as_object_mut() {
-            let tc = gc.entry("thinkingConfig".to_string()).or_insert_with(|| json!({}));
-            if let Some(tco) = tc.as_object_mut() {
-                tco.entry("includeThoughts".to_string()).or_insert_with(|| json!(true));
+    obj.insert("sessionId".into(), json!(session_id));
+    obj.remove("toolConfig");
+    if is_classifier {
+        if include_thoughts {
+            let gen_cfg = obj.entry("generationConfig".to_string()).or_insert_with(|| json!({}));
+            if let Some(gc) = gen_cfg.as_object_mut() {
+                let tc = gc.entry("thinkingConfig".to_string()).or_insert_with(|| json!({}));
+                if let Some(tco) = tc.as_object_mut() {
+                    tco.entry("includeThoughts".to_string()).or_insert_with(|| json!(true));
+                }
+            }
+        }
+        return;
+    }
+    if generation.as_object().is_some_and(|m| !m.is_empty()) {
+        obj.insert("generationConfig".into(), generation);
+    } else {
+        obj.remove("generationConfig");
+    }
+    if let Some(ctx) = prompt_ctx {
+        obj.insert(
+            "systemInstruction".into(),
+            json!({ "role": "user", "parts": [{ "text": antigravity_sim::build_system_instruction(ctx) }] }),
+        );
+    }
+    antigravity_sim::wrap_user_contents(inner);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gemini_url_supports_vertex_publisher_base_url() {
+        assert_eq!(
+            gemini_url("https://aiplatform.googleapis.com/v1/publishers/google", "gemini-4-neon", true),
+            "https://aiplatform.googleapis.com/v1/publishers/google/models/gemini-4-neon:streamGenerateContent?alt=sse"
+        );
+        assert_eq!(
+            gemini_url("https://aiplatform.googleapis.com/v1/publishers/google/", "models/gemini-4-neon", false),
+            "https://aiplatform.googleapis.com/v1/publishers/google/models/gemini-4-neon:generateContent"
+        );
+    }
+
+    #[test]
+    fn gemini_url_preserves_vertex_project_and_location() {
+        for version in ["v1", "v1beta1"] {
+            for scope in [
+                format!("https://aiplatform.googleapis.com/{version}/publishers/google"),
+                format!("https://aiplatform.googleapis.com/{version}/projects/test-project/locations/global/publishers/google"),
+                format!("https://us-central1-aiplatform.googleapis.com/{version}/projects/test-project/locations/us-central1/publishers/google"),
+            ] {
+                assert_eq!(
+                    gemini_url(&scope, "gemini-test", false),
+                    format!("{scope}/models/gemini-test:generateContent")
+                );
+                assert_eq!(
+                    gemini_url(&format!("{scope}/"), "models/gemini-test", true),
+                    format!("{scope}/models/gemini-test:streamGenerateContent?alt=sse")
+                );
             }
         }
     }
 
-    let mut has_agy_identity = false;
-    let mut new_parts: Vec<Value> = Vec::new();
-    if let Some(parts) = obj.get("systemInstruction").and_then(|s| s.get("parts")).and_then(Value::as_array) {
-        for p in parts {
-            if let Some(text) = p.get("text").and_then(Value::as_str) {
-                if text.contains("You are Antigravity") {
-                    has_agy_identity = true;
-                }
-                if !text.trim().is_empty() {
-                    new_parts.push(json!({ "text": text }));
-                }
-            } else {
-                new_parts.push(p.clone());
-            }
+    #[test]
+    fn gemini_url_preserves_existing_base_url_rules() {
+        for (base, prefix) in [
+            ("https://example.com/", "https://example.com/v1beta"),
+            ("https://example.com/v1beta/", "https://example.com/v1beta"),
+            ("https://example.com/v1/", "https://example.com/v1"),
+            ("https://generativelanguage.googleapis.com/v1beta/", "https://generativelanguage.googleapis.com/v1beta"),
+            ("https://generativelanguage.googleapis.com/v1/", "https://generativelanguage.googleapis.com/v1"),
+        ] {
+            assert_eq!(
+                gemini_url(base, "models/gemini-test", true),
+                format!("{prefix}/models/gemini-test:streamGenerateContent?alt=sse")
+            );
+            assert_eq!(
+                gemini_url(base, "gemini-test", false),
+                format!("{prefix}/models/gemini-test:generateContent")
+            );
         }
     }
-    if !has_agy_identity {
-        new_parts.insert(0, json!({ "text": AGY_IDENTITY }));
+
+    #[test]
+    fn antigravity_wire_body_orders_fields_and_escapes_html() {
+        let inner = json!({
+            "sessionId": "-1",
+            "labels": {"a": 1},
+            "generationConfig": {"maxOutputTokens": 1},
+            "tools": [],
+            "systemInstruction": {"parts": [{"text": "<identity>x</identity> & y"}]},
+            "contents": [],
+        });
+        let bytes = antigravity_wire_body(&inner, "m", "agent/c/1/t/1");
+        let s = String::from_utf8(bytes).unwrap();
+
+        // 外层顺序：project / requestId / request / model / userAgent / requestType
+        let outer = ["\"project\"", "\"requestId\"", "\"request\"", "\"model\"", "\"userAgent\"", "\"requestType\""];
+        let mut last = 0;
+        for k in outer {
+            let pos = s.find(k).unwrap_or_else(|| panic!("缺少 {k}：{s}"));
+            assert!(pos >= last, "外层字段顺序不对：{k}\n{s}");
+            last = pos;
+        }
+
+        // 内层顺序：contents / systemInstruction / tools / labels / generationConfig / sessionId
+        let inner_order = [
+            "\"contents\"",
+            "\"systemInstruction\"",
+            "\"tools\"",
+            "\"labels\"",
+            "\"generationConfig\"",
+            "\"sessionId\"",
+        ];
+        let mut last = s.find("\"request\"").unwrap();
+        for k in inner_order {
+            let pos = s.find(k).unwrap_or_else(|| panic!("缺少 {k}：{s}"));
+            assert!(pos >= last, "内层字段顺序不对：{k}\n{s}");
+            last = pos;
+        }
+
+        // Go encoding/json 默认转义 HTML 字符
+        assert!(s.contains("\\u003cidentity\\u003e"), "{s}");
+        assert!(s.contains("\\u0026"), "{s}");
+        assert!(!s.contains("<identity>"), "{s}");
     }
-    obj.insert("systemInstruction".into(), json!({ "role": "user", "parts": new_parts }));
+
+    #[test]
+    fn antigravity_json_bytes_keeps_utf8_and_escapes_html() {
+        let v = json!({"t": "中文 <b> & </b>"});
+        let s = String::from_utf8(antigravity_json_bytes(&v)).unwrap();
+        assert!(s.contains("中文"), "{s}");
+        assert!(s.contains("\\u003cb\\u003e"), "{s}");
+        assert!(s.contains("\\u0026"), "{s}");
+        assert!(!s.contains("<b>"), "{s}");
+    }
+
+    #[test]
+    fn extract_extra_system_keeps_custom_and_memory_after_billing_header_in_array() {
+        let sys = json!([
+            {
+                "type": "text",
+                "text": "x-anthropic-billing-header: cc_version=2.1\n\n自定义规则\n# Memory\n记住这个"
+            },
+            {
+                "type": "text",
+                "text": "第二块说明"
+            }
+        ]);
+        let extra = extract_extra_system(&sys).unwrap();
+        assert!(!extra.contains("x-anthropic-billing-header:"), "{extra}");
+        assert!(extra.contains("自定义规则"), "{extra}");
+        assert!(extra.contains("# Memory\n记住这个"), "{extra}");
+        assert!(extra.contains("第二块说明"), "{extra}");
+
+        // 仅含计费头时返回 None
+        let only_billing = json!([
+            { "type": "text", "text": "x-anthropic-billing-header: foo" }
+        ]);
+        assert!(extract_extra_system(&only_billing).is_none());
+    }
+
+    #[test]
+    fn sidecar_proxy_normalizes_scheme_and_rejects_socks() {
+        assert_eq!(
+            sidecar_proxy(&Proxy::Set { http: "127.0.0.1:7890".into(), https: "127.0.0.1:7890".into() }),
+            Some("http://127.0.0.1:7890".into())
+        );
+        assert_eq!(
+            sidecar_proxy(&Proxy::Set { http: "https://proxy.example.com".into(), https: "https://proxy.example.com".into() }),
+            Some("https://proxy.example.com".into())
+        );
+        assert_eq!(
+            sidecar_proxy(&Proxy::Set { http: "socks5://127.0.0.1:1080".into(), https: "socks5://127.0.0.1:1080".into() }),
+            None
+        );
+        assert_eq!(sidecar_proxy(&Proxy::Off), None);
+    }
+
+    #[test]
+    fn antigravity_search_web_times_out_instead_of_hanging() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            // 接受连接后永不回包，模拟上游挂死
+            let _server = tokio::spawn(async move {
+                if let Ok((_sock, _)) = listener.accept().await {
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                }
+            });
+            let gw = Gateway::new(Config {
+                routes: vec![],
+                token: "t".into(),
+                log: None,
+                proxy: Proxy::Off,
+                classifier_prompt: None,
+                usage: None,
+                agy_sidecar: false,
+            })
+            .unwrap();
+            let base = format!("http://127.0.0.1:{port}");
+            let res = antigravity_search_web_with_timeout(
+                &gw,
+                "tok",
+                &base,
+                "hang query",
+                "tag",
+                Duration::from_millis(120),
+            )
+            .await;
+            assert!(res.output.contains("timed out"), "{}", res.output);
+            assert_eq!(res.content["type"], "web_search_tool_result_error");
+            assert_eq!(res.content["error_code"], "unavailable");
+        });
+    }
 }

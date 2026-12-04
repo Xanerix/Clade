@@ -1,7 +1,8 @@
 {
   "bundle": {
     "resources": {
-      "target/release/clade.exe": "clade.exe"
+      "target/release/clade.exe": "clade.exe",
+      "resources/agy-proxy.exe": "agy-proxy.exe"
     }
   }
 }

@@ -110,6 +110,9 @@ pub struct Global {
     /// 默认是否加载全局 ~/.claude/CLAUDE.md（复制到 profile 目录；默认 true）。profile 可单独覆盖。
     #[serde(default = "default_true")]
     pub inherit_claude_md: bool,
+    /// 启动时传 --dangerously-skip-permissions；仅影响启动参数，profile 可单独覆盖。
+    #[serde(default)]
+    pub skip_permissions: bool,
 }
 
 fn default_true() -> bool {
@@ -130,6 +133,7 @@ impl Default for Global {
             preserve_memory_prompt: true,
             system_reminder_policy: None,
             inherit_claude_md: true,
+            skip_permissions: false,
         }
     }
 }
@@ -332,6 +336,9 @@ pub struct Profile {
     /// 无论开关如何，原路径 ~/.claude/CLAUDE.md 都会自动排除，避免被当作父目录项目指令重复加载或泄漏。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inherit_claude_md: Option<bool>,
+    /// 启动时跳过权限确认：None 跟随全局，Some(true) 开，Some(false) 关；不修改 settings 键。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skip_permissions: Option<bool>,
     /// 不加载的 CLAUDE.md（绝对路径），启动时用 --settings 传给 claude
     pub claude_md_excludes: Vec<String>,
     /// 禁用 auto 模式：On 写 disableAutoMode = "disable"，Off 删掉，None 跟随默认（不动继承来的值）
@@ -363,6 +370,7 @@ impl Default for Profile {
             inherit_settings: true,
             writeback_ui_prefs: false,
             inherit_claude_md: None,
+            skip_permissions: None,
             claude_md_excludes: Vec::new(),
             disable_auto_mode: None,
             disable_bypass_mode: None,
@@ -859,6 +867,11 @@ pub fn effective_shared(global: &Global, p: &Profile) -> [(&'static str, bool); 
         ("plugins", o.plugins.unwrap_or(g.plugins)),
         ("mods", o.mods.unwrap_or(g.mods)),
     ]
+}
+
+/// 启动参数开关：profile 显式值优先，否则跟随全局。
+fn effective_skip_permissions(global: &Global, p: &Profile) -> bool {
+    p.skip_permissions.unwrap_or(global.skip_permissions)
 }
 
 /// 聚合模式本地网关实际生效的自定义分类器提示词：
@@ -1952,9 +1965,25 @@ pub fn parse_usage(u: &Value) -> Vec<UsageWindow> {
 /// 拉取模型列表。
 /// Anthropic 协议 GET <base>/v1/models?limit=1000（和 claude 自己请求的一样）；
 /// OpenAI 协议 GET <base>/v1/models（Bearer）；Gemini 协议 GET <base>/v1beta/models?pageSize=1000
-/// （x-goog-api-key，只保留支持 generateContent 的模型）。
+/// （x-goog-api-key，只保留支持 generateContent 的模型）；Vertex 发布者地址的列表接口使用 /v1beta1/publishers/google/models。
 pub fn fetch_models(base_url: &str, protocol: ApiFormat, auth: Auth, key: &str, global: &Global) -> Result<Vec<String>> {
     let base = base_url.trim_end_matches('/');
+    let vertex_base = if protocol == ApiFormat::GeminiNative {
+        base.strip_suffix("/v1/publishers/google")
+            .or_else(|| base.strip_suffix("/v1beta1/publishers/google"))
+            .or_else(|| {
+                let publisher_base = base.strip_suffix("/publishers/google")?;
+                let (root, scope) = publisher_base.rsplit_once("/projects/")?;
+                let (project, location) = scope.split_once("/locations/")?;
+                if project.is_empty() || project.contains('/') || location.is_empty() || location.contains('/') {
+                    return None;
+                }
+                // 发布者目录接口没有项目和区域段，保留服务地址及其代理前缀。
+                root.strip_suffix("/v1").or_else(|| root.strip_suffix("/v1beta1"))
+            })
+    } else {
+        None
+    };
     let url = match protocol {
         ApiFormat::Anthropic => format!("{base}/v1/models?limit=1000"),
         ApiFormat::OpenAiChat | ApiFormat::OpenAiResponses => {
@@ -1965,7 +1994,9 @@ pub fn fetch_models(base_url: &str, protocol: ApiFormat, auth: Auth, key: &str, 
             }
         }
         ApiFormat::GeminiNative => {
-            if base.ends_with("/v1beta") || base.ends_with("/v1") {
+            if let Some(root) = vertex_base {
+                format!("{root}/v1beta1/publishers/google/models?pageSize=1000")
+            } else if base.ends_with("/v1beta") || base.ends_with("/v1") {
                 format!("{base}/models?pageSize=1000")
             } else {
                 format!("{base}/v1beta/models?pageSize=1000")
@@ -1996,9 +2027,10 @@ pub fn fetch_models(base_url: &str, protocol: ApiFormat, auth: Auth, key: &str, 
         }
         let v: Value = serde_json::from_str(&text).with_context(|| format!("{url} 返回的不是 JSON"))?;
         let ids: Vec<String> = if protocol == ApiFormat::GeminiNative {
-            v["models"]
+            let field = if vertex_base.is_some() { "publisherModels" } else { "models" };
+            v[field]
                 .as_array()
-                .with_context(|| format!("{url} 返回的 JSON 里没有 models 数组"))?
+                .with_context(|| format!("{url} 返回的 JSON 里没有 {field} 数组"))?
                 .iter()
                 .filter(|m| {
                     // 不支持 generateContent 的（如纯 embedding 模型）没法给 claude 用
@@ -2006,7 +2038,12 @@ pub fn fetch_models(base_url: &str, protocol: ApiFormat, auth: Auth, key: &str, 
                         .as_array()
                         .map_or(true, |ms| ms.iter().any(|x| x == "generateContent"))
                 })
-                .filter_map(|m| m["name"].as_str().map(|n| n.strip_prefix("models/").unwrap_or(n).to_string()))
+                .filter_map(|m| m["name"].as_str().map(|n| {
+                    n.strip_prefix("publishers/google/models/")
+                        .or_else(|| n.strip_prefix("models/"))
+                        .unwrap_or(n)
+                        .to_string()
+                }))
                 .collect()
         } else {
             v["data"]
@@ -2253,7 +2290,7 @@ pub fn parse_proxy_for_scheme(s: &str, is_https: bool) -> Option<String> {
     normalize_http_proxy(picked)
 }
 
-fn normalize_http_proxy(addr: &str) -> Option<String> {
+pub(crate) fn normalize_http_proxy(addr: &str) -> Option<String> {
     let addr = addr.trim();
     if addr.is_empty() {
         return None;
@@ -2737,6 +2774,7 @@ pub fn command(name: &str, cwd: &Path, extra: &[String]) -> Result<Command> {
                     project: cwd.display().to_string(),
                     db_path: None,
                 }),
+                agy_sidecar: true,
             })?;
             cmd.env("ANTHROPIC_BASE_URL", format!("http://127.0.0.1:{port}"));
             cmd.env("ANTHROPIC_AUTH_TOKEN", token);
@@ -2776,6 +2814,11 @@ pub fn command(name: &str, cwd: &Path, extra: &[String]) -> Result<Command> {
     }
     if !cli_settings.is_empty() {
         cmd.arg(format!("--settings={}", Value::Object(cli_settings)));
+    }
+    if effective_skip_permissions(&store.global, p)
+        && !extra.iter().any(|a| a == "--dangerously-skip-permissions")
+    {
+        cmd.arg("--dangerously-skip-permissions");
     }
     cmd.args(extra);
     Ok(cmd)
@@ -3045,6 +3088,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn skip_permissions_defaults_and_overrides() {
+        let mut global: Global = serde_json::from_str("{}").unwrap();
+        let mut profile: Profile = serde_json::from_str("{}").unwrap();
+        assert!(!global.skip_permissions);
+        assert_eq!(profile.skip_permissions, None);
+        assert!(!effective_skip_permissions(&global, &profile));
+        assert!(serde_json::to_value(&profile).unwrap().get("skipPermissions").is_none());
+
+        for enabled in [false, true] {
+            global.skip_permissions = enabled;
+            for (value, expected) in [(None, enabled), (Some(true), true), (Some(false), false)] {
+                profile.skip_permissions = value;
+                assert_eq!(effective_skip_permissions(&global, &profile), expected);
+                let json = serde_json::to_value(&profile).unwrap();
+                let decoded: Profile = serde_json::from_value(json).unwrap();
+                assert_eq!(decoded.skip_permissions, value);
+            }
+        }
+        assert_eq!(serde_json::to_value(&global).unwrap()["skipPermissions"], true);
+    }
+
+    #[test]
     fn parses_npm_cmd_wrapper_script() {
         let npm_shim = r#"@ECHO off
 GOTO start
@@ -3109,39 +3174,55 @@ CALL :find_dp0
     }
 
     #[test]
-    fn fetch_models_uses_gemini_endpoint() {
+    fn fetch_models_uses_gemini_and_vertex_endpoints() {
         use std::io::{Read, Write};
         use std::net::TcpListener;
 
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let server = std::thread::spawn(move || {
-            let (mut sock, _) = listener.accept().unwrap();
-            let mut buf = Vec::new();
-            let mut chunk = [0u8; 1024];
-            while !buf.windows(4).any(|w| w == b"\r\n\r\n".as_slice()) {
-                match sock.read(&mut chunk) {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => buf.extend_from_slice(&chunk[..n]),
+        for (base_path, expected_path, vertex) in [
+            ("", "/v1beta/models?pageSize=1000", false),
+            ("/v1beta/", "/v1beta/models?pageSize=1000", false),
+            ("/v1/", "/v1/models?pageSize=1000", false),
+            ("/v1/publishers/google", "/v1beta1/publishers/google/models?pageSize=1000", true),
+            ("/v1/publishers/google/", "/v1beta1/publishers/google/models?pageSize=1000", true),
+            ("/v1beta1/publishers/google", "/v1beta1/publishers/google/models?pageSize=1000", true),
+            ("/v1/projects/test-project/locations/global/publishers/google", "/v1beta1/publishers/google/models?pageSize=1000", true),
+            ("/v1/projects/test-project/locations/global/publishers/google/", "/v1beta1/publishers/google/models?pageSize=1000", true),
+            ("/v1beta1/projects/test-project/locations/global/publishers/google", "/v1beta1/publishers/google/models?pageSize=1000", true),
+            ("/proxy/v1/projects/test-project/locations/global/publishers/google", "/proxy/v1beta1/publishers/google/models?pageSize=1000", true),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = std::thread::spawn(move || {
+                let (mut sock, _) = listener.accept().unwrap();
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 1024];
+                while !buf.windows(4).any(|w| w == b"\r\n\r\n".as_slice()) {
+                    match sock.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                    }
                 }
-            }
-            let body = r#"{"models":[{"name":"models/gemini-2.5-pro","supportedGenerationMethods":["generateContent"]},{"name":"models/text-embedding-004","supportedGenerationMethods":["embedContent"]}]}"#;
-            write!(
-                sock,
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
-            )
-            .unwrap();
-            String::from_utf8_lossy(&buf).to_string()
-        });
+                let body = if vertex {
+                    r#"{"publisherModels":[{"name":"publishers/google/models/gemini-2.5-pro"}]}"#
+                } else {
+                    r#"{"models":[{"name":"models/gemini-2.5-pro","supportedGenerationMethods":["generateContent"]},{"name":"models/text-embedding-004","supportedGenerationMethods":["embedContent"]}]}"#
+                };
+                write!(
+                    sock,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+                String::from_utf8_lossy(&buf).to_string()
+            });
 
-        let global = Global { proxy: Some(Switch::Off), ..Default::default() };
-        let models = fetch_models(&format!("http://{addr}"), ApiFormat::GeminiNative, Auth::Bearer, "test-key", &global).unwrap();
-        assert_eq!(models, vec!["gemini-2.5-pro"]);
-
-        let req = server.join().unwrap().to_lowercase();
-        assert!(req.starts_with("get /v1beta/models?pagesize=1000 "), "{req}");
-        assert!(req.contains("\r\nx-goog-api-key: test-key\r\n"), "{req}");
+            let global = Global { proxy: Some(Switch::Off), ..Default::default() };
+            let result = fetch_models(&format!("http://{addr}{base_path}"), ApiFormat::GeminiNative, Auth::Bearer, "test-key", &global);
+            let req = server.join().unwrap().to_lowercase();
+            assert!(req.starts_with(&format!("GET {expected_path} ").to_lowercase()), "{base_path}: {req}");
+            assert!(req.contains("\r\nx-goog-api-key: test-key\r\n"), "{req}");
+            assert_eq!(result.unwrap(), vec!["gemini-2.5-pro"], "{base_path}");
+        }
     }
 }
 

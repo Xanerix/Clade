@@ -811,6 +811,19 @@ export default function ProfileForm({
                   <h2 className="ed-sec-h">权限与署名</h2>
                   <div className="set-card">
                     <SettingRow
+                      title="跳过权限确认"
+                      tipCode="--dangerously-skip-permissions"
+                      tip="开启后仅在启动时传入参数，不修改 settings.json。注意：生效 settings 里禁用了 bypassPermissions（permissions.disableBypassPermissionsMode: &quot;disable&quot;）时该参数无效（2.1.330 实测），不会覆盖该模式锁"
+                      control={
+                        <TriState
+                          value={form.skipPermissions == null ? null : form.skipPermissions ? "on" : "off"}
+                          onChange={(v) => set("skipPermissions", v === null ? null : v === "on")}
+                          followLabel={`跟随全局（${state.global.skipPermissions ? "开" : "关"}）`}
+                          labels={["开", "关"]}
+                        />
+                      }
+                    />
+                    <SettingRow
                       title="禁用 auto 模式"
                       tipCode="disableAutoMode"
                       tip="「禁用」写进 settings.json 禁用 auto；「允许」移除继承来的禁用；「跟随全局」保持 ~/.claude/settings.json 的值"

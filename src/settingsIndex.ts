@@ -52,6 +52,13 @@ export function buildSettingSearchItems(state: State): SettingSearchItem[] {
       title: "默认加载 ~/.claude/CLAUDE.md",
       keywords: "指令 全局指令 claude.md 复制 排除",
     },
+    {
+      id: "general:skip-permissions",
+      sec: "general",
+      secLabel: SETTINGS_SEC_LABEL.general,
+      title: "启动时跳过权限确认",
+      keywords: "跳过权限 dangerously-skip-permissions bypass 权限确认 启动参数",
+    },
     ...ASSET_KINDS.map((k) => {
       const names = [...new Set([...state.library[k], ...state.global.assets[k]])];
       return {

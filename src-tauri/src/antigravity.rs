@@ -35,16 +35,20 @@ pub const SCOPES: &str = "openid \
     https://www.googleapis.com/auth/aicode";
 
 /// 探测不到本机 agy 版本时的兜底版本号
-const FALLBACK_AGY_VERSION: &str = "1.5.15";
+const FALLBACK_AGY_VERSION: &str = "1.5.20";
 
 static CLI_USER_AGENT: OnceLock<String> = OnceLock::new();
 
-/// 与原版 agy CLI 一致的 User-Agent：`antigravity/cli/<本机 agy 版本> windows/amd64`。
+/// 与原版 agy CLI 一致的 User-Agent：
+/// `antigravity/cli/<本机 agy 版本> (aidev_client; os_type=windows; arch=amd64; cl=<changelist>; auth_method=consumer)`。
 /// 进程内只探测一次本机 `agy --version`，读不到时回退到 FALLBACK_AGY_VERSION。
 pub fn cli_user_agent() -> &'static str {
     CLI_USER_AGENT.get_or_init(|| {
         let ver = probe_local_agy_version().unwrap_or_else(|| FALLBACK_AGY_VERSION.to_string());
-        format!("antigravity/cli/{ver} windows/amd64")
+        format!(
+            "antigravity/cli/{ver} (aidev_client; os_type=windows; arch=amd64; cl={}; auth_method=consumer)",
+            crate::antigravity_sim::CLIENT_CHANGELIST
+        )
     })
 }
 

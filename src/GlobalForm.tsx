@@ -307,6 +307,19 @@ export default function GlobalForm({ state, focusTarget, skipEnter = false, getV
                     />
                   }
                 />
+                <SettingRow
+                  itemId="general:skip-permissions"
+                  title="启动时跳过权限确认"
+                  tipCode="--dangerously-skip-permissions"
+                  tip="开启后跳过工具权限确认，仅传启动参数、不修改 settings.json，各环境可单独覆盖。注意：生效 settings 里设了 permissions.disableBypassPermissionsMode: &quot;disable&quot; 时该参数无效（2.1.330 实测），仍会正常询问权限"
+                  control={
+                    <ToggleSwitch
+                      checked={form.skipPermissions}
+                      onChange={(v) => setForm({ ...form, skipPermissions: v })}
+                      label="启动时跳过权限确认"
+                    />
+                  }
+                />
               </div>
             </motion.div>
           )}
