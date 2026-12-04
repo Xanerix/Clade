@@ -1148,8 +1148,18 @@ button.badge-pill:hover {
   flex-wrap: wrap;
 }
 
+.ch-title-wrap {
+  height: 36px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
 .ch-title {
+  height: 36px;
   margin: 0;
+  padding: 0;
   font-family: var(--serif);
   font-size: 28px;
   font-weight: 400;
@@ -1159,24 +1169,59 @@ button.badge-pill:hover {
   display: flex;
   align-items: center;
   gap: 10px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ch-title-edit-btn {
+  flex-shrink: 0;
+  width: 28px;
+  height: 28px;
+  border: none;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--muted-soft);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  opacity: 0;
+  transition:
+    opacity var(--dur-fast) var(--ease-editorial),
+    color var(--dur-fast) var(--ease-editorial),
+    background var(--dur-fast) var(--ease-editorial);
+}
+
+.ch-title-wrap:hover .ch-title-edit-btn,
+.ch-title-edit-btn:focus-visible {
+  opacity: 1;
+}
+
+.ch-title-edit-btn:hover {
+  color: var(--ink);
+  background: var(--surface-soft);
 }
 
 .ch-title-edit {
+  height: 36px;
   display: flex;
   align-items: center;
   gap: 10px;
   flex: 1;
-  min-width: 200px;
+  min-width: 140px;
   max-width: 440px;
 }
 
 .ch-title-input {
   width: 100%;
+  height: 36px;
+  margin: 0;
+  padding: 0;
   border: none;
-  border-bottom: 1.5px solid var(--hairline);
   border-radius: 0;
   background: transparent;
-  padding: 2px 0 4px;
+  box-shadow: inset 0 -1.5px 0 var(--hairline);
   font-family: var(--serif);
   font-size: 28px;
   font-weight: 400;
@@ -1193,7 +1238,7 @@ button.badge-pill:hover {
 .ch-title-input:focus,
 .ch-title-input:focus-visible {
   outline: none;
-  border-bottom-color: var(--primary);
+  box-shadow: inset 0 -1.5px 0 var(--primary);
 }
 
 .ch-actions {

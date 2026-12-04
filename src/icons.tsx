@@ -224,3 +224,12 @@ export function TagIcon(props: IconProps) {
     </svg>
   );
 }
+
+export function PencilIcon(props: IconProps) {
+  return (
+    <svg {...BASE_PROPS} {...props}>
+      <path d="M13.35 3.85a1.5 1.5 0 0 1 2.12 2.12L6.9 14.55 3.75 15.5l.95-3.15Z" />
+      <path d="M12.1 5.1 14.2 7.2" />
+    </svg>
+  );
+}

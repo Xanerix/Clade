@@ -2131,6 +2131,54 @@ pub fn clear_all_usage(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// 环境改名后，同步迁移本地用量记录中的环境名与会话日志增量游标路径。
+pub fn rename_profile_records(old_name: &str, new_name: &str, old_dir: &Path, new_dir: &Path) -> Result<()> {
+    if !db_path().is_file() {
+        return Ok(());
+    }
+    let conn = open_db()?;
+    rename_profile_in_conn(&conn, old_name, new_name, old_dir, new_dir)
+}
+
+pub fn rename_profile_in_conn(
+    conn: &Connection,
+    old_name: &str,
+    new_name: &str,
+    old_dir: &Path,
+    new_dir: &Path,
+) -> Result<()> {
+    let cursor_updates: Vec<(String, String)> = {
+        let mut stmt = conn.prepare("SELECT file_path FROM session_sync_cursor")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        let mut list = Vec::new();
+        for r in rows {
+            let fp = r?;
+            if let Ok(rel) = Path::new(&fp).strip_prefix(old_dir) {
+                let next_fp = new_dir.join(rel).to_string_lossy().to_string();
+                if next_fp != fp {
+                    list.push((fp, next_fp));
+                }
+            }
+        }
+        list
+    };
+
+    let tx = conn.unchecked_transaction()?;
+    tx.execute(
+        "UPDATE usage_records SET profile = ?1 WHERE profile = ?2",
+        params![new_name, old_name],
+    )?;
+    for (old_fp, new_fp) in cursor_updates {
+        tx.execute("DELETE FROM session_sync_cursor WHERE file_path = ?1", params![&new_fp])?;
+        tx.execute(
+            "UPDATE session_sync_cursor SET file_path = ?1 WHERE file_path = ?2",
+            params![new_fp, old_fp],
+        )?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
 pub fn now_millis() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -2347,5 +2395,72 @@ mod tests {
         assert_eq!(prof3, "共享历史");
         assert_eq!(cid3, "opencode");
         assert_eq!(cname3, "OpenCode");
+    }
+
+    #[test]
+    fn rename_profile_updates_records_and_matching_cursors_only() {
+        let (conn, dir) = temp_db("rename");
+        let agents = dir.join("Agents");
+        let old_dir = agents.join("work");
+        let new_dir = agents.join("work-main");
+        let sibling_dir = agents.join("work-2");
+
+        let now = now_millis();
+        for (id, prof) in [("gw:1", "work"), ("gw:2", "work-2")] {
+            insert_record(
+                &conn,
+                &RecordInput {
+                    id: id.into(),
+                    source: "gateway".into(),
+                    created_at: now,
+                    profile: prof.into(),
+                    card_id: "c1".into(),
+                    card_name: "主卡".into(),
+                    model: "claude-sonnet-4-6".into(),
+                    protocol: "anthropic".into(),
+                    project: "C:\\repo".into(),
+                    session_id: String::new(),
+                    message_id: id.into(),
+                    input_tokens: 100,
+                    output_tokens: 50,
+                    cache_read_tokens: 0,
+                    cache_creation_tokens: 0,
+                    cache_creation_1h_tokens: 0,
+                    status_code: 200,
+                    latency_ms: 100,
+                    first_token_ms: None,
+                    is_streaming: true,
+                    is_classifier: false,
+                    error_message: None,
+                },
+            )
+            .unwrap();
+        }
+
+        let old_fp = old_dir.join("projects\\p1\\s1.jsonl").to_string_lossy().to_string();
+        let sib_fp = sibling_dir.join("projects\\p1\\s2.jsonl").to_string_lossy().to_string();
+        for fp in [&old_fp, &sib_fp] {
+            conn.execute(
+                "INSERT INTO session_sync_cursor (file_path, last_modified, byte_offset, tail_fingerprint, last_synced_at)
+                 VALUES (?1, 1, 42, 'abcd', 1)",
+                params![fp],
+            )
+            .unwrap();
+        }
+
+        rename_profile_in_conn(&conn, "work", "work-main", &old_dir, &new_dir).unwrap();
+
+        let p1: String = conn.query_row("SELECT profile FROM usage_records WHERE id = 'gw:1'", [], |r| r.get(0)).unwrap();
+        let p2: String = conn.query_row("SELECT profile FROM usage_records WHERE id = 'gw:2'", [], |r| r.get(0)).unwrap();
+        assert_eq!(p1, "work-main");
+        assert_eq!(p2, "work-2");
+
+        let cursors = load_cursors(&conn).unwrap();
+        let expected_new_fp = new_dir.join("projects\\p1\\s1.jsonl").to_string_lossy().to_string();
+        assert!(cursors.contains_key(&expected_new_fp));
+        assert!(!cursors.contains_key(&old_fp));
+        assert!(cursors.contains_key(&sib_fp), "同前缀兄弟目录不受影响");
+
+        let _ = fs::remove_dir_all(dir);
     }
 }

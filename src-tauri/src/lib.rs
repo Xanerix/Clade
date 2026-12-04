@@ -261,9 +261,28 @@ fn antigravity_cancel_login() {
 }
 
 #[tauri::command]
-fn save_profile(profile: Profile, is_new: bool) -> Res<()> {
+fn save_profile(profile: Profile, is_new: bool, old_name: Option<String>) -> Res<()> {
     core::validate_name(&profile.name).map_err(err)?;
     let mut store = core::load().map_err(err)?;
+    if !is_new
+        && let Some(old) = old_name.as_deref()
+        && old != profile.name
+    {
+        core::validate_name(old).map_err(err)?;
+        let new_name = profile.name.clone();
+        let src = core::profile_dir(old);
+        let dst = core::profile_dir(&new_name);
+        let had_src = src.exists();
+        core::rename_profile_with(&mut store, old, profile).map_err(err)?;
+        if let Err(e) = core::save(&store) {
+            if had_src && dst.exists() && !src.exists() {
+                let _ = std::fs::rename(&dst, &src);
+            }
+            return Err(err(e));
+        }
+        let _ = usage_store::rename_profile_records(old, &new_name, &src, &dst);
+        return Ok(());
+    }
     let pos = store.profiles.iter().position(|p| p.name == profile.name);
     match (pos, is_new) {
         (Some(_), true) => return Err(format!("{} 已存在", profile.name)),

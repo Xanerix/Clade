@@ -33,6 +33,7 @@ import {
   CheckIcon,
   GatewayForkIcon,
   MinusIcon,
+  PencilIcon,
   PlusIcon,
 } from "./icons";
 import {
@@ -95,6 +96,7 @@ export default function ProfileForm({
   const [tab, setTab] = useState<ProfileTab>("route");
   const [hasSwitchedInner, setHasSwitchedInner] = useState(false);
   const [cloneName, setCloneName] = useState<string | null>(null);
+  const [editingName, setEditingName] = useState(false);
   const [usageRefreshTick, setUsageRefreshTick] = useState(0);
   const [prevProfileKey, setPrevProfileKey] = useState(profileKey);
   const nameInputRef = useRef<HTMLInputElement>(null);
@@ -127,6 +129,7 @@ export default function ProfileForm({
     setTab("route");
     setHasSwitchedInner(true);
     setCloneName(null);
+    setEditingName(false);
     setUsageRefreshTick(0);
   }
 
@@ -203,71 +206,81 @@ export default function ProfileForm({
     }
   }
 
+  const currentName = profile?.name ?? form.name;
+
+  const persistForm = async (): Promise<string | null> => {
+    const nextName = form.name.trim();
+    if (!nextName) {
+      setEditingName(true);
+      window.setTimeout(() => nameInputRef.current?.focus(), 0);
+      onToast("请填写环境名称", true);
+      return null;
+    }
+    const nextForm = nextName === form.name ? form : { ...form, name: nextName };
+    const renamed = !isNew && profile !== null && nextName !== profile.name;
+    await invoke("save_profile", { profile: nextForm, isNew, oldName: profile?.name ?? null });
+    setEditingName(false);
+    onDirtyChange(false);
+    await onSaved(nextName, renamed ? `已将环境 ${profile.name} 重命名为 ${nextName}` : `已保存环境 ${nextName}`);
+    return nextName;
+  };
+
   const save = () =>
     attempt(async () => {
-      if (isNew && !form.name.trim()) {
-        nameInputRef.current?.focus();
-        onToast("请填写环境名称", true);
-        return;
-      }
-      await invoke("save_profile", { profile: form, isNew });
-      onDirtyChange(false);
-      await onSaved(form.name, `已保存环境 ${form.name}`);
+      await persistForm();
     });
 
   async function launch() {
     if (!dirty) {
-      onLaunch(form.name);
+      onLaunch(currentName);
       return;
     }
     const saveBtn = "保存并启动";
     const discardBtn = "放弃改动并启动";
-    const choice = await message(`环境 ${form.name} 有未保存的改动，要如何启动？`, {
+    const choice = await message(`环境 ${currentName} 有未保存的改动，要如何启动？`, {
       title: "有未保存的改动",
       kind: "warning",
       buttons: { yes: saveBtn, no: discardBtn, cancel: "取消" },
     });
     if (choice === saveBtn) {
-      let ok = false;
+      let savedName: string | null = null;
       await attempt(async () => {
-        await invoke("save_profile", { profile: form, isNew });
-        onDirtyChange(false);
-        await onSaved(form.name, `已保存环境 ${form.name}`);
-        ok = true;
+        savedName = await persistForm();
       });
-      if (ok) onLaunch(form.name);
+      if (savedName) onLaunch(savedName);
     } else if (choice === discardBtn) {
       if (profile) {
         setForm(structuredClone(profile));
         setInitialJson(JSON.stringify(profile));
       }
+      setEditingName(false);
       onDirtyChange(false);
-      onLaunch(form.name);
+      onLaunch(currentName);
     }
   }
 
   const doClone = () =>
     attempt(async () => {
       if (!cloneName?.trim()) return;
-      await invoke("clone_profile", { src: form.name, name: cloneName.trim() });
+      await invoke("clone_profile", { src: currentName, name: cloneName.trim() });
       setCloneName(null);
       onDirtyChange(false);
       await onSaved(cloneName.trim(), `已克隆为 ${cloneName.trim()}`);
     });
 
   async function remove() {
-    const dir = `${state.root}\\Agents\\${form.name}`;
+    const dir = `${state.root}\\Agents\\${currentName}`;
     const ok = await ask(`只移除登记，目录 ${dir} 会保留（里面有历史记录和登录凭据）。`, {
-      title: `移除环境 ${form.name}？`,
+      title: `移除环境 ${currentName}？`,
       kind: "warning",
       okLabel: "移除",
       cancelLabel: "取消",
     });
     if (!ok) return;
     await attempt(async () => {
-      await invoke("delete_profile", { name: form.name });
+      await invoke("delete_profile", { name: currentName });
       onDirtyChange(false);
-      await onSaved(null, `已移除环境 ${form.name}（目录 ${dir} 保留）`);
+      await onSaved(null, `已移除环境 ${currentName}（目录 ${dir} 保留）`);
     });
   }
 
@@ -354,7 +367,7 @@ export default function ProfileForm({
         initial={skipEnter ? false : undefined}
       >
         {state.profiles.map((x) => {
-          const active = !isNew && x.name === form.name;
+          const active = !isNew && x.name === currentName;
           const sub = x.mode === "aggregate" ? `${x.cards.length} 张卡` : x.card || "~/.claude";
           return (
             <button key={x.name} type="button" className={`toc-item ${active ? "on" : ""}`} onClick={() => onSelect(x.name)}>
@@ -397,25 +410,52 @@ export default function ProfileForm({
           initial={skipEnter ? false : undefined}
         >
           <div className="ch-top">
-            {isNew ? (
+            {isNew || editingName ? (
               <div className="ch-title-edit">
                 <input
                   ref={nameInputRef}
                   className="ch-title-input"
                   value={form.name}
-                  placeholder="输入新环境名称（小写字母、数字和 -）"
-                  aria-label="新环境名称（小写字母、数字和 -，创建后不可修改）"
-                  title="小写字母、数字和 -，创建后不可修改"
-                  autoFocus
+                  placeholder={isNew ? "输入新环境名称（小写字母、数字和 -）" : "输入环境名称（小写字母、数字和 -）"}
+                  aria-label="环境名称（小写字母、数字和 -）"
+                  title="小写字母、数字和 -"
+                  autoFocus={isNew}
                   onChange={(e) => set("name", e.target.value.toLowerCase())}
+                  onBlur={() => {
+                    if (!isNew && profile && form.name === profile.name) {
+                      setEditingName(false);
+                    }
+                  }}
+                  onKeyDown={(e) => {
+                    if (!isNew && e.key === "Escape") {
+                      e.preventDefault();
+                      if (profile) set("name", profile.name);
+                      setEditingName(false);
+                    }
+                  }}
                 />
                 {dirty && <span className="dirty-mark" title="有未保存改动" />}
               </div>
             ) : (
-              <h1 className="ch-title">
-                <span>{form.name}</span>
+              <div className="ch-title-wrap">
+                <h1 className="ch-title">{form.name}</h1>
+                <button
+                  type="button"
+                  className="ch-title-edit-btn"
+                  title="重命名环境"
+                  aria-label={`重命名环境 ${form.name}`}
+                  onClick={() => {
+                    setEditingName(true);
+                    window.setTimeout(() => {
+                      nameInputRef.current?.focus();
+                      nameInputRef.current?.select();
+                    }, 0);
+                  }}
+                >
+                  <PencilIcon className="ui-icon" />
+                </button>
                 {dirty && <span className="dirty-mark" title="有未保存改动" />}
-              </h1>
+              </div>
             )}
             <div className="ch-actions">
               {!isNew && (
@@ -432,14 +472,14 @@ export default function ProfileForm({
                   <button
                     type="button"
                     className="btn btn-ghost btn-sm"
-                    onClick={() => setCloneName(cloneName === null ? `${form.name}-2` : null)}
+                    onClick={() => setCloneName(cloneName === null ? `${currentName}-2` : null)}
                   >
                     克隆
                   </button>
                   <button
                     type="button"
                     className="btn btn-ghost btn-sm"
-                    onClick={() => attempt(() => invoke("open_dir", { name: form.name }))}
+                    onClick={() => attempt(() => invoke("open_dir", { name: currentName }))}
                   >
                     目录
                   </button>
@@ -492,6 +532,14 @@ export default function ProfileForm({
                   <input
                     value={cloneName}
                     onChange={(e) => setCloneName(e.target.value.toLowerCase())}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") {
+                        e.preventDefault();
+                        void doClone();
+                      } else if (e.key === "Escape") {
+                        setCloneName(null);
+                      }
+                    }}
                     placeholder="新环境名称"
                   />
                   <button type="button" className="btn btn-primary btn-sm" onClick={doClone}>

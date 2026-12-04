@@ -1688,6 +1688,59 @@ pub fn clone_profile(store: &Store, src: &str, name: &str) -> Result<Profile> {
     Ok(p)
 }
 
+/// 重命名 profile：原地修改登记名称并同步重命名 Agents/<name> 目录。
+/// 目标名称已被登记或目标目录已存在（例如曾移除过的同名旧目录）时拒绝；
+/// 若目录正被运行中的会话占用导致重命名失败，报错且不改动登记。
+pub fn rename_profile(store: &mut Store, old_name: &str, new_name: &str) -> Result<()> {
+    let mut updated = find(store, old_name)?.clone();
+    updated.name = new_name.into();
+    rename_profile_with(store, old_name, updated)
+}
+
+/// 重命名并应用更新后的 profile 配置：先校验新配置合法，再重命名目录并同步配置。
+pub fn rename_profile_with(store: &mut Store, old_name: &str, updated: Profile) -> Result<()> {
+    validate_name(old_name)?;
+    validate_name(&updated.name)?;
+    if old_name == updated.name {
+        bail!("新名称与原名称相同");
+    }
+    let pos = store
+        .profiles
+        .iter()
+        .position(|p| p.name == old_name)
+        .with_context(|| format!("没有名为 {old_name} 的 profile"))?;
+    if store.profiles.iter().any(|p| p.name == updated.name) {
+        bail!("{} 已存在", updated.name);
+    }
+    let src = profile_dir(old_name);
+    let dst = profile_dir(&updated.name);
+    if dst.exists() {
+        bail!("目录 {} 已存在，换个名字", dst.display());
+    }
+    resolve(store, &updated)?;
+    let renamed_dir = if src.exists() {
+        fs::rename(&src, &dst).with_context(|| {
+            format!(
+                "重命名目录 {} → {} 失败（若该环境正在运行会话，请先关闭后重试）",
+                src.display(),
+                dst.display()
+            )
+        })?;
+        true
+    } else {
+        false
+    };
+    let prev = std::mem::replace(&mut store.profiles[pos], updated);
+    if let Err(e) = apply(store, &store.profiles[pos]) {
+        store.profiles[pos] = prev;
+        if renamed_dir {
+            let _ = fs::rename(&dst, &src);
+        }
+        return Err(e);
+    }
+    Ok(())
+}
+
 // ---------- 密钥（Windows 凭据管理器，按模型卡存） ----------
 
 fn entry(card: &str) -> Result<keyring::Entry> {

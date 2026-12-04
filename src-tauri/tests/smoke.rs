@@ -474,13 +474,40 @@ fn apply_launch_and_cleanup() {
     fs::remove_dir_all(std::env::temp_dir().join("claude").join(&hash)).unwrap();
 
     // 克隆：复制登记和配置文件，目录已存在时拒绝
-    let clone = core::clone_profile(&store, name, "zz-test2").unwrap();
     let dir2 = core::profile_dir("zz-test2");
+    let _ = fs::remove_dir_all(&dir2);
+    let clone = core::clone_profile(&store, name, "zz-test2").unwrap();
     assert_eq!(clone.card, "zz-card");
     assert_eq!(fs::read(dir2.join("settings.json")).unwrap(), fs::read(dir.join("settings.json")).unwrap());
     assert!(!dir2.join("projects").exists(), "不复制历史记录");
     assert!(core::clone_profile(&store, name, "zz-test2").is_err(), "目录已存在");
-    fs::remove_dir_all(&dir2).unwrap();
+
+    // 改名：1) 后台网关占住 clade-gateway.log 时拒绝改名且登记不变；2) 空闲环境正常重命名并保留历史与 junction
+    let dir_renamed = core::profile_dir("zz-test-renamed");
+    let _ = fs::remove_dir_all(&dir_renamed);
+    assert!(core::rename_profile(&mut store, name, "zz-test-renamed").is_err(), "网关运行占用目录时拒绝重命名");
+    assert_eq!(store.profiles.last().unwrap().name, name, "重命名失败不能改登记");
+
+    let mut clone = clone;
+    clone.assets.skills.add = vec!["zz-skill".into()];
+    core::apply(&store, &clone).unwrap();
+    fs::create_dir_all(dir2.join("projects/keep")).unwrap();
+    store.profiles.push(clone);
+    assert!(core::rename_profile(&mut store, "zz-test2", "zz-test2").is_err(), "同名拒绝");
+    assert!(core::rename_profile(&mut store, "zz-test2", "BadName").is_err(), "非法名称拒绝");
+    assert!(core::rename_profile(&mut store, "zz-test2", name).is_err(), "重名已登记环境时拒绝");
+    fs::create_dir_all(&dir_renamed).unwrap();
+    assert!(core::rename_profile(&mut store, "zz-test2", "zz-test-renamed").is_err(), "目标目录已存在时拒绝");
+    fs::remove_dir_all(&dir_renamed).unwrap();
+
+    core::rename_profile(&mut store, "zz-test2", "zz-test-renamed").unwrap();
+    assert!(!dir2.exists(), "原目录已重命名移走");
+    assert!(dir_renamed.join("projects/keep").is_dir(), "历史目录完好保留");
+    assert!(junction::exists(dir_renamed.join("skills/zz-skill")).unwrap(), "skills junction 依然有效");
+    assert_eq!(fs::read_to_string(dir_renamed.join("skills/zz-skill/SKILL.md")).unwrap(), "test");
+    assert_eq!(store.profiles.last().unwrap().name, "zz-test-renamed");
+    store.profiles.retain(|x| x.name != "zz-test-renamed");
+    fs::remove_dir_all(&dir_renamed).unwrap();
 
     // 删卡：还有 profile 在用就拒绝；删掉时连 key 一起删
     assert!(core::delete_card(&mut store, "zz-card").is_err());
