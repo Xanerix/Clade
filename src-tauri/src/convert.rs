@@ -2830,35 +2830,28 @@ fn coalesce_gemini_tool_result_messages(messages: &[Value]) -> Vec<Value> {
     out
 }
 
-/// 为当前轮次无签名的第一个 functionCall 补上 Gemini 3+ 的 skip_thought_signature_validator 占位符。
-/// 对齐原版 agy（`ccpa.BuildRequest`）：仅当该 model turn 所有 functionCall 都无签名时，才给首个 functionCall 补占位符。
+/// 为所有无签名的 model 轮次补上 Gemini 3+ 的 skip_thought_signature_validator 占位符。
+/// 含 `functionCall` 时挂在首个 `functionCall` part 上（满足 Gemini 3+ 工具调用签名校验），
+/// 否则挂在 `parts[0]`。不能只补最后一轮：会话中途从非 Gemini 模型切到 Gemini 时，早先轮次同样缺签名。
 fn fill_gemini_skip_thought_signatures(contents: &mut [Value]) {
-    let turn_start = contents
-        .iter()
-        .rposition(|c| {
-            c.get("role").and_then(Value::as_str) == Some("user")
-                && c.get("parts")
-                    .and_then(Value::as_array)
-                    .is_some_and(|ps| ps.iter().any(|p| p.get("functionResponse").is_none()))
-        })
-        .map_or(0, |idx| idx + 1);
-
-    for content in &mut contents[turn_start..] {
+    for content in contents.iter_mut() {
         if content.get("role").and_then(Value::as_str) != Some("model") {
             continue;
         }
         let Some(parts) = content.get_mut("parts").and_then(Value::as_array_mut) else {
             continue;
         };
-        let any_fc_has_sig = parts
-            .iter()
-            .filter(|p| p.get("functionCall").is_some())
-            .any(|p| extract_gemini_part_thought_signature(p).is_some());
-        if any_fc_has_sig {
+        if parts.is_empty()
+            || parts
+                .iter()
+                .any(|p| extract_gemini_part_thought_signature(p).is_some())
+        {
             continue;
         }
         if let Some(first_call) = parts.iter_mut().find(|p| p.get("functionCall").is_some()) {
             first_call["thoughtSignature"] = json!(GEMINI_SKIP_THOUGHT_SIGNATURE);
+        } else {
+            parts[0]["thoughtSignature"] = json!(GEMINI_SKIP_THOUGHT_SIGNATURE);
         }
     }
 }
@@ -2920,6 +2913,9 @@ pub fn anthropic_to_gemini_mapped(
         .get("model")
         .and_then(Value::as_str)
         .is_some_and(requires_gemini_thought_signature);
+    // 对齐 agy `model_config.IsGeminiTarget`：只有当前模型是 Gemini 目标时才处理 thoughtSignature，
+    // 切到 Claude 等非 Gemini 模型时忽略历史里的 Gemini 签名，避免把旧签名发给别的模型。
+    let is_gemini_target = supports_multimodal_fr;
 
     // system → systemInstruction
     if let Some(system) = body.get("system") {
@@ -3068,6 +3064,7 @@ pub fn anthropic_to_gemini_mapped(
             // 对齐原版 agy（`ccpa.BuildRequest`）：仅当本条 model 消息携带真实 Gemini thoughtSignature 时，
             // 将非空 thinking 摘要还原为 `{ "text": ..., "thought": true }` 置于 parts 头部，再挂载签名。
             if gemini_role == "model"
+                && is_gemini_target
                 && let Some(sig) = gemini_thought_sig
             {
                 if !gemini_thought_texts.is_empty() {
@@ -5811,6 +5808,79 @@ mod tests {
         assert_eq!(safe_contents[1]["parts"][0]["thoughtSignature"], "skip_thought_signature_validator");
         assert_eq!(safe_contents[3]["parts"].as_array().unwrap().len(), 1);
         assert_eq!(safe_contents[3]["parts"][0]["thoughtSignature"], "skip_thought_signature_validator");
+    }
+
+    #[test]
+    fn gemini_skip_thought_signature_covers_all_history_turns() {
+        // 最后一条 user 是普通文本：早先的纯文本轮次和工具轮次同样要补 skip，
+        // 对应 agy 1.5.24 `BuildRequest` 在 IsGeminiTarget 为真时遍历全部 model turn 的行为。
+        let req = json!({
+            "model": "gemini-4-neon-high",
+            "messages": [
+                {"role": "user", "content": "开始"},
+                {"role": "assistant", "content": [
+                    {"type": "text", "text": "第一段"},
+                    {"type": "text", "text": "第二段"}
+                ]},
+                {"role": "user", "content": "继续"},
+                {"role": "assistant", "content": [
+                    {"type": "tool_use", "id": "toolu_1", "name": "Read", "input": {}}
+                ]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "toolu_1", "content": "ok"}
+                ]},
+                {"role": "user", "content": "最后一句"}
+            ]
+        });
+        let out = anthropic_to_gemini(&req).unwrap();
+        let contents = out["contents"].as_array().unwrap();
+        assert_eq!(contents[1]["role"], "model");
+        assert_eq!(contents[1]["parts"][0]["thoughtSignature"], "skip_thought_signature_validator");
+        assert!(contents[1]["parts"][1].get("thoughtSignature").is_none());
+        assert_eq!(contents[3]["role"], "model");
+        assert_eq!(contents[3]["parts"][0]["thoughtSignature"], "skip_thought_signature_validator");
+    }
+
+    #[test]
+    fn gemini_skip_signature_attaches_to_first_function_call() {
+        // 文本 + functionCall 同轮且无签名时，占位符应挂在首个 functionCall part 上，避免 Gemini 3+ 报 400。
+        let req = json!({
+            "model": "gemini-4-neon-high",
+            "messages": [
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": [
+                    {"type": "text", "text": "先说明"},
+                    {"type": "tool_use", "id": "toolu_1", "name": "Read", "input": {}}
+                ]}
+            ]
+        });
+        let out = anthropic_to_gemini(&req).unwrap();
+        let contents = out["contents"].as_array().unwrap();
+        assert_eq!(contents[1]["parts"][0]["text"], "先说明");
+        assert!(contents[1]["parts"][0].get("thoughtSignature").is_none());
+        assert_eq!(
+            contents[1]["parts"][1]["thoughtSignature"],
+            "skip_thought_signature_validator"
+        );
+    }
+
+    #[test]
+    fn gemini_signature_not_forwarded_to_non_gemini_model() {
+        // 对齐 agy `model_config.IsGeminiTarget`：切到 Claude 模型时忽略历史里的 Gemini 签名，
+        // 不还原 thought part，也不补 skip。
+        let req = json!({
+            "model": "claude-opus-5-high",
+            "messages": [
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": [
+                    {"type": "thinking", "thinking": "旧 Gemini 思考", "signature": "clade_gemini_sig:OLD_SIG"},
+                    {"type": "text", "text": "回答"}
+                ]}
+            ]
+        });
+        let out = anthropic_to_gemini(&req).unwrap();
+        let contents = out["contents"].as_array().unwrap();
+        assert_eq!(contents[1]["parts"], json!([{"text": "回答"}]));
     }
 
     #[test]

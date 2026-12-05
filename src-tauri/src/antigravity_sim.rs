@@ -448,14 +448,24 @@ pub fn supports_thinking_level_and_128k(model: &str) -> bool {
             || m.ends_with("-medium")
             || m.ends_with("-high")
             || m.ends_with("-xhigh")
+            || m.ends_with("-max")
             || m.starts_with("claude-opus-5");
     }
     false
 }
 
+/// 对齐 agy 1.5.24 `backend.effortToThinkingLevel` + `genaisdk.toGenaiThinkingLevel`：
+/// `extra-low → MINIMAL`、`low → LOW`、`medium → MEDIUM`、`high → HIGH`、
+/// `xhigh → XHIGH`、`max → MAX`。顺序不能变，`-extra-low` 必须先于 `-low` 判断。
 pub fn thinking_level(model: &str) -> &'static str {
     let m = model.to_ascii_lowercase();
-    if m.ends_with("-low") {
+    if m.ends_with("-extra-low") {
+        "MINIMAL"
+    } else if m.ends_with("-xhigh") {
+        "XHIGH"
+    } else if m.ends_with("-max") {
+        "MAX"
+    } else if m.ends_with("-low") {
         "LOW"
     } else if m.ends_with("-medium") {
         "MEDIUM"
@@ -696,6 +706,21 @@ mod tests {
         let gc_g4 = generation_config("gemini-4-neon-high", true, Some(4096));
         assert_eq!(gc_g4["maxOutputTokens"], 128000);
         assert_eq!(gc_g4["thinkingConfig"]["thinkingLevel"], "HIGH");
+
+        // agy 1.5.24 的档位比 LOW/MEDIUM/HIGH 更细：
+        // extra-low → MINIMAL、xhigh → XHIGH、max → MAX。
+        assert_eq!(
+            generation_config("gemini-3.5-flash-extra-low", true, Some(4096))["thinkingConfig"]["thinkingLevel"],
+            "MINIMAL"
+        );
+        assert_eq!(
+            generation_config("gemini-4-neon-xhigh", true, Some(4096))["thinkingConfig"]["thinkingLevel"],
+            "XHIGH"
+        );
+        assert_eq!(
+            generation_config("claude-opus-5-5-max", true, Some(4096))["thinkingConfig"]["thinkingLevel"],
+            "MAX"
+        );
 
         // Gemini 2.5 等旧模型不发 thinkingLevel，且 maxOutputTokens 按 65536 上限裁剪或沿用请求值
         let gc_legacy = generation_config("gemini-2.5-pro", true, Some(128));
