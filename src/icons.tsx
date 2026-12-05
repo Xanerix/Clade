@@ -233,3 +233,47 @@ export function PencilIcon(props: IconProps) {
     </svg>
   );
 }
+
+export function PlayIcon(props: IconProps) {
+  return (
+    <svg {...BASE_PROPS} {...props}>
+      <path d="M6.5 4.75 15.25 10 6.5 15.25Z" />
+    </svg>
+  );
+}
+
+export function PauseIcon(props: IconProps) {
+  return (
+    <svg {...BASE_PROPS} {...props}>
+      <rect x="5.5" y="4.5" width="3" height="11" rx="0.8" />
+      <rect x="11.5" y="4.5" width="3" height="11" rx="0.8" />
+    </svg>
+  );
+}
+
+export function TrashIcon(props: IconProps) {
+  return (
+    <svg {...BASE_PROPS} {...props}>
+      <path d="M4.25 6h11.5" />
+      <path d="M7.5 6V4.5a1 1 0 0 1 1-1h3a1 1 0 0 1 1 1V6" />
+      <path d="M6 6v9.25a1.25 1.25 0 0 0 1.25 1.25h5.5A1.25 1.25 0 0 0 14 15.25V6" />
+    </svg>
+  );
+}
+
+export function CopyIcon(props: IconProps) {
+  return (
+    <svg {...BASE_PROPS} {...props}>
+      <rect x="7" y="7" width="9" height="9.25" rx="1.5" />
+      <path d="M13 7V5.25A1.5 1.5 0 0 0 11.5 3.75H5.25A1.5 1.5 0 0 0 3.75 5.25V11.5A1.5 1.5 0 0 0 5.25 13H7" />
+    </svg>
+  );
+}
+
+export function ChevronDownIcon(props: IconProps) {
+  return (
+    <svg {...BASE_PROPS} {...props}>
+      <path d="M5.5 7.75 10 12.25l4.5-4.5" />
+    </svg>
+  );
+}

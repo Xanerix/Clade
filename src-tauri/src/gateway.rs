@@ -8,6 +8,7 @@ use crate::convert;
 use crate::core::{
     ApiFormat, Auth, Card, CardKind, CardModel, PromptPolicy, CONTEXT_1M, SCRATCHPAD_PROMPT_PREFIX, SCRATCHPAD_PROMPT_SUFFIX,
 };
+use crate::monitor::{self, GatewayRegistration, MonitorEvent, MonitorHub};
 use crate::oauth;
 use crate::openai_oauth::{self, OpenAiOAuthCreds};
 use crate::usage_store::{self, AnthropicSseUsageTap, RecordInput};
@@ -20,14 +21,17 @@ use axum::{
     Json, Router,
 };
 use bytes::Bytes;
-use futures::StreamExt;
+use futures::{Stream, StreamExt};
 use serde_json::{json, Value};
 use std::{
     collections::HashMap,
     fs::{File, OpenOptions},
     io::Write,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicU32, Ordering},
+        Arc, Mutex,
+    },
     time::{Duration, Instant},
 };
 
@@ -71,6 +75,8 @@ pub struct Config {
     pub proxy: Proxy,
     /// 非空时拦截 auto 模式分类器请求，将 ~14 万字符的默认 system 提示词替换为该文本
     pub classifier_prompt: Option<String>,
+    /// 可选的联网搜索改路由目标 `(card_id, model_id)`：命中纯托管 `web_search_*` 请求时改发到该卡与模型
+    pub web_search_model: Option<(String, String)>,
     /// 实时用量采集上下文（None 时不写入 usage.db）
     pub usage: Option<UsageContext>,
     /// 是否启动 Go sidecar 转发 Antigravity 上游请求（TLS 指纹与请求头对齐真实 agy）
@@ -225,12 +231,22 @@ struct Gateway {
     oauth_client: reqwest::Client,
     /// 非空时替换 auto 模式分类器请求的 system 提示词
     classifier_prompt: Option<String>,
+    /// 命中纯托管 `web_search_*` 请求时改路由的目标 `(第几张卡, 上游模型名)`
+    web_search_route: Option<(usize, String)>,
     usage: Option<UsageContext>,
     log: Option<Mutex<File>>,
+    monitor: Arc<MonitorHub>,
 }
 
 impl Gateway {
+    #[cfg(test)]
     fn new(cfg: Config) -> Result<Self> {
+        let gid = format!("gw-{}-0", std::process::id());
+        let token = uuid::Uuid::new_v4().simple().to_string();
+        Self::new_with_monitor(cfg, gid, token)
+    }
+
+    fn new_with_monitor(cfg: Config, gateway_id: String, monitor_token: String) -> Result<Self> {
         let mut models = HashMap::new();
         for (i, r) in cfg.routes.iter().enumerate() {
             for m in &r.card.model_list {
@@ -240,6 +256,18 @@ impl Gateway {
                 }
             }
         }
+        let web_search_route = match cfg.web_search_model {
+            Some((card_id, model)) => {
+                let Some(idx) = cfg.routes.iter().position(|r| r.card.id == card_id) else {
+                    bail!("联网搜索模型卡 {card_id} 不在网关路由里");
+                };
+                if !cfg.routes[idx].card.model_list.iter().any(|m| m.id == model) {
+                    bail!("联网搜索模型 {model} 不在卡 {card_id} 的模型清单里");
+                }
+                Some((idx, model))
+            }
+            None => None,
+        };
         let log = match cfg.log {
             Some(p) => Some(Mutex::new(open_log(&p)?)),
             None => None,
@@ -273,6 +301,11 @@ impl Gateway {
             .classifier_prompt
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
+        let (mon_profile, mon_project) = match &cfg.usage {
+            Some(u) => (u.profile.clone(), u.project.clone()),
+            None => (String::new(), String::new()),
+        };
+        let monitor = Arc::new(MonitorHub::new(gateway_id, mon_profile, mon_project, monitor_token));
         Ok(Self {
             routes: cfg.routes,
             models,
@@ -283,8 +316,10 @@ impl Gateway {
             agy_sessions: antigravity_sim::SessionRegistry::default(),
             oauth_client,
             classifier_prompt,
+            web_search_route,
             usage: cfg.usage,
             log,
+            monitor,
         })
     }
 
@@ -355,12 +390,267 @@ fn api_error(status: StatusCode, kind: &str, msg: String) -> Response {
     (status, Json(json!({ "type": "error", "error": { "type": kind, "message": msg } }))).into_response()
 }
 
+/// 实时监控单次请求上下文（仅在有订阅者时创建，平时为 None、零分配开销）。
+#[derive(Clone)]
+struct TraceHandle {
+    hub: Arc<MonitorHub>,
+    trace_id: String,
+    start: Instant,
+    next_round: Arc<AtomicU32>,
+}
+
+impl TraceHandle {
+    #[allow(clippy::too_many_arguments)]
+    fn start(
+        hub: Arc<MonitorHub>,
+        start: Instant,
+        method: &str,
+        path: &str,
+        query: Option<String>,
+        requested_model: String,
+        upstream_model: String,
+        card_id: String,
+        card_name: String,
+        protocol: String,
+        is_classifier: bool,
+        is_streaming: bool,
+        headers: &HeaderMap,
+        body: &[u8],
+    ) -> Self {
+        let trace_id = format!("tr-{}", uuid::Uuid::new_v4().simple());
+        let client_body_bytes = body.len();
+        let client_body = String::from_utf8_lossy(body).into_owned();
+        hub.emit(MonitorEvent::RequestStart {
+            trace_id: trace_id.clone(),
+            gateway_id: hub.gateway_id.clone(),
+            profile: hub.profile.clone(),
+            project: hub.project.clone(),
+            timestamp_ms: monitor::now_millis(),
+            method: method.to_string(),
+            path: path.to_string(),
+            query,
+            requested_model,
+            upstream_model,
+            card_id,
+            card_name,
+            protocol,
+            is_classifier,
+            is_streaming,
+            client_headers: monitor::sanitize_headers(headers),
+            client_body,
+            client_body_bytes,
+            client_body_truncated: false,
+        });
+        Self {
+            hub,
+            trace_id,
+            start,
+            next_round: Arc::new(AtomicU32::new(0)),
+        }
+    }
+
+    fn upstream_request(&self, method: &str, url: &str, headers: &HeaderMap, body: &[u8], stage: &str) -> u32 {
+        self.upstream_request_ordered(method, url, monitor::sanitize_headers(headers), body, stage)
+    }
+
+    fn upstream_request_ordered(
+        &self,
+        method: &str,
+        url: &str,
+        headers: Vec<(String, String)>,
+        body: &[u8],
+        stage: &str,
+    ) -> u32 {
+        let round = self.next_round.fetch_add(1, Ordering::Relaxed) + 1;
+        let body_bytes = body.len();
+        let text = String::from_utf8_lossy(body).into_owned();
+        let sanitized = headers
+            .into_iter()
+            .map(|(k, v)| {
+                let sv = monitor::sanitize_header_value(&k, &v);
+                (k, sv)
+            })
+            .collect();
+        self.hub.emit(MonitorEvent::UpstreamRequest {
+            trace_id: self.trace_id.clone(),
+            round,
+            stage: stage.to_string(),
+            timestamp_ms: monitor::now_millis(),
+            method: method.to_string(),
+            url: url.to_string(),
+            headers: sanitized,
+            body: text,
+            body_bytes,
+            body_truncated: false,
+        });
+        round
+    }
+
+    fn upstream_response_head(&self, round: u32, status: u16, headers: &HeaderMap) {
+        self.hub.emit(MonitorEvent::UpstreamResponseHead {
+            trace_id: self.trace_id.clone(),
+            round,
+            timestamp_ms: monitor::now_millis(),
+            status,
+            headers: monitor::sanitize_headers(headers),
+            elapsed_ms: self.start.elapsed().as_millis() as u64,
+        });
+    }
+
+    fn upstream_response_body(&self, round: u32, bytes: &[u8]) {
+        let chunk_bytes = bytes.len();
+        let chunk = String::from_utf8_lossy(bytes).into_owned();
+        self.hub.emit(MonitorEvent::UpstreamResponseChunk {
+            trace_id: self.trace_id.clone(),
+            round,
+            timestamp_ms: monitor::now_millis(),
+            chunk,
+            chunk_bytes,
+            truncated: false,
+        });
+    }
+
+    fn upstream_response_chunk(&self, round: u32, chunk: &[u8], cap: &mut monitor::Utf8ChunkCapturer) {
+        let chunk_bytes = chunk.len();
+        let text = cap.push(chunk);
+        self.hub.emit(MonitorEvent::UpstreamResponseChunk {
+            trace_id: self.trace_id.clone(),
+            round,
+            timestamp_ms: monitor::now_millis(),
+            chunk: text,
+            chunk_bytes,
+            truncated: false,
+        });
+    }
+
+    fn flush_upstream_response_chunks(&self, round: u32, cap: &mut monitor::Utf8ChunkCapturer) {
+        if let Some(text) = cap.flush() {
+            self.hub.emit(MonitorEvent::UpstreamResponseChunk {
+                trace_id: self.trace_id.clone(),
+                round,
+                timestamp_ms: monitor::now_millis(),
+                chunk: text,
+                chunk_bytes: 0,
+                truncated: false,
+            });
+        }
+    }
+
+    fn client_response_head(&self, status: u16, headers: &HeaderMap) {
+        self.hub.emit(MonitorEvent::ClientResponseHead {
+            trace_id: self.trace_id.clone(),
+            timestamp_ms: monitor::now_millis(),
+            status,
+            headers: monitor::sanitize_headers(headers),
+            elapsed_ms: self.start.elapsed().as_millis() as u64,
+        });
+    }
+
+    fn client_response_chunk(&self, chunk: &[u8], cap: &mut monitor::Utf8ChunkCapturer) {
+        let chunk_bytes = chunk.len();
+        let text = cap.push(chunk);
+        self.hub.emit(MonitorEvent::ClientResponseChunk {
+            trace_id: self.trace_id.clone(),
+            timestamp_ms: monitor::now_millis(),
+            chunk: text,
+            chunk_bytes,
+            truncated: false,
+        });
+    }
+
+    fn flush_client_response_chunks(&self, cap: &mut monitor::Utf8ChunkCapturer) {
+        if let Some(text) = cap.flush() {
+            self.hub.emit(MonitorEvent::ClientResponseChunk {
+                trace_id: self.trace_id.clone(),
+                timestamp_ms: monitor::now_millis(),
+                chunk: text,
+                chunk_bytes: 0,
+                truncated: false,
+            });
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish(
+        &self,
+        status: u16,
+        first_token_ms: Option<u64>,
+        input_tokens: u64,
+        output_tokens: u64,
+        cache_read_tokens: u64,
+        cache_creation_tokens: u64,
+        error: Option<String>,
+    ) {
+        self.hub.emit(MonitorEvent::RequestEnd {
+            trace_id: self.trace_id.clone(),
+            timestamp_ms: monitor::now_millis(),
+            status,
+            elapsed_ms: self.start.elapsed().as_millis() as u64,
+            first_token_ms,
+            input_tokens,
+            output_tokens,
+            cache_read_tokens,
+            cache_creation_tokens,
+            error,
+        });
+    }
+}
+
+/// 透传上游字节流，同时在开启监控时异步拷贝增量块发往监控订阅者。
+fn tap_upstream_stream<S, E>(
+    stream: S,
+    trace: Option<TraceHandle>,
+    round: u32,
+) -> impl Stream<Item = Result<Bytes, E>> + Send
+where
+    S: Stream<Item = Result<Bytes, E>> + Send + 'static,
+    E: Send + 'static,
+{
+    async_stream::stream! {
+        let mut inner = Box::pin(stream);
+        let mut cap = monitor::Utf8ChunkCapturer::default();
+        while let Some(item) = inner.next().await {
+            if let (Ok(bytes), Some(t)) = (&item, &trace) {
+                t.upstream_response_chunk(round, bytes, &mut cap);
+            }
+            yield item;
+        }
+        if let Some(t) = &trace {
+            t.flush_upstream_response_chunks(round, &mut cap);
+        }
+    }
+}
+
 /// 在后台线程起网关，返回端口。线程跟着进程走，claude 退出、clade 退出时一起结束。
 pub fn start(cfg: Config) -> Result<u16> {
-    let gw = Arc::new(Gateway::new(cfg)?);
+    // 真实会话（usage.db_path == None）才写入 ~/.clade/run/，隔离测试不污染本机运行目录
+    let register = cfg.usage.as_ref().is_some_and(|u| u.db_path.is_none());
+    Ok(start_with_monitor_token(cfg, register)?.0)
+}
+
+/// 启动网关并返回 `(端口, 监控专用 token)`；`register = true` 时在 `~/.clade/run/` 登记供 GUI 自动发现。
+pub fn start_with_monitor_token(cfg: Config, register: bool) -> Result<(u16, String)> {
     let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
     listener.set_nonblocking(true)?;
     let port = listener.local_addr()?.port();
+    let pid = std::process::id();
+    let gateway_id = format!("gw-{pid}-{port}");
+    let monitor_token = uuid::Uuid::new_v4().simple().to_string();
+    let gw = Arc::new(Gateway::new_with_monitor(cfg, gateway_id.clone(), monitor_token.clone())?);
+    if register {
+        let reg = GatewayRegistration {
+            id: gateway_id,
+            pid,
+            port,
+            monitor_token: monitor_token.clone(),
+            profile: gw.monitor.profile.clone(),
+            project: gw.monitor.project.clone(),
+            started_at: monitor::now_millis(),
+        };
+        if let Err(e) = monitor::register_gateway(&reg) {
+            gw.log(&format!("登记实时监控实例失败：{e}"));
+        }
+    }
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     std::thread::spawn(move || {
         rt.block_on(async move {
@@ -369,24 +659,132 @@ pub fn start(cfg: Config) -> Result<u16> {
             axum::serve(listener, app).await.expect("网关异常退出");
         })
     });
-    Ok(port)
+    Ok((port, monitor_token))
+}
+
+fn monitor_stream_response(gw: Arc<Gateway>) -> Response {
+    let (mut rx, guard) = gw.monitor.subscribe();
+    let stream = async_stream::stream! {
+        let _guard = guard;
+        yield Ok::<Bytes, std::io::Error>(Bytes::from_static(b"event: ready\ndata: {\"ok\":true}\n\n"));
+        let mut keepalive = tokio::time::interval(Duration::from_secs(15));
+        keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        keepalive.tick().await;
+        loop {
+            tokio::select! {
+                res = rx.recv() => match res {
+                    Ok(ev) => {
+                        if let Ok(json) = serde_json::to_string(&ev) {
+                            yield Ok(Bytes::from(format!("data: {json}\n\n")));
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                },
+                _ = keepalive.tick() => {
+                    yield Ok(Bytes::from_static(b": keepalive\n\n"));
+                }
+            }
+        }
+    };
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "text/event-stream; charset=utf-8")
+        .header(header::CACHE_CONTROL, "no-cache")
+        .body(Body::from_stream(stream))
+        .unwrap()
+}
+
+/// 辅助记录非 `/v1/messages`（如 `/v1/models`、401、404）的简短监控事件。
+async fn record_simple_response(
+    gw: &Gateway,
+    start: Instant,
+    method: &Method,
+    path: &str,
+    query: Option<String>,
+    req_headers: &HeaderMap,
+    resp: Response,
+) -> Response {
+    if !gw.monitor.is_active() {
+        return resp;
+    }
+    let trace = TraceHandle::start(
+        gw.monitor.clone(),
+        start,
+        method.as_str(),
+        path,
+        query,
+        String::new(),
+        String::new(),
+        String::new(),
+        String::new(),
+        "gateway".into(),
+        false,
+        false,
+        req_headers,
+        &[],
+    );
+    let status = resp.status().as_u16();
+    let (parts, body) = resp.into_parts();
+    trace.client_response_head(status, &parts.headers);
+    let bytes = to_bytes(body, usize::MAX).await.unwrap_or_default();
+    if !bytes.is_empty() {
+        let mut cap = monitor::Utf8ChunkCapturer::default();
+        trace.client_response_chunk(&bytes, &mut cap);
+        trace.flush_client_response_chunks(&mut cap);
+    }
+    let err = if status >= 400 {
+        Some(String::from_utf8_lossy(&bytes).chars().take(500).collect())
+    } else {
+        None
+    };
+    trace.finish(status, None, 0, 0, 0, 0, err);
+    Response::from_parts(parts, Body::from(bytes))
 }
 
 async fn handle(State(gw): State<Arc<Gateway>>, req: Request) -> Response {
-    let (method, path) = (req.method().clone(), req.uri().path().to_string());
+    let start = Instant::now();
+    let (method, path, query) = (
+        req.method().clone(),
+        req.uri().path().to_string(),
+        req.uri().query().map(String::from),
+    );
+    // 监控端点使用独立 monitor_token，不经过代理 token 鉴权
+    if method == Method::GET && path == "/_clade/monitor/health" {
+        if !gw.monitor.authorized(req.headers()) {
+            return api_error(StatusCode::UNAUTHORIZED, "authentication_error", "监控 token 不对".into());
+        }
+        return Json(json!({
+            "ok": true,
+            "gatewayId": gw.monitor.gateway_id,
+            "profile": gw.monitor.profile,
+            "project": gw.monitor.project,
+        }))
+        .into_response();
+    }
+    if method == Method::GET && path == "/_clade/monitor/stream" {
+        if !gw.monitor.authorized(req.headers()) {
+            return api_error(StatusCode::UNAUTHORIZED, "authentication_error", "监控 token 不对".into());
+        }
+        return monitor_stream_response(gw);
+    }
+
     if !gw.authorized(req.headers()) {
         gw.log(&format!("{method} {path} 401 token 不对"));
-        return api_error(StatusCode::UNAUTHORIZED, "authentication_error", "clade 网关：token 不对".into());
+        let resp = api_error(StatusCode::UNAUTHORIZED, "authentication_error", "clade 网关：token 不对".into());
+        return record_simple_response(&gw, start, &method, &path, query, req.headers(), resp).await;
     }
     if method == Method::GET && path == "/v1/models" {
         gw.log("GET /v1/models 200");
-        return gw.list_models();
+        let resp = gw.list_models();
+        return record_simple_response(&gw, start, &method, &path, query, req.headers(), resp).await;
     }
     if method == Method::POST && path.starts_with("/v1/messages") {
         return forward(gw, req).await;
     }
     gw.log(&format!("{method} {path} 404 不支持"));
-    api_error(StatusCode::NOT_FOUND, "not_found_error", format!("clade 网关不支持 {method} {path}"))
+    let resp = api_error(StatusCode::NOT_FOUND, "not_found_error", format!("clade 网关不支持 {method} {path}"));
+    record_simple_response(&gw, start, &method, &path, query, req.headers(), resp).await
 }
 
 async fn forward(gw: Arc<Gateway>, req: Request) -> Response {
@@ -399,14 +797,48 @@ async fn forward(gw: Arc<Gateway>, req: Request) -> Response {
     };
     let mut v: Value = match serde_json::from_slice(&bytes) {
         Ok(v) => v,
-        Err(e) => return api_error(StatusCode::BAD_REQUEST, "invalid_request_error", format!("clade 网关：请求不是 JSON：{e}")),
+        Err(e) => {
+            let resp = api_error(StatusCode::BAD_REQUEST, "invalid_request_error", format!("clade 网关：请求不是 JSON：{e}"));
+            return record_simple_response(&gw, start, &parts.method, path, parts.uri.query().map(String::from), &parts.headers, resp).await;
+        }
     };
-    let asked = v["model"].as_str().unwrap_or_default().trim_end_matches("[1m]").to_string();
-    let Some((i, upstream_model)) = gw.models.get(&asked) else {
+    let asked_raw = v["model"].as_str().unwrap_or_default().to_string();
+    let asked = asked_raw.trim_end_matches("[1m]").to_string();
+    let Some((orig_i, orig_upstream_model)) = gw.models.get(&asked) else {
         gw.log(&format!("POST {path} model={asked} 404 未知模型"));
-        return api_error(StatusCode::NOT_FOUND, "not_found_error", format!("clade 网关：未知模型 {asked}"));
+        let resp = api_error(StatusCode::NOT_FOUND, "not_found_error", format!("clade 网关：未知模型 {asked}"));
+        if gw.monitor.is_active() {
+            let trace = TraceHandle::start(
+                gw.monitor.clone(),
+                start,
+                parts.method.as_str(),
+                path,
+                parts.uri.query().map(String::from),
+                asked_raw,
+                String::new(),
+                String::new(),
+                String::new(),
+                "gateway".into(),
+                false,
+                v.get("stream").and_then(Value::as_bool) == Some(true),
+                &parts.headers,
+                &bytes,
+            );
+            return tap_response(resp, None, Some(trace), String::new(), String::new(), String::new(), String::new(), false, start).await;
+        }
+        return resp;
     };
-    let route = &gw.routes[*i];
+    // 先判定特殊子请求（分类器、纯托管 WebSearch），必须在主对话 system 改写之前
+    let is_classifier = is_auto_mode_classifier_request(&v);
+    let is_web_search_only = path == "/v1/messages" && is_hosted_web_search_only_request(&v);
+    let (route_idx, upstream_model_owned) = if is_web_search_only
+        && let Some((ws_idx, ws_model)) = &gw.web_search_route
+    {
+        (*ws_idx, ws_model.clone())
+    } else {
+        (*orig_i, orig_upstream_model.clone())
+    };
+    let route = &gw.routes[route_idx];
     let card_id = route.card.id.clone();
     let card_name = if route.card.name.is_empty() {
         route.card.id.clone()
@@ -418,13 +850,40 @@ async fn forward(gw: Arc<Gateway>, req: Request) -> Response {
         CardKind::Antigravity => "antigravity",
         _ => route.protocol.as_str(),
     };
-    let upstream_model_owned = upstream_model.clone();
     v["model"] = Value::String(upstream_model_owned.clone());
-    // 先判定并替换 auto 模式分类器提示词（须在主对话 system 改写之前，避免分类器请求被主对话策略覆盖）
-    let is_classifier = is_auto_mode_classifier_request(&v);
+    let want_stream = v.get("stream").and_then(Value::as_bool) == Some(true);
+
+    // 仅在有监控订阅者时捕获客户端原始入站报文（改写/协议转换前）
+    let trace = if gw.monitor.is_active() {
+        Some(TraceHandle::start(
+            gw.monitor.clone(),
+            start,
+            parts.method.as_str(),
+            path,
+            parts.uri.query().map(String::from),
+            asked_raw,
+            upstream_model_owned.clone(),
+            card_id.clone(),
+            card_name.clone(),
+            proto_label.to_string(),
+            is_classifier,
+            want_stream,
+            &parts.headers,
+            &bytes,
+        ))
+    } else {
+        None
+    };
+
     if is_classifier {
         if let Some(prompt) = gw.classifier_prompt.as_deref() {
             rewrite_classifier_system_prompt(&mut v, prompt);
+        }
+    } else if is_web_search_only {
+        // 豁免主对话的 systemPromptPolicy / systemReminderPolicy，保留 Claude Code 原生搜索子请求指令；
+        // 仅在转发给 Antigravity 时仍剥离原始 system，避免将 Claude Code 身份声明带入 extra_system 触发风控。
+        if route.card.kind == CardKind::Antigravity {
+            strip_system_prompt_keep_scratchpad(&mut v);
         }
     } else {
         let sys_policy = route.card.system_prompt_policy.clone().unwrap_or_else(|| {
@@ -442,34 +901,28 @@ async fn forward(gw: Arc<Gateway>, req: Request) -> Response {
     }
 
     let resp = if route.card.kind == CardKind::OpenAiOAuth {
-        forward_openai_oauth(&gw, route, &parts, path, &upstream_model_owned, &v, start).await
+        forward_openai_oauth(&gw, route, &parts, path, &upstream_model_owned, &v, start, trace.as_ref()).await
     } else if route.card.kind == CardKind::Antigravity {
-        forward_antigravity(gw.clone(), *i, &parts, path, &upstream_model_owned, &v, is_classifier, start).await
+        forward_antigravity(gw.clone(), route_idx, &parts, path, &upstream_model_owned, &v, is_classifier, start, trace.clone()).await
     } else {
         match route.protocol {
-            ApiFormat::Anthropic => forward_anthropic(&gw, route, &parts, path, &upstream_model_owned, &v, start).await,
-            ApiFormat::OpenAiChat => forward_openai_chat(&gw, route, &parts, path, &upstream_model_owned, &v, start).await,
-            ApiFormat::OpenAiResponses => forward_openai_responses(&gw, route, &parts, path, &upstream_model_owned, &v, start).await,
-            ApiFormat::GeminiNative => forward_gemini_native(&gw, route, &parts, path, &upstream_model_owned, &v, start).await,
+            ApiFormat::Anthropic => forward_anthropic(&gw, route, &parts, path, &upstream_model_owned, &v, start, trace.as_ref()).await,
+            ApiFormat::OpenAiChat => forward_openai_chat(&gw, route, &parts, path, &upstream_model_owned, &v, start, trace.as_ref()).await,
+            ApiFormat::OpenAiResponses => forward_openai_responses(&gw, route, &parts, path, &upstream_model_owned, &v, start, trace.as_ref()).await,
+            ApiFormat::GeminiNative => forward_gemini_native(&gw, route, &parts, path, &upstream_model_owned, &v, start, trace.as_ref()).await,
         }
     };
 
-    // 仅对 /v1/messages 记录用量（跳过 count_tokens 等辅助端点）
-    if path == "/v1/messages"
-        && let Some(usage_ctx) = gw.usage.clone()
-    {
-        // Antigravity 卡会根据 effort 动态切换实际模型后缀（如 -xhigh -> -high），记录实际出站模型名
-        let effective_model = if route.card.kind == CardKind::Antigravity {
-            apply_antigravity_effort(&upstream_model_owned, convert::anthropic_effort(&v))
-        } else {
-            upstream_model_owned
-        };
-        return tap_response_usage(
+    // 仅对 /v1/messages 记录用量（跳过 count_tokens 等辅助端点）；监控开启时一并捕获客户端出站响应
+    let usage_ctx = if path == "/v1/messages" { gw.usage.clone() } else { None };
+    if usage_ctx.is_some() || trace.is_some() {
+        return tap_response(
             resp,
             usage_ctx,
+            trace,
             card_id,
             card_name,
-            effective_model,
+            upstream_model_owned,
             proto_label.to_string(),
             is_classifier,
             start,
@@ -481,9 +934,10 @@ async fn forward(gw: Arc<Gateway>, req: Request) -> Response {
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn tap_response_usage(
+async fn tap_response(
     resp: Response,
-    usage_ctx: UsageContext,
+    usage_ctx: Option<UsageContext>,
+    trace: Option<TraceHandle>,
     card_id: String,
     card_name: String,
     model: String,
@@ -501,20 +955,88 @@ async fn tap_response_usage(
         .is_some_and(|ct| ct.contains("text/event-stream"));
 
     let (parts, body) = resp.into_parts();
+    if let Some(t) = &trace {
+        t.client_response_head(status_code, &parts.headers);
+    }
 
     if is_sse && status.is_success() {
+        // 响应流在客户端取消（按 Esc / Ctrl+C 断连）时会被 axum 直接 drop，
+        // 守卫保证这种提前中断也会向监控补发 RequestEnd，避免记录永久停在 streaming。
+        struct StreamFinishGuard {
+            trace: Option<TraceHandle>,
+            status_code: u16,
+            first_token_ms: Option<u64>,
+            tap: AnthropicSseUsageTap,
+            cap: monitor::Utf8ChunkCapturer,
+            finished: bool,
+        }
+        impl StreamFinishGuard {
+            fn complete(&mut self, stream_err: Option<String>) -> Option<String> {
+                self.finished = true;
+                self.tap.finish();
+                let final_err = stream_err.or_else(|| self.tap.error_message.clone());
+                if let Some(t) = &self.trace {
+                    t.flush_client_response_chunks(&mut self.cap);
+                    t.finish(
+                        self.status_code,
+                        self.first_token_ms,
+                        self.tap.input_tokens,
+                        self.tap.output_tokens,
+                        self.tap.cache_read_tokens,
+                        self.tap.cache_creation_tokens,
+                        final_err.clone(),
+                    );
+                }
+                final_err
+            }
+        }
+        impl Drop for StreamFinishGuard {
+            fn drop(&mut self) {
+                if self.finished {
+                    return;
+                }
+                self.tap.finish();
+                if let Some(t) = &self.trace {
+                    t.flush_client_response_chunks(&mut self.cap);
+                    let err = self
+                        .tap
+                        .error_message
+                        .clone()
+                        .or_else(|| Some("客户端已取消或连接提前断开".into()));
+                    t.finish(
+                        self.status_code,
+                        self.first_token_ms,
+                        self.tap.input_tokens,
+                        self.tap.output_tokens,
+                        self.tap.cache_read_tokens,
+                        self.tap.cache_creation_tokens,
+                        err,
+                    );
+                }
+            }
+        }
+
         let mut inner = body.into_data_stream();
         let tapped = async_stream::stream! {
-            let mut tap = AnthropicSseUsageTap::default();
-            let mut first_token_ms: Option<u64> = None;
+            let mut guard = StreamFinishGuard {
+                trace,
+                status_code,
+                first_token_ms: None,
+                tap: AnthropicSseUsageTap::default(),
+                cap: monitor::Utf8ChunkCapturer::default(),
+                finished: false,
+            };
             let mut stream_err: Option<String> = None;
             while let Some(item) = inner.next().await {
                 match item {
                     Ok(chunk) => {
-                        let had_content = tap.saw_content;
-                        tap.push(&chunk);
-                        if !had_content && tap.saw_content && first_token_ms.is_none() {
-                            first_token_ms = Some(start.elapsed().as_millis() as u64);
+                        let had_content = guard.tap.saw_content;
+                        guard.tap.push(&chunk);
+                        if !had_content && guard.tap.saw_content && guard.first_token_ms.is_none() {
+                            guard.first_token_ms = Some(start.elapsed().as_millis() as u64);
+                        }
+                        if let Some(t) = &guard.trace {
+                            t.client_response_chunk(&chunk, &mut guard.cap);
                         }
                         yield Ok::<Bytes, axum::Error>(chunk);
                     }
@@ -525,32 +1047,34 @@ async fn tap_response_usage(
                     }
                 }
             }
-            tap.finish();
-            let rec = RecordInput {
-                id: format!("gw:{}", uuid::Uuid::new_v4().simple()),
-                source: "gateway".into(),
-                created_at,
-                profile: usage_ctx.profile,
-                card_id,
-                card_name,
-                model,
-                protocol,
-                project: usage_ctx.project,
-                session_id: String::new(),
-                message_id: tap.message_id,
-                input_tokens: tap.input_tokens,
-                output_tokens: tap.output_tokens,
-                cache_read_tokens: tap.cache_read_tokens,
-                cache_creation_tokens: tap.cache_creation_tokens,
-                cache_creation_1h_tokens: tap.cache_creation_1h_tokens,
-                status_code,
-                latency_ms: start.elapsed().as_millis() as u64,
-                first_token_ms,
-                is_streaming: true,
-                is_classifier,
-                error_message: stream_err,
-            };
-            spawn_record_usage(usage_ctx.db_path, rec);
+            let final_err = guard.complete(stream_err);
+            if let Some(usage_ctx) = usage_ctx {
+                let rec = RecordInput {
+                    id: format!("gw:{}", uuid::Uuid::new_v4().simple()),
+                    source: "gateway".into(),
+                    created_at,
+                    profile: usage_ctx.profile,
+                    card_id,
+                    card_name,
+                    model,
+                    protocol,
+                    project: usage_ctx.project,
+                    session_id: String::new(),
+                    message_id: std::mem::take(&mut guard.tap.message_id),
+                    input_tokens: guard.tap.input_tokens,
+                    output_tokens: guard.tap.output_tokens,
+                    cache_read_tokens: guard.tap.cache_read_tokens,
+                    cache_creation_tokens: guard.tap.cache_creation_tokens,
+                    cache_creation_1h_tokens: guard.tap.cache_creation_1h_tokens,
+                    status_code,
+                    latency_ms: start.elapsed().as_millis() as u64,
+                    first_token_ms: guard.first_token_ms,
+                    is_streaming: true,
+                    is_classifier,
+                    error_message: final_err,
+                };
+                spawn_record_usage(usage_ctx.db_path, rec);
+            }
         };
         return Response::from_parts(parts, Body::from_stream(tapped));
     }
@@ -577,31 +1101,50 @@ async fn tap_response_usage(
         None
     };
 
-    let rec = RecordInput {
-        id: format!("gw:{}", uuid::Uuid::new_v4().simple()),
-        source: "gateway".into(),
-        created_at,
-        profile: usage_ctx.profile,
-        card_id,
-        card_name,
-        model,
-        protocol,
-        project: usage_ctx.project,
-        session_id: String::new(),
-        message_id,
-        input_tokens,
-        output_tokens,
-        cache_read_tokens,
-        cache_creation_tokens,
-        cache_creation_1h_tokens,
-        status_code,
-        latency_ms,
-        first_token_ms: None,
-        is_streaming: false,
-        is_classifier,
-        error_message,
-    };
-    spawn_record_usage(usage_ctx.db_path, rec);
+    if let Some(t) = &trace {
+        if !bytes.is_empty() {
+            let mut cap = monitor::Utf8ChunkCapturer::default();
+            t.client_response_chunk(&bytes, &mut cap);
+            t.flush_client_response_chunks(&mut cap);
+        }
+        t.finish(
+            status_code,
+            None,
+            input_tokens,
+            output_tokens,
+            cache_read_tokens,
+            cache_creation_tokens,
+            error_message.clone(),
+        );
+    }
+
+    if let Some(usage_ctx) = usage_ctx {
+        let rec = RecordInput {
+            id: format!("gw:{}", uuid::Uuid::new_v4().simple()),
+            source: "gateway".into(),
+            created_at,
+            profile: usage_ctx.profile,
+            card_id,
+            card_name,
+            model,
+            protocol,
+            project: usage_ctx.project,
+            session_id: String::new(),
+            message_id,
+            input_tokens,
+            output_tokens,
+            cache_read_tokens,
+            cache_creation_tokens,
+            cache_creation_1h_tokens,
+            status_code,
+            latency_ms,
+            first_token_ms: None,
+            is_streaming: false,
+            is_classifier,
+            error_message,
+        };
+        spawn_record_usage(usage_ctx.db_path, rec);
+    }
     Response::from_parts(parts, Body::from(bytes))
 }
 
@@ -615,6 +1158,7 @@ fn spawn_record_usage(db_path: Option<PathBuf>, rec: RecordInput) {
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn forward_anthropic(
     gw: &Gateway,
     route: &Route,
@@ -623,6 +1167,7 @@ async fn forward_anthropic(
     upstream_model: &str,
     v: &Value,
     start: Instant,
+    trace: Option<&TraceHandle>,
 ) -> Response {
     let mut url = format!("{}{path}", route.card.base_url.trim_end_matches('/'));
     if let Some(q) = parts.uri.query() {
@@ -643,7 +1188,20 @@ async fn forward_anthropic(
         }
         headers.append(k, val.clone());
     }
-    let mut up = gw.client.post(&url).headers(headers).body(serde_json::to_vec(v).unwrap());
+    let body_bytes = serde_json::to_vec(v).unwrap();
+    let round = trace.map(|t| {
+        let mut mon_headers = headers.clone();
+        match route.card.auth {
+            Auth::Bearer => {
+                mon_headers.insert(header::AUTHORIZATION, HeaderValue::from_static("Bearer [REDACTED]"));
+            }
+            Auth::XApiKey => {
+                mon_headers.insert(header::HeaderName::from_static("x-api-key"), HeaderValue::from_static("[REDACTED]"));
+            }
+        }
+        t.upstream_request("POST", &url, &mon_headers, &body_bytes, "main")
+    });
+    let mut up = gw.client.post(&url).headers(headers).body(body_bytes);
     up = match route.card.auth {
         Auth::Bearer => up.bearer_auth(route.api_key()),
         Auth::XApiKey => up.header("x-api-key", route.api_key()),
@@ -657,6 +1215,9 @@ async fn forward_anthropic(
         }
     };
     let status = resp.status();
+    if let (Some(t), Some(r)) = (trace, round) {
+        t.upstream_response_head(r, status.as_u16(), resp.headers());
+    }
     let mut out = Response::builder().status(status);
     for (k, val) in resp.headers() {
         if !SKIP_RESP.contains(&k.as_str()) {
@@ -666,15 +1227,22 @@ async fn forward_anthropic(
     let ms = start.elapsed().as_millis();
     if status.is_success() {
         gw.log(&format!("{tag} {} {ms}ms", status.as_u16()));
+        if let (Some(t), Some(r)) = (trace, round) {
+            return out.body(Body::from_stream(tap_upstream_stream(resp.bytes_stream(), Some(t.clone()), r))).unwrap();
+        }
         return out.body(Body::from_stream(resp.bytes_stream())).unwrap();
     }
     // 上游报错：记下错误体，再原样返回给 claude
     let text = resp.bytes().await.unwrap_or_default();
+    if let (Some(t), Some(r)) = (trace, round) {
+        t.upstream_response_body(r, &text);
+    }
     let shown: String = String::from_utf8_lossy(&text).chars().take(2000).collect();
     gw.log(&format!("{tag} {} {ms}ms {shown}", status.as_u16()));
     out.body(Body::from(text)).unwrap()
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn forward_openai_chat(
     gw: &Gateway,
     route: &Route,
@@ -683,6 +1251,7 @@ async fn forward_openai_chat(
     upstream_model: &str,
     v: &Value,
     start: Instant,
+    trace: Option<&TraceHandle>,
 ) -> Response {
     if path != "/v1/messages" {
         gw.log(&format!(
@@ -716,12 +1285,19 @@ async fn forward_openai_chat(
     }
     headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
 
+    let body_bytes = serde_json::to_vec(&chat_req).unwrap();
+    let round = trace.map(|t| {
+        let mut mon_headers = headers.clone();
+        mon_headers.insert(header::AUTHORIZATION, HeaderValue::from_static("Bearer [REDACTED]"));
+        t.upstream_request("POST", &url, &mon_headers, &body_bytes, "main")
+    });
+
     let up = gw
         .client
         .post(&url)
         .headers(headers)
         .bearer_auth(route.api_key())
-        .body(serde_json::to_vec(&chat_req).unwrap());
+        .body(body_bytes);
 
     let resp = match up.send().await {
         Ok(r) => r,
@@ -731,10 +1307,16 @@ async fn forward_openai_chat(
         }
     };
     let status = resp.status();
+    if let (Some(t), Some(r)) = (trace, round) {
+        t.upstream_response_head(r, status.as_u16(), resp.headers());
+    }
     let ms = start.elapsed().as_millis();
 
     if !status.is_success() {
         let text = resp.bytes().await.unwrap_or_default();
+        if let (Some(t), Some(r)) = (trace, round) {
+            t.upstream_response_body(r, &text);
+        }
         let shown: String = String::from_utf8_lossy(&text).chars().take(2000).collect();
         gw.log(&format!("{tag} {} {ms}ms {shown}", status.as_u16()));
         let err_json = convert::openai_error_to_anthropic(status.as_u16(), &text);
@@ -750,12 +1332,16 @@ async fn forward_openai_chat(
 
     if is_sse {
         gw.log(&format!("{tag} {} {ms}ms", status.as_u16()));
-        let sse = convert::openai_sse_to_anthropic_sse(resp.bytes_stream());
+        let body = if let (Some(t), Some(r)) = (trace, round) {
+            Body::from_stream(convert::openai_sse_to_anthropic_sse(tap_upstream_stream(resp.bytes_stream(), Some(t.clone()), r)))
+        } else {
+            Body::from_stream(convert::openai_sse_to_anthropic_sse(resp.bytes_stream()))
+        };
         return Response::builder()
             .status(status)
             .header(header::CONTENT_TYPE, "text/event-stream; charset=utf-8")
             .header(header::CACHE_CONTROL, "no-cache")
-            .body(Body::from_stream(sse))
+            .body(body)
             .unwrap();
     }
 
@@ -766,6 +1352,9 @@ async fn forward_openai_chat(
             return api_error(StatusCode::BAD_GATEWAY, "api_error", format!("clade 网关读取 {} 响应失败：{e}", route.card.id));
         }
     };
+    if let (Some(t), Some(r)) = (trace, round) {
+        t.upstream_response_body(r, &bytes);
+    }
     let up_json: Value = match serde_json::from_slice(&bytes) {
         Ok(v) => v,
         Err(e) => {
@@ -786,6 +1375,7 @@ async fn forward_openai_chat(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn forward_openai_responses(
     gw: &Gateway,
     route: &Route,
@@ -794,6 +1384,7 @@ async fn forward_openai_responses(
     upstream_model: &str,
     v: &Value,
     start: Instant,
+    trace: Option<&TraceHandle>,
 ) -> Response {
     if path != "/v1/messages" {
         gw.log(&format!(
@@ -828,12 +1419,19 @@ async fn forward_openai_responses(
     }
     headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
 
+    let body_bytes = serde_json::to_vec(&resp_req).unwrap();
+    let round = trace.map(|t| {
+        let mut mon_headers = headers.clone();
+        mon_headers.insert(header::AUTHORIZATION, HeaderValue::from_static("Bearer [REDACTED]"));
+        t.upstream_request("POST", &url, &mon_headers, &body_bytes, "main")
+    });
+
     let up = gw
         .client
         .post(&url)
         .headers(headers)
         .bearer_auth(route.api_key())
-        .body(serde_json::to_vec(&resp_req).unwrap());
+        .body(body_bytes);
 
     let resp = match up.send().await {
         Ok(r) => r,
@@ -843,10 +1441,16 @@ async fn forward_openai_responses(
         }
     };
     let status = resp.status();
+    if let (Some(t), Some(r)) = (trace, round) {
+        t.upstream_response_head(r, status.as_u16(), resp.headers());
+    }
     let ms = start.elapsed().as_millis();
 
     if !status.is_success() {
         let text = resp.bytes().await.unwrap_or_default();
+        if let (Some(t), Some(r)) = (trace, round) {
+            t.upstream_response_body(r, &text);
+        }
         let shown: String = String::from_utf8_lossy(&text).chars().take(2000).collect();
         gw.log(&format!("{tag} {} {ms}ms {shown}", status.as_u16()));
         let err_json = convert::openai_error_to_anthropic(status.as_u16(), &text);
@@ -858,12 +1462,22 @@ async fn forward_openai_responses(
 
     if is_sse {
         gw.log(&format!("{tag} {} {ms}ms", status.as_u16()));
-        let sse = convert::openai_responses_sse_to_anthropic_sse_with_web_search(resp.bytes_stream(), web_search_name);
+        let body = if let (Some(t), Some(r)) = (trace, round) {
+            Body::from_stream(convert::openai_responses_sse_to_anthropic_sse_with_web_search(
+                tap_upstream_stream(resp.bytes_stream(), Some(t.clone()), r),
+                web_search_name,
+            ))
+        } else {
+            Body::from_stream(convert::openai_responses_sse_to_anthropic_sse_with_web_search(
+                resp.bytes_stream(),
+                web_search_name,
+            ))
+        };
         return Response::builder()
             .status(status)
             .header(header::CONTENT_TYPE, "text/event-stream; charset=utf-8")
             .header(header::CACHE_CONTROL, "no-cache")
-            .body(Body::from_stream(sse))
+            .body(body)
             .unwrap();
     }
 
@@ -874,6 +1488,9 @@ async fn forward_openai_responses(
             return api_error(StatusCode::BAD_GATEWAY, "api_error", format!("clade 网关读取 {} 响应失败：{e}", route.card.id));
         }
     };
+    if let (Some(t), Some(r)) = (trace, round) {
+        t.upstream_response_body(r, &bytes);
+    }
     let up_json: Value = match serde_json::from_slice(&bytes) {
         Ok(v) => v,
         Err(e) => {
@@ -894,6 +1511,7 @@ async fn forward_openai_responses(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn forward_gemini_native(
     gw: &Gateway,
     route: &Route,
@@ -902,6 +1520,7 @@ async fn forward_gemini_native(
     upstream_model: &str,
     v: &Value,
     start: Instant,
+    trace: Option<&TraceHandle>,
 ) -> Response {
     if path != "/v1/messages" {
         gw.log(&format!(
@@ -936,12 +1555,19 @@ async fn forward_gemini_native(
     }
     headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
 
+    let body_bytes = serde_json::to_vec(&gemini_req).unwrap();
+    let round = trace.map(|t| {
+        let mut mon_headers = headers.clone();
+        mon_headers.insert(header::HeaderName::from_static("x-goog-api-key"), HeaderValue::from_static("[REDACTED]"));
+        t.upstream_request("POST", &url, &mon_headers, &body_bytes, "main")
+    });
+
     let up = gw
         .client
         .post(&url)
         .headers(headers)
         .header("x-goog-api-key", route.api_key())
-        .body(serde_json::to_vec(&gemini_req).unwrap());
+        .body(body_bytes);
 
     let resp = match up.send().await {
         Ok(r) => r,
@@ -951,10 +1577,16 @@ async fn forward_gemini_native(
         }
     };
     let status = resp.status();
+    if let (Some(t), Some(r)) = (trace, round) {
+        t.upstream_response_head(r, status.as_u16(), resp.headers());
+    }
     let ms = start.elapsed().as_millis();
 
     if !status.is_success() {
         let text = resp.bytes().await.unwrap_or_default();
+        if let (Some(t), Some(r)) = (trace, round) {
+            t.upstream_response_body(r, &text);
+        }
         let shown: String = String::from_utf8_lossy(&text).chars().take(2000).collect();
         gw.log(&format!("{tag} {} {ms}ms {shown}", status.as_u16()));
         let err_json = convert::openai_error_to_anthropic(status.as_u16(), &text);
@@ -966,12 +1598,24 @@ async fn forward_gemini_native(
 
     if is_sse {
         gw.log(&format!("{tag} {} {ms}ms", status.as_u16()));
-        let sse = convert::gemini_sse_to_anthropic_sse_with_options(resp.bytes_stream(), None, web_search_name);
+        let body = if let (Some(t), Some(r)) = (trace, round) {
+            Body::from_stream(convert::gemini_sse_to_anthropic_sse_with_options(
+                tap_upstream_stream(resp.bytes_stream(), Some(t.clone()), r),
+                None,
+                web_search_name,
+            ))
+        } else {
+            Body::from_stream(convert::gemini_sse_to_anthropic_sse_with_options(
+                resp.bytes_stream(),
+                None,
+                web_search_name,
+            ))
+        };
         return Response::builder()
             .status(status)
             .header(header::CONTENT_TYPE, "text/event-stream; charset=utf-8")
             .header(header::CACHE_CONTROL, "no-cache")
-            .body(Body::from_stream(sse))
+            .body(body)
             .unwrap();
     }
 
@@ -982,6 +1626,9 @@ async fn forward_gemini_native(
             return api_error(StatusCode::BAD_GATEWAY, "api_error", format!("clade 网关读取 {} 响应失败：{e}", route.card.id));
         }
     };
+    if let (Some(t), Some(r)) = (trace, round) {
+        t.upstream_response_body(r, &bytes);
+    }
     let up_json: Value = match serde_json::from_slice(&bytes) {
         Ok(v) => v,
         Err(e) => {
@@ -1002,6 +1649,7 @@ async fn forward_gemini_native(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn forward_openai_oauth(
     gw: &Gateway,
     route: &Route,
@@ -1010,6 +1658,7 @@ async fn forward_openai_oauth(
     upstream_model: &str,
     v: &Value,
     start: Instant,
+    trace: Option<&TraceHandle>,
 ) -> Response {
     if path != "/v1/messages" {
         gw.log(&format!("POST {path} proto=openai_oauth model={upstream_model} card={} 404 不支持", route.card.id));
@@ -1073,10 +1722,17 @@ async fn forward_openai_oauth(
         headers
     };
 
+    let req_headers = build_headers(&account_id);
+    let mut round = trace.map(|t| {
+        let mut mon_h = req_headers.clone();
+        mon_h.insert(header::AUTHORIZATION, HeaderValue::from_static("Bearer [REDACTED]"));
+        t.upstream_request("POST", &url, &mon_h, &body_bytes, "main")
+    });
+
     let mut resp = match gw
         .client
         .post(&url)
-        .headers(build_headers(&account_id))
+        .headers(req_headers)
         .bearer_auth(&access_token)
         .body(body_bytes.clone())
         .send()
@@ -1090,7 +1746,12 @@ async fn forward_openai_oauth(
     };
 
     // 收到 401 时强制刷新一次 token 重试
+    let mut head_reported = false;
     if resp.status() == reqwest::StatusCode::UNAUTHORIZED && can_refresh {
+        if let (Some(t), Some(r)) = (trace, round) {
+            t.upstream_response_head(r, resp.status().as_u16(), resp.headers());
+            head_reported = true;
+        }
         let refreshed = {
             let mut guard = creds_lock.lock().await;
             match openai_oauth::ensure_valid_creds(&route.card.id, &mut guard, &gw.oauth_client, true).await {
@@ -1104,10 +1765,17 @@ async fn forward_openai_oauth(
         if let Some((new_token, new_account_id)) = refreshed {
             access_token = new_token;
             account_id = new_account_id;
+            let retry_headers = build_headers(&account_id);
+            round = trace.map(|t| {
+                let mut mon_h = retry_headers.clone();
+                mon_h.insert(header::AUTHORIZATION, HeaderValue::from_static("Bearer [REDACTED]"));
+                t.upstream_request("POST", &url, &mon_h, &body_bytes, "retry_401")
+            });
+            head_reported = false;
             match gw
                 .client
                 .post(&url)
-                .headers(build_headers(&account_id))
+                .headers(retry_headers)
                 .bearer_auth(&access_token)
                 .body(body_bytes)
                 .send()
@@ -1123,10 +1791,16 @@ async fn forward_openai_oauth(
     }
 
     let status = resp.status();
+    if !head_reported && let (Some(t), Some(r)) = (trace, round) {
+        t.upstream_response_head(r, status.as_u16(), resp.headers());
+    }
     let ms = start.elapsed().as_millis();
 
     if !status.is_success() {
         let text = resp.bytes().await.unwrap_or_default();
+        if let (Some(t), Some(r)) = (trace, round) {
+            t.upstream_response_body(r, &text);
+        }
         let shown: String = String::from_utf8_lossy(&text).chars().take(2000).collect();
         gw.log(&format!("{tag} {} {ms}ms {shown}", status.as_u16()));
         let err_json = convert::openai_error_to_anthropic(status.as_u16(), &text);
@@ -1138,12 +1812,22 @@ async fn forward_openai_oauth(
 
     if is_sse && want_stream {
         gw.log(&format!("{tag} {} {ms}ms", status.as_u16()));
-        let sse = convert::openai_responses_sse_to_anthropic_sse_with_web_search(resp.bytes_stream(), web_search_name);
+        let body = if let (Some(t), Some(r)) = (trace, round) {
+            Body::from_stream(convert::openai_responses_sse_to_anthropic_sse_with_web_search(
+                tap_upstream_stream(resp.bytes_stream(), Some(t.clone()), r),
+                web_search_name,
+            ))
+        } else {
+            Body::from_stream(convert::openai_responses_sse_to_anthropic_sse_with_web_search(
+                resp.bytes_stream(),
+                web_search_name,
+            ))
+        };
         return Response::builder()
             .status(status)
             .header(header::CONTENT_TYPE, "text/event-stream; charset=utf-8")
             .header(header::CACHE_CONTROL, "no-cache")
-            .body(Body::from_stream(sse))
+            .body(body)
             .unwrap();
     }
 
@@ -1154,6 +1838,9 @@ async fn forward_openai_oauth(
             return api_error(StatusCode::BAD_GATEWAY, "api_error", format!("clade 网关读取 {} 响应失败：{e}", route.card.id));
         }
     };
+    if let (Some(t), Some(r)) = (trace, round) {
+        t.upstream_response_body(r, &bytes);
+    }
 
     if is_sse {
         return match convert::collect_responses_sse_to_anthropic_with_web_search(&bytes, web_search_name.as_deref()) {
@@ -1209,6 +1896,7 @@ async fn forward_antigravity(
     v: &Value,
     is_classifier: bool,
     start: Instant,
+    trace: Option<TraceHandle>,
 ) -> Response {
     let route = &gw.routes[route_idx];
     if path != "/v1/messages" {
@@ -1230,9 +1918,8 @@ async fn forward_antigravity(
     } else {
         route.card.base_url.trim_end_matches('/')
     };
-    // Antigravity 的 effort 写在模型名后缀上（如 gemini-4-neon-low / -medium / -high / -xhigh）：
-    // 若 Claude Code 传了 output_config.effort（/effort 或 --effort），按档位动态切换模型后缀。
-    let effective_model = apply_antigravity_effort(upstream_model, convert::anthropic_effort(v));
+    // Antigravity 的 effort 完全遵循模型名本身，不根据 Claude Code 请求的 /effort 改写。
+    let effective_model = upstream_model.to_string();
     let upstream_url = format!("{base}/v1internal:streamGenerateContent?alt=sse");
     let up_path = url_path(&upstream_url);
     // 走 sidecar 时实际请求本机，X-Clade-Upstream 带上真正的上游 base。
@@ -1339,21 +2026,34 @@ async fn forward_antigravity(
     let send_sidecar = sidecar_upstream.clone();
     let search_model = effective_model.clone();
     let search_tag = tag.clone();
+    let upstream_url_req = upstream_url.clone();
+    let upstream_url_follow = upstream_url.clone();
+    let trace_req = trace.clone();
     let mut send_fut = Box::pin(async move {
-        let build_body = || antigravity_wire_body(&inner_req, &effective_model_req, &request_id);
+        let wire_body = antigravity_wire_body(&inner_req, &effective_model_req, &request_id);
         let build_headers = || antigravity_headers(send_sidecar.as_deref());
+        let first_headers = build_headers();
+        let mut round = trace_req.as_ref().map(|t| {
+            let mon_h = antigravity_wire_headers(&upstream_url_req, &first_headers, wire_body.len());
+            t.upstream_request_ordered("POST", &upstream_url_req, mon_h, &wire_body, "main")
+        });
 
         let mut resp = gw_req
             .agy_client
             .post(&url)
-            .headers(build_headers())
+            .headers(first_headers)
             .bearer_auth(&access_token)
-            .body(build_body())
+            .body(wire_body.clone())
             .send()
             .await
             .map_err(|e| format!("连接上游失败：{e}"))?;
 
+        let mut head_reported = false;
         if resp.status() == reqwest::StatusCode::UNAUTHORIZED && can_refresh {
+            if let (Some(t), Some(r)) = (&trace_req, round) {
+                t.upstream_response_head(r, resp.status().as_u16(), resp.headers());
+                head_reported = true;
+            }
             let refreshed = {
                 let mut guard = creds_lock.lock().await;
                 match antigravity::ensure_valid_creds(&card_id_req, &mut guard, &gw_req.oauth_client, true).await {
@@ -1366,18 +2066,24 @@ async fn forward_antigravity(
             };
             if let Some(new_token) = refreshed {
                 access_token = new_token;
+                let retry_headers = build_headers();
+                round = trace_req.as_ref().map(|t| {
+                    let mon_h = antigravity_wire_headers(&upstream_url_req, &retry_headers, wire_body.len());
+                    t.upstream_request_ordered("POST", &upstream_url_req, mon_h, &wire_body, "retry_401")
+                });
+                head_reported = false;
                 resp = gw_req
                     .agy_client
                     .post(&url)
-                    .headers(build_headers())
+                    .headers(retry_headers)
                     .bearer_auth(&access_token)
-                    .body(build_body())
+                    .body(wire_body)
                     .send()
                     .await
                     .map_err(|e| format!("刷新后重试连接上游失败：{e}"))?;
             }
         }
-        Ok::<(reqwest::Response, String), String>((resp, access_token.clone()))
+        Ok::<(reqwest::Response, String, Option<u32>, bool), String>((resp, access_token.clone(), round, head_reported))
     });
 
     // 流式且未禁用思考时：宽限期内没等到响应头，抢先返回 200 SSE + 空 thinking 块，让 Claude Code 进入 thinking 态
@@ -1387,15 +2093,16 @@ async fn forward_antigravity(
             _ = tokio::time::sleep(ANTIGRAVITY_EARLY_THINKING_DELAY) => {
                 let sidecar_for_sse = sidecar_upstream.clone();
                 let ws_name_for_sse = web_search_name.clone();
+                let trace_for_sse = trace.clone();
                 let sse = async_stream::stream! {
                     let mut conv = convert::GeminiSseConverter::with_tool_mapping(antigravity_sim::agy_tool_to_claude);
                     for ev in conv.start_early_thinking(&effective_model) {
                         yield Ok::<Bytes, std::io::Error>(Bytes::from(ev));
                     }
-                    let (resp, round_token) = loop {
+                    let (resp, round_token, first_round, head_reported) = loop {
                         tokio::select! {
                             res = &mut send_fut => match res {
-                                Ok((r, fresh)) => break (r, fresh),
+                                Ok(quad) => break quad,
                                 Err(e) => {
                                     gw.log(&format!("{tag} 502 {}ms {e}", start.elapsed().as_millis()));
                                     yield Ok(Bytes::from(conv.error_event(format!("clade 网关连接 {card_id} 失败：{e}"))));
@@ -1408,9 +2115,15 @@ async fn forward_antigravity(
                         }
                     };
                     let status = resp.status();
+                    if !head_reported && let (Some(t), Some(r)) = (&trace_for_sse, first_round) {
+                        t.upstream_response_head(r, status.as_u16(), resp.headers());
+                    }
                     let ms = start.elapsed().as_millis();
                     if !status.is_success() {
                         let text = resp.bytes().await.unwrap_or_default();
+                        if let (Some(t), Some(r)) = (&trace_for_sse, first_round) {
+                            t.upstream_response_body(r, &text);
+                        }
                         let shown: String = String::from_utf8_lossy(&text).chars().take(2000).collect();
                         gw.log(&format!("{tag} {} {ms}ms {shown}", status.as_u16()));
                         let err_json = convert::openai_error_to_anthropic(status.as_u16(), &text);
@@ -1423,6 +2136,7 @@ async fn forward_antigravity(
                         conv,
                         resp,
                         search_url.clone(),
+                        upstream_url_follow.clone(),
                         search_base.clone(),
                         sidecar_for_sse,
                         search_inner.clone(),
@@ -1431,6 +2145,8 @@ async fn forward_antigravity(
                         ws_name_for_sse,
                         search_tag.clone(),
                         start,
+                        trace_for_sse,
+                        first_round,
                     ));
                     while let Some(item) = rounds.next().await {
                         yield item;
@@ -1448,8 +2164,8 @@ async fn forward_antigravity(
         send_fut.await
     };
 
-    let (resp, fresh_token) = match resp_result {
-        Ok(pair) => pair,
+    let (resp, fresh_token, first_round, head_reported) = match resp_result {
+        Ok(quad) => quad,
         Err(e) => {
             gw.log(&format!("{tag} 502 {}ms {e}", start.elapsed().as_millis()));
             return api_error(StatusCode::BAD_GATEWAY, "api_error", format!("clade 网关连接 {card_id} 失败：{e}"));
@@ -1457,10 +2173,16 @@ async fn forward_antigravity(
     };
 
     let status = resp.status();
+    if !head_reported && let (Some(t), Some(r)) = (&trace, first_round) {
+        t.upstream_response_head(r, status.as_u16(), resp.headers());
+    }
     let ms = start.elapsed().as_millis();
 
     if !status.is_success() {
         let text = resp.bytes().await.unwrap_or_default();
+        if let (Some(t), Some(r)) = (&trace, first_round) {
+            t.upstream_response_body(r, &text);
+        }
         let shown: String = String::from_utf8_lossy(&text).chars().take(2000).collect();
         gw.log(&format!("{tag} {} {ms}ms {shown}", status.as_u16()));
         let err_json = convert::openai_error_to_anthropic(status.as_u16(), &text);
@@ -1478,6 +2200,7 @@ async fn forward_antigravity(
             conv,
             resp,
             search_url,
+            upstream_url_follow,
             search_base,
             sidecar_upstream,
             search_inner,
@@ -1486,6 +2209,8 @@ async fn forward_antigravity(
             web_search_name,
             search_tag,
             start,
+            trace,
+            first_round,
         );
         return Response::builder()
             .status(status)
@@ -1502,6 +2227,9 @@ async fn forward_antigravity(
             return api_error(StatusCode::BAD_GATEWAY, "api_error", format!("clade 网关读取 {card_id} 响应失败：{e}"));
         }
     };
+    if let (Some(t), Some(r)) = (&trace, first_round) {
+        t.upstream_response_body(r, &bytes);
+    }
     // 非流式也要执行 search_web 内部循环：本轮工具调用全是 search_web 时搜索并续接，
     // 中间轮的 thinking/text（去掉隐藏轮 thoughtSignature）以及托管搜索块拼到最终消息前面，并跨轮累加 output_tokens。
     let ws_name = web_search_name.as_deref();
@@ -1555,7 +2283,7 @@ async fn forward_antigravity(
         let mut exchanges = Vec::new();
         for query in queries {
             gw.log(&format!("{tag} search_web round={}", rounds + 1));
-            let res = antigravity_search_web(&gw, &fresh_token, &search_base, &query, &tag).await;
+            let res = antigravity_search_web_monitored(&gw, &fresh_token, &search_base, &query, &tag, trace.as_ref()).await;
             if let Some(hosted_name) = ws_name {
                 let (use_blk, res_blk) = convert::build_hosted_web_search_blocks(hosted_name, &query, res.content);
                 prior_content.push(use_blk);
@@ -1566,10 +2294,15 @@ async fn forward_antigravity(
             exchanges.push((call_id, query, res.output));
         }
         let body = antigravity_search_followup_body(&gw, &mut inner, &search_model, &exchanges);
+        let follow_headers = antigravity_headers(sidecar_upstream.as_deref());
+        let follow_round = trace.as_ref().map(|t| {
+            let mon_h = antigravity_wire_headers(&upstream_url_follow, &follow_headers, body.len());
+            t.upstream_request_ordered("POST", &upstream_url_follow, mon_h, &body, "search_followup")
+        });
         let next = match gw
             .agy_client
             .post(&search_url)
-            .headers(antigravity_headers(sidecar_upstream.as_deref()))
+            .headers(follow_headers)
             .bearer_auth(&fresh_token)
             .body(body)
             .send()
@@ -1582,8 +2315,14 @@ async fn forward_antigravity(
             }
         };
         let next_status = next.status();
+        if let (Some(t), Some(r)) = (&trace, follow_round) {
+            t.upstream_response_head(r, next_status.as_u16(), next.headers());
+        }
         if !next_status.is_success() {
             let text = next.bytes().await.unwrap_or_default();
+            if let (Some(t), Some(r)) = (&trace, follow_round) {
+                t.upstream_response_body(r, &text);
+            }
             let shown: String = String::from_utf8_lossy(&text).chars().take(2000).collect();
             gw.log(&format!("{tag} {} {}ms {shown}", next_status.as_u16(), start.elapsed().as_millis()));
             let err_json = convert::openai_error_to_anthropic(next_status.as_u16(), &text);
@@ -1598,6 +2337,9 @@ async fn forward_antigravity(
                 return api_error(StatusCode::BAD_GATEWAY, "api_error", format!("clade 网关读取 {card_id} 响应失败：{e}"));
             }
         };
+        if let (Some(t), Some(r)) = (&trace, follow_round) {
+            t.upstream_response_body(r, &bytes);
+        }
         rounds += 1;
     }
     match antigravity_round_to_anthropic(&bytes, is_sse, ws_name, Some(antigravity_sim::agy_tool_to_claude)) {
@@ -1665,6 +2407,33 @@ fn antigravity_headers(upstream: Option<&str>) -> HeaderMap {
         headers.insert(axum::http::HeaderName::from_static("x-clade-upstream"), v);
     }
     headers
+}
+
+/// 构造监控展示用的 Antigravity 上游请求头，与 `sidecar/agy-proxy/main.go` 实际发出的
+/// HTTP/1.1 头名称与顺序保持一致：
+/// `Host` / `User-Agent` / `Content-Length` / `Authorization` / `Content-Type` / `Accept-Encoding`。
+/// 不包含仅用于本机路由的内部头 `X-Clade-Upstream`。
+fn antigravity_wire_headers(upstream_url: &str, sent_headers: &HeaderMap, body_len: usize) -> Vec<(String, String)> {
+    let mut out = Vec::with_capacity(6);
+    if let Ok(parsed) = reqwest::Url::parse(upstream_url)
+        && let Some(host) = parsed.host_str()
+    {
+        let host_val = match parsed.port() {
+            Some(p) => format!("{host}:{p}"),
+            None => host.to_string(),
+        };
+        out.push(("Host".into(), host_val));
+    }
+    if let Some(ua) = sent_headers.get(header::USER_AGENT).and_then(|v| v.to_str().ok())
+        && !ua.is_empty()
+    {
+        out.push(("User-Agent".into(), ua.to_string()));
+    }
+    out.push(("Content-Length".into(), body_len.to_string()));
+    out.push(("Authorization".into(), "Bearer [REDACTED]".into()));
+    out.push(("Content-Type".into(), "application/json".into()));
+    out.push(("Accept-Encoding".into(), "gzip".into()));
+    out
 }
 
 /// 构造 v1internal 外层信封。
@@ -1767,10 +2536,18 @@ struct SearchWebResult {
 
 /// 复刻 agy 原生 search_web：用 gemini-3.5-flash-lite + googleSearch 跑一次 generateContent，
 /// 把 grounding 摘要拼成 `functionResponse.output`，并提取结构化结果供托管 `web_search_*` 块返回。
-async fn antigravity_search_web(gw: &Gateway, token: &str, base: &str, query: &str, tag: &str) -> SearchWebResult {
-    antigravity_search_web_with_timeout(gw, token, base, query, tag, ANTIGRAVITY_SEARCH_WEB_TIMEOUT).await
+async fn antigravity_search_web_monitored(
+    gw: &Gateway,
+    token: &str,
+    base: &str,
+    query: &str,
+    tag: &str,
+    trace: Option<&TraceHandle>,
+) -> SearchWebResult {
+    antigravity_search_web_inner(gw, token, base, query, tag, ANTIGRAVITY_SEARCH_WEB_TIMEOUT, trace).await
 }
 
+#[cfg(test)]
 async fn antigravity_search_web_with_timeout(
     gw: &Gateway,
     token: &str,
@@ -1778,6 +2555,18 @@ async fn antigravity_search_web_with_timeout(
     query: &str,
     tag: &str,
     timeout: Duration,
+) -> SearchWebResult {
+    antigravity_search_web_inner(gw, token, base, query, tag, timeout, None).await
+}
+
+async fn antigravity_search_web_inner(
+    gw: &Gateway,
+    token: &str,
+    base: &str,
+    query: &str,
+    tag: &str,
+    timeout: Duration,
+    trace: Option<&TraceHandle>,
 ) -> SearchWebResult {
     let started = chrono::Local::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, false);
     let body = json!({
@@ -1793,17 +2582,30 @@ async fn antigravity_search_web_with_timeout(
         "requestType": "web_search"
     });
     let (url, sidecar_upstream) = gw.agy_endpoint(base, "/v1internal:generateContent");
+    let display_url = format!("{}/v1internal:generateContent", base.trim_end_matches('/'));
+    let req_bytes = antigravity_json_bytes(&body);
+    let req_headers = antigravity_headers(sidecar_upstream.as_deref());
+    let search_round = trace.map(|t| {
+        let mon_h = antigravity_wire_headers(&display_url, &req_headers, req_bytes.len());
+        t.upstream_request_ordered("POST", &display_url, mon_h, &req_bytes, "search_web")
+    });
     let timed = tokio::time::timeout(timeout, async {
         let resp = gw
             .agy_client
             .post(&url)
-            .headers(antigravity_headers(sidecar_upstream.as_deref()))
+            .headers(req_headers)
             .bearer_auth(token)
-            .body(antigravity_json_bytes(&body))
+            .body(req_bytes)
             .send()
             .await?;
         let status = resp.status();
+        if let (Some(t), Some(r)) = (trace, search_round) {
+            t.upstream_response_head(r, status.as_u16(), resp.headers());
+        }
         let bytes = resp.bytes().await?;
+        if let (Some(t), Some(r)) = (trace, search_round) {
+            t.upstream_response_body(r, &bytes);
+        }
         Ok::<(reqwest::StatusCode, Bytes), reqwest::Error>((status, bytes))
     })
     .await;
@@ -1922,6 +2724,7 @@ fn antigravity_stream_rounds(
     mut conv: convert::GeminiSseConverter,
     first_resp: reqwest::Response,
     url: String,
+    upstream_url: String,
     base: String,
     sidecar_upstream: Option<String>,
     mut inner: Value,
@@ -1930,12 +2733,16 @@ fn antigravity_stream_rounds(
     web_search_name: Option<String>,
     tag: String,
     start: Instant,
+    trace: Option<TraceHandle>,
+    first_round: Option<u32>,
 ) -> impl futures::Stream<Item = Result<Bytes, std::io::Error>> + Send {
     async_stream::stream! {
         let mut resp = first_resp;
+        let mut cur_round = first_round;
         let mut rounds = 0usize;
         loop {
             let mut upstream = resp.bytes_stream();
+            let mut cap = monitor::Utf8ChunkCapturer::default();
             loop {
                 let next = tokio::select! {
                     item = upstream.next() => Some(item),
@@ -1947,19 +2754,31 @@ fn antigravity_stream_rounds(
                     }
                     Some(None) => break,
                     Some(Some(Ok(bytes))) => {
+                        if let (Some(t), Some(r)) = (&trace, cur_round) {
+                            t.upstream_response_chunk(r, &bytes, &mut cap);
+                        }
                         for ev in conv.push_bytes(&bytes) {
                             yield Ok(Bytes::from(ev));
                         }
                         if conv.is_finished() {
+                            if let (Some(t), Some(r)) = (&trace, cur_round) {
+                                t.flush_upstream_response_chunks(r, &mut cap);
+                            }
                             return;
                         }
                     }
                     Some(Some(Err(e))) => {
+                        if let (Some(t), Some(r)) = (&trace, cur_round) {
+                            t.flush_upstream_response_chunks(r, &mut cap);
+                        }
                         gw.log(&format!("{tag} 502 {}ms 上游流读取失败：{e}", start.elapsed().as_millis()));
                         yield Ok(Bytes::from(conv.error_event(format!("clade 网关读取上游流失败：{e}"))));
                         return;
                     }
                 }
+            }
+            if let (Some(t), Some(r)) = (&trace, cur_round) {
+                t.flush_upstream_response_chunks(r, &mut cap);
             }
 
             // 刷新尾部未换行的行缓冲，防止最后一帧 functionCall 滞留在 buf 中导致漏判。
@@ -1990,7 +2809,7 @@ fn antigravity_stream_rounds(
             let mut exchanges = Vec::new();
             for query in queries {
                 gw.log(&format!("{tag} search_web round={}", rounds + 1));
-                let mut search = Box::pin(antigravity_search_web(&gw, &token, &base, &query, &tag));
+                let mut search = Box::pin(antigravity_search_web_monitored(&gw, &token, &base, &query, &tag, trace.as_ref()));
                 let res = loop {
                     tokio::select! {
                         out = &mut search => break out,
@@ -2009,10 +2828,15 @@ fn antigravity_stream_rounds(
                 exchanges.push((call_id, query, res.output));
             }
             let body = antigravity_search_followup_body(&gw, &mut inner, &model, &exchanges);
+            let follow_headers = antigravity_headers(sidecar_upstream.as_deref());
+            cur_round = trace.as_ref().map(|t| {
+                let mon_h = antigravity_wire_headers(&upstream_url, &follow_headers, body.len());
+                t.upstream_request_ordered("POST", &upstream_url, mon_h, &body, "search_followup")
+            });
             let mut send = Box::pin(
                 gw.agy_client
                     .post(&url)
-                    .headers(antigravity_headers(sidecar_upstream.as_deref()))
+                    .headers(follow_headers)
                     .bearer_auth(&token)
                     .body(body)
                     .send(),
@@ -2027,12 +2851,21 @@ fn antigravity_stream_rounds(
             };
             match next_resp {
                 Ok(r) if r.status().is_success() => {
+                    if let (Some(t), Some(r_id)) = (&trace, cur_round) {
+                        t.upstream_response_head(r_id, r.status().as_u16(), r.headers());
+                    }
                     resp = r;
                     rounds += 1;
                 }
                 Ok(r) => {
                     let status = r.status();
+                    if let (Some(t), Some(r_id)) = (&trace, cur_round) {
+                        t.upstream_response_head(r_id, status.as_u16(), r.headers());
+                    }
                     let text = r.text().await.unwrap_or_default();
+                    if let (Some(t), Some(r_id)) = (&trace, cur_round) {
+                        t.upstream_response_body(r_id, text.as_bytes());
+                    }
                     let shown: String = text.chars().take(2000).collect();
                     gw.log(&format!("{tag} {} {}ms {shown}", status.as_u16(), start.elapsed().as_millis()));
                     let err = convert::openai_error_to_anthropic(status.as_u16(), text.as_bytes());
@@ -2058,6 +2891,14 @@ const CLASSIFIER_PERMISSIONS_MARKER: &str = "<cc_automode_permissions>";
 
 /// 判断是否为 Claude Code 客户端 auto 模式分类器请求。
 /// 同时校验 system 里的分类器模板标记，以及无 tools 且 messages 中含 `<transcript>` 块，避免误伤普通对话。
+/// 判断请求是否为纯托管 WebSearch 专用请求（如 Claude Code 内置 WebSearch 子请求）：
+/// `tools` 非空，且其中全部工具均为 Anthropic 服务端托管的 `web_search*` 工具（不含普通客户端函数工具）。
+pub fn is_hosted_web_search_only_request(v: &Value) -> bool {
+    v.get("tools")
+        .and_then(Value::as_array)
+        .is_some_and(|tools| !tools.is_empty() && tools.iter().all(convert::is_anthropic_web_search_tool))
+}
+
 pub fn is_auto_mode_classifier_request(v: &Value) -> bool {
     let has_tools = v.get("tools").and_then(Value::as_array).is_some_and(|a| !a.is_empty());
     if has_tools {
@@ -2384,28 +3225,6 @@ pub fn apply_system_reminder_policy(v: &mut Value, policy: &PromptPolicy) {
     *msgs = next_msgs;
 }
 
-/// 将 Claude Code 内置 effort（low / medium / high / xhigh / max）映射到 Antigravity 带档位后缀的模型名。
-/// 不带 `-low` / `-medium` / `-high` / `-xhigh` 后缀的模型保持原样。
-pub fn apply_antigravity_effort(model: &str, effort: Option<&str>) -> String {
-    let Some(effort) = effort else {
-        return model.to_string();
-    };
-    let base = ["-xhigh", "-high", "-medium", "-low"]
-        .iter()
-        .find_map(|s| model.strip_suffix(s));
-    let Some(base) = base else {
-        return model.to_string();
-    };
-    let supports_xhigh = matches!(base, "gemini-4-neon" | "gemini-4-hydrogen" | "gemini-4-hydrogen-tiered");
-    let suffix = match effort {
-        "low" => "low",
-        "medium" => "medium",
-        "xhigh" | "max" if supports_xhigh => "xhigh",
-        _ => "high",
-    };
-    format!("{base}-{suffix}")
-}
-
 /// 基于首条用户消息生成稳定的负 63 位 sessionId（与 sub2api 一致），有助于上游提示词缓存命中。
 fn stable_antigravity_session_id(inner: &Value) -> String {
     use sha2::{Digest, Sha256};
@@ -2643,6 +3462,7 @@ mod tests {
                 log: None,
                 proxy: Proxy::Off,
                 classifier_prompt: None,
+                web_search_model: None,
                 usage: None,
                 agy_sidecar: false,
             })
@@ -2661,5 +3481,59 @@ mod tests {
             assert_eq!(res.content["type"], "web_search_tool_result_error");
             assert_eq!(res.content["error_code"], "unavailable");
         });
+    }
+
+    #[test]
+    fn detects_hosted_web_search_only_request() {
+        let only_ws = json!({
+            "tools": [{"type": "web_search_20250305", "name": "web_search", "max_uses": 8}]
+        });
+        assert!(is_hosted_web_search_only_request(&only_ws));
+
+        let mixed = json!({
+            "tools": [
+                {"type": "web_search_20250305", "name": "web_search"},
+                {"name": "Read", "input_schema": {"type": "object"}}
+            ]
+        });
+        assert!(!is_hosted_web_search_only_request(&mixed));
+
+        let normal = json!({
+            "tools": [{"name": "WebSearch", "input_schema": {"type": "object"}}]
+        });
+        assert!(!is_hosted_web_search_only_request(&normal));
+
+        assert!(!is_hosted_web_search_only_request(&json!({"tools": []})));
+        assert!(!is_hosted_web_search_only_request(&json!({})));
+    }
+
+    #[test]
+    fn antigravity_wire_headers_matches_sidecar_order_without_internal_header() {
+        let sent = antigravity_headers(Some("https://daily-cloudcode-pa.googleapis.com"));
+        assert!(sent.contains_key("x-clade-upstream"));
+
+        let wire = antigravity_wire_headers(
+            "https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse",
+            &sent,
+            1234,
+        );
+        let keys: Vec<&str> = wire.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(
+            keys,
+            vec![
+                "Host",
+                "User-Agent",
+                "Content-Length",
+                "Authorization",
+                "Content-Type",
+                "Accept-Encoding",
+            ]
+        );
+        assert_eq!(wire[0].1, "daily-cloudcode-pa.googleapis.com");
+        assert_eq!(wire[2].1, "1234");
+        assert_eq!(wire[3].1, "Bearer [REDACTED]");
+        assert_eq!(wire[4].1, "application/json");
+        assert_eq!(wire[5].1, "gzip");
+        assert!(wire.iter().all(|(k, _)| !k.eq_ignore_ascii_case("x-clade-upstream")));
     }
 }

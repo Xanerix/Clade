@@ -629,7 +629,8 @@ fn compute_cache_hit_rate(input_tokens: u64, cache_read_tokens: u64, cache_creat
     }
 }
 
-/// 增量解析 Anthropic SSE 字节流，提取 `message_start` 和 `message_delta` 里的 `message_id` 与 usage。
+/// 增量解析 Anthropic SSE 字节流，提取 `message_start` 和 `message_delta` 里的 `message_id` 与 usage，
+/// 以及 `event: error` 里的错误摘要。
 #[derive(Debug, Default)]
 pub struct AnthropicSseUsageTap {
     buf: Vec<u8>,
@@ -640,6 +641,7 @@ pub struct AnthropicSseUsageTap {
     pub cache_creation_tokens: u64,
     pub cache_creation_1h_tokens: u64,
     pub saw_content: bool,
+    pub error_message: Option<String>,
 }
 
 impl AnthropicSseUsageTap {
@@ -695,6 +697,14 @@ impl AnthropicSseUsageTap {
             }
             "content_block_delta" => {
                 self.saw_content = true;
+            }
+            "error" => {
+                let msg = v
+                    .pointer("/error/message")
+                    .and_then(Value::as_str)
+                    .or_else(|| v.pointer("/error/type").and_then(Value::as_str))
+                    .unwrap_or("stream error");
+                self.error_message = Some(msg.chars().take(500).collect());
             }
             _ => {}
         }
@@ -2239,6 +2249,23 @@ mod tests {
         assert_eq!(tap.output_tokens, 42);
         assert_eq!(tap.cache_read_tokens, 300);
         assert!(tap.saw_content);
+        assert!(tap.error_message.is_none());
+    }
+
+    #[test]
+    fn sse_tap_extracts_error_event() {
+        let mut tap = AnthropicSseUsageTap::default();
+        let sse = concat!(
+            "event: message_start\n",
+            "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_err\",\"usage\":{\"input_tokens\":0,\"output_tokens\":0}}}\n\n",
+            "event: error\n",
+            "data: {\"type\":\"error\",\"error\":{\"type\":\"rate_limit_error\",\"message\":\"slow rate limit\"}}\n\n",
+        );
+        for chunk in sse.as_bytes().chunks(13) {
+            tap.push(chunk);
+        }
+        tap.finish();
+        assert_eq!(tap.error_message.as_deref(), Some("slow rate limit"));
     }
 
     #[test]

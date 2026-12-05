@@ -64,6 +64,7 @@ export type Profile = {
   cards: string[];
   models: Record<SlotKey, Pick>;
   classifierModel: Pick;
+  webSearchModel: Pick;
   classifierPrompt: string | null;
   systemPromptPolicy?: PromptPolicy | null;
   preserveMemoryPrompt?: boolean | null;
@@ -175,6 +176,7 @@ export const blankProfile = (): Profile => ({
   cards: [],
   models: Object.fromEntries(SLOT_KEYS.map((k) => [k, blankPick()])) as Record<SlotKey, Pick>,
   classifierModel: blankPick(),
+  webSearchModel: blankPick(),
   classifierPrompt: null,
   systemPromptPolicy: null,
   preserveMemoryPrompt: null,
@@ -311,3 +313,83 @@ export type SyncSummary = {
   skipped: number;
   errors: string[];
 };
+
+// ---------- 网关实时监控 ----------
+
+export type LiveGatewaySession = {
+  id: string;
+  pid: number;
+  port: number;
+  profile: string;
+  project: string;
+  startedAt: number;
+  connected: boolean;
+};
+
+export type UpstreamRound = {
+  round: number;
+  stage: string;
+  startedAt: number;
+  method: string;
+  url: string;
+  requestHeaders: [string, string][];
+  requestBody: string;
+  requestBodyBytes: number;
+  requestBodyTruncated: boolean;
+  responseStatus: number | null;
+  responseHeaders: [string, string][];
+  responseBody: string;
+  responseBodyBytes: number;
+  responseBodyTruncated: boolean;
+  responseElapsedMs: number | null;
+};
+
+export type MonitorTraceStatus = "pending" | "streaming" | "done" | "error";
+
+export type MonitorTrace = {
+  traceId: string;
+  gatewayId: string;
+  profile: string;
+  project: string;
+  startedAt: number;
+  updatedAt: number;
+  status: MonitorTraceStatus;
+  method: string;
+  path: string;
+  query: string | null;
+  requestedModel: string;
+  upstreamModel: string;
+  cardId: string;
+  cardName: string;
+  protocol: string;
+  isClassifier: boolean;
+  isStreaming: boolean;
+  clientHeaders: [string, string][];
+  clientBody: string;
+  clientBodyBytes: number;
+  clientBodyTruncated: boolean;
+  upstreamRounds: UpstreamRound[];
+  clientResponseStatus: number | null;
+  clientResponseHeaders: [string, string][];
+  clientResponseBody: string;
+  clientResponseBodyBytes: number;
+  clientResponseBodyTruncated: boolean;
+  elapsedMs: number | null;
+  firstTokenMs: number | null;
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens: number;
+  cacheCreationTokens: number;
+  error: string | null;
+};
+
+export type MonitorSnapshot = {
+  enabled: boolean;
+  sessions: LiveGatewaySession[];
+  traces: MonitorTrace[];
+};
+
+export type MonitorPush =
+  | { kind: "sessions"; sessions: LiveGatewaySession[] }
+  | { kind: "traces"; traces: MonitorTrace[] }
+  | { kind: "cleared" };

@@ -310,6 +310,9 @@ pub struct Profile {
     pub models: Picks,
     /// auto 模式的分类器模型（CLAUDE_CODE_AUTO_MODE_MODEL），为空跟随 sonnet 模型位
     pub classifier_model: Pick,
+    /// 聚合模式本地网关处理 Claude Code 托管 WebSearch 专用请求时改路由到的模型，为空跟随请求模型
+    #[serde(default)]
+    pub web_search_model: Pick,
     /// 聚合模式本地网关替换 auto 模式分类器提示词的覆盖：None 跟随全局，Some("") 不替换，Some(非空) 用自定义内容
     pub classifier_prompt: Option<String>,
     /// 聚合模式本地网关对主对话顶层 system 的覆盖策略（优先级：Profile > 模型卡 > 全局 > 卡类型默认）
@@ -359,6 +362,7 @@ impl Default for Profile {
             cards: Vec::new(),
             models: Picks::default(),
             classifier_model: Pick::default(),
+            web_search_model: Pick::default(),
             classifier_prompt: None,
             system_prompt_policy: None,
             preserve_memory_prompt: None,
@@ -567,6 +571,8 @@ pub struct Slots<'a> {
     /// sonnet、opus、fable、haiku，None 跟随 main
     pub tiers: [Option<ModelRef<'a>>; 4],
     pub classifier: Option<ModelRef<'a>>,
+    /// 仅聚合模式生效：托管 WebSearch 专用请求改路由的目标模型
+    pub web_search: Option<ModelRef<'a>>,
 }
 
 /// profile 实际用哪种连接。
@@ -616,6 +622,11 @@ fn resolve_slots<'a>(p: &Profile, cards: &[&'a Card], direct: bool) -> Result<Sl
             one("Haiku 模型位", &m.haiku)?,
         ],
         classifier: one("分类器模型", &p.classifier_model)?,
+        web_search: if direct {
+            None
+        } else {
+            one("联网搜索模型", &p.web_search_model)?
+        },
     })
 }
 
@@ -2822,6 +2833,7 @@ pub fn command(name: &str, cwd: &Path, extra: &[String]) -> Result<Command> {
                 log: Some(dir.join("clade-gateway.log")),
                 proxy,
                 classifier_prompt: effective_classifier_prompt(&store.global, p),
+                web_search_model: slots.web_search.map(|(c, m)| (c.id.clone(), m.id.clone())),
                 usage: Some(crate::gateway::UsageContext {
                     profile: p.name.clone(),
                     project: cwd.display().to_string(),
@@ -3275,6 +3287,80 @@ CALL :find_dp0
             assert!(req.starts_with(&format!("GET {expected_path} ").to_lowercase()), "{base_path}: {req}");
             assert!(req.contains("\r\nx-goog-api-key: test-key\r\n"), "{req}");
             assert_eq!(result.unwrap(), vec!["gemini-2.5-pro"], "{base_path}");
+        }
+    }
+
+    #[test]
+    fn resolve_validates_web_search_model_in_aggregate_only() {
+        let card_a = Card {
+            id: "a".into(),
+            name: "A".into(),
+            kind: CardKind::Api,
+            protocol: ApiFormat::Anthropic,
+            base_url: "https://a.example".into(),
+            auth: Auth::Bearer,
+            model_list: vec![CardModel { id: "m1".into(), context: 200_000 }],
+            strip_system_prompt: None,
+            system_prompt_policy: None,
+            preserve_memory_prompt: None,
+            system_reminder_policy: None,
+        };
+        let card_b = Card {
+            id: "b".into(),
+            name: "B".into(),
+            kind: CardKind::OpenAiOAuth,
+            protocol: ApiFormat::Anthropic,
+            base_url: String::new(),
+            auth: Auth::Bearer,
+            model_list: vec![CardModel { id: "search-m".into(), context: 200_000 }],
+            strip_system_prompt: None,
+            system_prompt_policy: None,
+            preserve_memory_prompt: None,
+            system_reminder_policy: None,
+        };
+        let store = Store {
+            version: STORE_VERSION,
+            global: Global::default(),
+            cards: vec![card_a, card_b],
+            profiles: vec![],
+        };
+
+        // 聚合模式：合法的跨卡联网搜索模型位
+        let mut p = Profile {
+            name: "agg".into(),
+            mode: Mode::Aggregate,
+            cards: vec!["a".into(), "b".into()],
+            models: Picks {
+                main: Pick { card: "a".into(), id: "m1".into() },
+                ..Default::default()
+            },
+            web_search_model: Pick { card: "b".into(), id: "search-m".into() },
+            ..Default::default()
+        };
+        match resolve(&store, &p).unwrap() {
+            Conn::Aggregate(_, slots) => {
+                let (c, m) = slots.web_search.expect("应解析出联网搜索模型位");
+                assert_eq!(c.id, "b");
+                assert_eq!(m.id, "search-m");
+            }
+            _ => panic!("expected aggregate"),
+        }
+
+        // 聚合模式：卡不在所选列表里应报错
+        p.cards = vec!["a".into()];
+        assert!(resolve(&store, &p).is_err());
+
+        // 聚合模式：模型不在清单里应报错
+        p.cards = vec!["a".into(), "b".into()];
+        p.web_search_model = Pick { card: "b".into(), id: "missing".into() };
+        assert!(resolve(&store, &p).is_err());
+
+        // 直连模式：忽略残留的 web_search_model，不误报错
+        p.mode = Mode::Direct;
+        p.card = "a".into();
+        match resolve(&store, &p).unwrap() {
+            Conn::Direct(_, slots) => assert!(slots.web_search.is_none()),
+            _ => panic!("expected direct"),
         }
     }
 }

@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState, type ReactNode } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { invoke } from "@tauri-apps/api/core";
 import { AnimatePresence, motion, type Variants } from "motion/react";
@@ -244,19 +244,65 @@ export function SegControl<T>({
   value: T;
   onChange: (v: T) => void;
 }) {
-  const layoutId = useId();
+  // 滑块基于容器内本地坐标（offsetLeft / offsetWidth）定位，避免 layoutId 在页面高度突变或异步撑开时触发跨视口飞移
+  const btnRefs = useRef<(HTMLButtonElement | null)[]>([]);
+  const prevIdxRef = useRef<number>(-1);
+  const [pill, setPill] = useState<{ left: number; width: number; animate: boolean } | null>(null);
+
+  const activeIdx = options.findIndex((o) => o.value === value);
+  const labelsKey = options.map((o) => o.label).join("\0");
+
+  useLayoutEffect(() => {
+    const btn = activeIdx >= 0 ? btnRefs.current[activeIdx] : null;
+    if (!btn) {
+      prevIdxRef.current = activeIdx;
+      setPill(null);
+      return;
+    }
+
+    const measure = (animate: boolean) => {
+      const left = btn.offsetLeft;
+      const width = btn.offsetWidth;
+      if (width <= 0) return;
+      setPill((prev) => {
+        if (prev && prev.left === left && prev.width === width) return prev;
+        return { left, width, animate };
+      });
+    };
+
+    const switched = prevIdxRef.current !== -1 && prevIdxRef.current !== activeIdx;
+    prevIdxRef.current = activeIdx;
+    measure(switched);
+
+    const ro = new ResizeObserver(() => measure(false));
+    ro.observe(btn);
+    if (btn.parentElement) ro.observe(btn.parentElement);
+    return () => ro.disconnect();
+  }, [activeIdx, labelsKey]);
+
   return (
     <div className="seg">
-      {options.map((opt) => {
-        const active = value === opt.value;
+      {pill && (
+        <motion.span
+          className="seg-pill"
+          aria-hidden="true"
+          initial={false}
+          animate={{ x: pill.left, width: pill.width }}
+          transition={pill.animate ? TRANSITION_INDICATOR : { duration: 0 }}
+        />
+      )}
+      {options.map((opt, idx) => {
+        const active = idx === activeIdx;
         return (
           <button
             key={opt.label}
+            ref={(el) => {
+              btnRefs.current[idx] = el;
+            }}
             type="button"
             className={active ? "on" : ""}
             onClick={() => onChange(opt.value)}
           >
-            {active && <motion.span className="seg-pill" layoutId={layoutId} transition={TRANSITION_INDICATOR} />}
             <span className="seg-lbl">{opt.label}</span>
           </button>
         );

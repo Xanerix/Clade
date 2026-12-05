@@ -671,6 +671,14 @@ export default function ProfileForm({
                         <span className="slot-tag">分类器</span>
                         {pickSelect(form.classifierModel, "跟随 Sonnet", (p) => set("classifierModel", p))}
                       </div>
+                      {!direct && (
+                        <div className="slot-card">
+                          <span className="slot-tag">联网搜索</span>
+                          {pickSelect(form.webSearchModel ?? blankPick(), "跟随请求模型", (p) =>
+                            set("webSearchModel", p),
+                          )}
+                        </div>
+                      )}
                     </div>
                   </motion.section>
                 )}

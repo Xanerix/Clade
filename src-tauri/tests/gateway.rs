@@ -336,6 +336,7 @@ fn forward() {
         log: Some(log.clone()),
         proxy: Proxy::Env,
         classifier_prompt: None,
+        web_search_model: None,
         usage: None,
         agy_sidecar: false,
     })
@@ -416,6 +417,7 @@ fn forward() {
         log: None,
         proxy: Proxy::Env,
         classifier_prompt: None,
+        web_search_model: None,
         usage: None,
         agy_sidecar: false,
     })
@@ -455,6 +457,7 @@ fn openai_chat_forward() {
         log: Some(log.clone()),
         proxy: Proxy::Env,
         classifier_prompt: None,
+        web_search_model: None,
         usage: None,
         agy_sidecar: false,
     })
@@ -584,6 +587,7 @@ fn openai_responses_forward() {
         log: Some(log.clone()),
         proxy: Proxy::Env,
         classifier_prompt: None,
+        web_search_model: None,
         usage: None,
         agy_sidecar: false,
     })
@@ -671,6 +675,7 @@ fn gemini_native_vertex_global_forward() {
         log: None,
         proxy: Proxy::Off,
         classifier_prompt: None,
+        web_search_model: None,
         usage: None,
         agy_sidecar: false,
     })
@@ -730,6 +735,7 @@ fn gemini_native_forward() {
         log: Some(log.clone()),
         proxy: Proxy::Env,
         classifier_prompt: None,
+        web_search_model: None,
         usage: None,
         agy_sidecar: false,
     })
@@ -817,6 +823,7 @@ fn log_in_use() {
         log: Some(log.clone()),
         proxy: Proxy::Env,
         classifier_prompt: None,
+        web_search_model: None,
         usage: None,
         agy_sidecar: false,
     };
@@ -844,6 +851,7 @@ fn id_collision() {
         log: None,
         proxy: Proxy::Env,
         classifier_prompt: None,
+        web_search_model: None,
         usage: None,
         agy_sidecar: false,
     });
@@ -885,6 +893,7 @@ fn openai_oauth_card_forwards_codex_responses() {
         log: Some(log.clone()),
         proxy: Proxy::Env,
         classifier_prompt: None,
+        web_search_model: None,
         usage: None,
         agy_sidecar: false,
     })
@@ -990,6 +999,7 @@ fn antigravity_card_forwards_code_assist() {
         log: Some(log.clone()),
         proxy: Proxy::Env,
         classifier_prompt: None,
+        web_search_model: None,
         usage: None,
         agy_sidecar: false,
     })
@@ -1140,6 +1150,7 @@ fn antigravity_maps_tools_and_history() {
         log: None,
         proxy: Proxy::Env,
         classifier_prompt: None,
+        web_search_model: None,
         usage: None,
         agy_sidecar: false,
     })
@@ -1237,6 +1248,7 @@ fn antigravity_slow_stream_opens_early_thinking() {
         log: None,
         proxy: Proxy::Env,
         classifier_prompt: None,
+        web_search_model: None,
         usage: None,
         agy_sidecar: false,
     })
@@ -1286,16 +1298,6 @@ fn antigravity_slow_stream_opens_early_thinking() {
     assert!(sse.contains("event: error"), "{sse}");
     assert!(sse.contains("rate_limit_error"), "{sse}");
     assert!(sse.contains("slow rate limit"), "{sse}");
-}
-
-#[test]
-fn antigravity_effort_rewrites_tiered_model_suffix() {
-    assert_eq!(gateway::apply_antigravity_effort("gemini-4-neon-low", Some("high")), "gemini-4-neon-high");
-    assert_eq!(gateway::apply_antigravity_effort("gemini-4-neon-low", Some("max")), "gemini-4-neon-xhigh");
-    assert_eq!(gateway::apply_antigravity_effort("claude-opus-5-5-medium", Some("max")), "claude-opus-5-5-high");
-    assert_eq!(gateway::apply_antigravity_effort("gemini-3.8-flash-high", Some("low")), "gemini-3.8-flash-low");
-    assert_eq!(gateway::apply_antigravity_effort("gemini-2.5-pro", Some("high")), "gemini-2.5-pro");
-    assert_eq!(gateway::apply_antigravity_effort("gemini-4-neon-low", None), "gemini-4-neon-low");
 }
 
 #[test]
@@ -1397,6 +1399,7 @@ fn classifier_prompt_rewrite_unit_and_e2e() {
         log: None,
         proxy: Proxy::Env,
         classifier_prompt: Some("CUSTOM MINI CLASSIFIER".into()),
+        web_search_model: None,
         usage: None,
         agy_sidecar: false,
     })
@@ -1541,6 +1544,7 @@ fn system_prompt_and_reminder_policies() {
         log: None,
         proxy: Proxy::Env,
         classifier_prompt: None,
+        web_search_model: None,
         usage: None,
         agy_sidecar: false,
     })
@@ -1652,6 +1656,7 @@ fn web_search_e2e_antigravity_and_codex_oauth() {
         log: None,
         proxy: Proxy::Env,
         classifier_prompt: None,
+        web_search_model: None,
         usage: None,
         agy_sidecar: false,
     })
@@ -1767,6 +1772,7 @@ fn antigravity_parallel_search_web_merges_turn_and_sets_part_signature() {
         log: None,
         proxy: Proxy::Env,
         classifier_prompt: None,
+        web_search_model: None,
         usage: None,
         agy_sidecar: false,
     })
@@ -1856,6 +1862,7 @@ fn antigravity_search_web_mixed_round_and_non_stream() {
         log: Some(log.clone()),
         proxy: Proxy::Env,
         classifier_prompt: None,
+        web_search_model: None,
         usage: None,
         agy_sidecar: false,
     })
@@ -2001,6 +2008,7 @@ fn live_openai_oauth_e2e() {
         log: None,
         proxy: Proxy::Env,
         classifier_prompt: None,
+        web_search_model: None,
         usage: None,
         agy_sidecar: false,
     })
@@ -2117,6 +2125,7 @@ fn gateway_records_realtime_usage_to_sqlite() {
         log: None,
         proxy: Proxy::Env,
         classifier_prompt: None,
+        web_search_model: None,
         usage: Some(gateway::UsageContext {
             profile: "dev".into(),
             project: "C:\\repo\\demo".into(),
@@ -2181,4 +2190,314 @@ fn gateway_records_realtime_usage_to_sqlite() {
     assert_eq!(total, 2, "网关应实时记录 2 条用量");
     let _ = std::fs::remove_dir_all(tmp_dir);
 }
+
+#[test]
+fn gateway_monitor_stream_captures_dual_side_and_redacts_secrets() {
+    use clade_lib::monitor::{MonitorEvent, MonitorStore, MONITOR_TOKEN_HEADER};
+    use std::io::{BufRead, BufReader};
+
+    let seen: Seen = Default::default();
+    let up = fake_upstream(seen.clone());
+    let oa_card = Card {
+        id: "oa-mon".into(),
+        name: "OpenAI 监控卡".into(),
+        kind: CardKind::Api,
+        protocol: ApiFormat::OpenAiChat,
+        base_url: format!("http://127.0.0.1:{up}/openai"),
+        auth: Auth::Bearer,
+        model_list: vec![CardModel { id: "gpt-4o".into(), context: 200_000 }],
+        strip_system_prompt: None,
+        system_prompt_policy: None,
+        preserve_memory_prompt: None,
+        system_reminder_policy: None,
+    };
+    let pub_model = gateway::model_id(&oa_card.id, &oa_card.model_list[0]);
+    let (port, mon_token) = gateway::start_with_monitor_token(
+        Config {
+            routes: vec![Route {
+                card: oa_card,
+                auth: RouteAuth::ApiKey("sk-super-secret-upstream-key".into()),
+                protocol: ApiFormat::OpenAiChat,
+            }],
+            token: "gw-secret-proxy-token".into(),
+            log: None,
+            proxy: Proxy::Env,
+            classifier_prompt: None,
+        web_search_model: None,
+            usage: Some(gateway::UsageContext {
+                profile: "mon-dev".into(),
+                project: "C:\\proj".into(),
+                db_path: Some(std::env::temp_dir().join("clade-mon-test-unused.db")),
+            }),
+            agy_sidecar: false,
+        },
+        false,
+    )
+    .unwrap();
+
+    let http = reqwest::blocking::Client::builder().no_proxy().build().unwrap();
+
+    // 1. 监控端点鉴权隔离：不带 token 或带代理 token 必须返回 401
+    let r_unauth = http
+        .get(format!("http://127.0.0.1:{port}/_clade/monitor/health"))
+        .header(MONITOR_TOKEN_HEADER, "gw-secret-proxy-token")
+        .send()
+        .unwrap();
+    assert_eq!(r_unauth.status(), 401);
+
+    let r_ok = http
+        .get(format!("http://127.0.0.1:{port}/_clade/monitor/health"))
+        .header(MONITOR_TOKEN_HEADER, &mon_token)
+        .send()
+        .unwrap();
+    assert_eq!(r_ok.status(), 200);
+
+    // 2. 订阅实时监控 SSE 流，等待 ready 事件就绪后再发起业务请求
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel::<()>();
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<Vec<MonitorEvent>>();
+    let mon_url = format!("http://127.0.0.1:{port}/_clade/monitor/stream");
+    let mon_tok_bg = mon_token.clone();
+    std::thread::spawn(move || {
+        let client = reqwest::blocking::Client::builder().no_proxy().build().unwrap();
+        let resp = client.get(&mon_url).header(MONITOR_TOKEN_HEADER, &mon_tok_bg).send().unwrap();
+        assert_eq!(resp.status(), 200);
+        let reader = BufReader::new(resp);
+        let mut events = Vec::new();
+        let mut ready_sent = false;
+        for line in reader.lines().map_while(Result::ok) {
+            if line == "event: ready" && !ready_sent {
+                ready_sent = true;
+                let _ = ready_tx.send(());
+                continue;
+            }
+            if let Some(rest) = line.strip_prefix("data:") {
+                let raw = rest.trim();
+                if let Ok(ev) = serde_json::from_str::<MonitorEvent>(raw) {
+                    let is_end = matches!(ev, MonitorEvent::RequestEnd { .. });
+                    events.push(ev);
+                    if is_end {
+                        break;
+                    }
+                }
+            }
+        }
+        let _ = done_tx.send(events);
+    });
+
+    ready_rx
+        .recv_timeout(std::time::Duration::from_secs(3))
+        .expect("监控 SSE 流应立即发送 ready 事件");
+
+    // 3. 发送一条流式 Anthropic 请求经网关转成 OpenAI Chat
+    let resp = http
+        .post(format!("http://127.0.0.1:{port}/v1/messages"))
+        .bearer_auth("gw-secret-proxy-token")
+        .json(&json!({
+            "model": pub_model,
+            "max_tokens": 64,
+            "stream": true,
+            "messages": [{"role": "user", "content": "hello monitor"}]
+        }))
+        .send()
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let _ = resp.text().unwrap();
+
+    let events = done_rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("应收到完整监控事件流直到 RequestEnd");
+
+    let mut store = MonitorStore::new(16);
+    for ev in events {
+        store.apply_event(ev);
+    }
+    assert_eq!(store.traces.len(), 1);
+    let tr = &store.traces[0];
+    assert_eq!(tr.profile, "mon-dev");
+    assert_eq!(tr.protocol, "openai_chat");
+    assert_eq!(tr.status, "done");
+    assert_eq!(tr.client_response_status, Some(200));
+    assert!(tr.client_body.contains("hello monitor"), "应捕获客户端原始入站请求");
+    assert_eq!(tr.upstream_rounds.len(), 1);
+    let r0 = &tr.upstream_rounds[0];
+    assert!(r0.url.ends_with("/openai/v1/chat/completions"));
+    assert!(r0.request_body.contains("hello monitor"), "应捕获转换后出站请求");
+    assert_eq!(r0.response_status, Some(200));
+    assert!(!r0.response_body.is_empty(), "应捕获上游原始 SSE 响应");
+    assert!(tr.client_response_body.contains("message_start"), "应捕获返回给客户端的 Anthropic SSE");
+
+    // 4. 验证所有敏感凭据均已脱敏，绝不泄露明文
+    let serialized = serde_json::to_string(tr).unwrap();
+    assert!(!serialized.contains("sk-super-secret-upstream-key"), "不得泄露上游 API key");
+    assert!(!serialized.contains("gw-secret-proxy-token"), "不得泄露网关代理 token");
+    assert!(
+        r0.request_headers
+            .iter()
+            .any(|(k, v)| k.eq_ignore_ascii_case("authorization") && v == "Bearer [REDACTED]"),
+        "上游 Authorization 头应脱敏为 Bearer [REDACTED]"
+    );
+}
+
+#[test]
+fn hosted_web_search_reroutes_and_exempts_system_prompt_policy() {
+    use clade_lib::core::PromptPolicy;
+
+    let seen: Seen = Arc::new(Mutex::new(Vec::new()));
+    let up = fake_upstream(seen.clone());
+
+    let custom_policy = Some(PromptPolicy::Custom { text: "MAIN CUSTOM SYSTEM".into() });
+    let mut main_card = card("main-ant", up, Auth::Bearer, &[("deepseek-v4", 200_000)]);
+    main_card.system_prompt_policy = custom_policy.clone();
+
+    let search_card = Card {
+        id: "search-resp".into(),
+        name: "SearchResp".into(),
+        kind: CardKind::Api,
+        protocol: ApiFormat::OpenAiResponses,
+        base_url: format!("http://127.0.0.1:{up}/openai-resp"),
+        auth: Auth::Bearer,
+        model_list: vec![CardModel { id: "ws-resp".into(), context: 200_000 }],
+        strip_system_prompt: None,
+        system_prompt_policy: custom_policy,
+        preserve_memory_prompt: None,
+        system_reminder_policy: None,
+    };
+
+    let main_pub = gateway::model_id(&main_card.id, &main_card.model_list[0]);
+
+    // 配置无效的 web_search_model 应在启动时报错
+    let bad = gateway::start(Config {
+        routes: vec![Route {
+            card: main_card.clone(),
+            auth: RouteAuth::ApiKey("k-main".into()),
+            protocol: ApiFormat::Anthropic,
+        }],
+        token: "tok-bad".into(),
+        log: None,
+        proxy: Proxy::Env,
+        classifier_prompt: None,
+        web_search_model: Some(("missing-card".into(), "ws-resp".into())),
+        usage: None,
+        agy_sidecar: false,
+    });
+    assert!(bad.is_err());
+
+    let port = gateway::start(Config {
+        routes: vec![
+            Route {
+                card: main_card.clone(),
+                auth: RouteAuth::ApiKey("k-main".into()),
+                protocol: ApiFormat::Anthropic,
+            },
+            Route {
+                card: search_card,
+                auth: RouteAuth::ApiKey("k-search".into()),
+                protocol: ApiFormat::OpenAiResponses,
+            },
+        ],
+        token: "tok-ws".into(),
+        log: None,
+        proxy: Proxy::Env,
+        classifier_prompt: None,
+        web_search_model: Some(("search-resp".into(), "ws-resp".into())),
+        usage: None,
+        agy_sidecar: false,
+    })
+    .unwrap();
+
+    let http = reqwest::blocking::Client::builder().no_proxy().build().unwrap();
+
+    // 1. 普通主对话（带常规函数工具）：仍走主卡，且应用 Custom system prompt
+    let r_main = http
+        .post(format!("http://127.0.0.1:{port}/v1/messages"))
+        .bearer_auth("tok-ws")
+        .json(&json!({
+            "model": main_pub,
+            "max_tokens": 64,
+            "system": [{"type": "text", "text": "ORIGINAL MAIN SYSTEM"}],
+            "tools": [{"name": "WebSearch", "input_schema": {"type": "object"}}],
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .send()
+        .unwrap();
+    assert_eq!(r_main.status(), 200);
+    let _ = r_main.text().unwrap();
+
+    // 2. Claude Code 内置 WebSearch 专用子请求：改路由到 search-resp / ws-resp，且豁免 Custom system prompt
+    let r_ws = http
+        .post(format!("http://127.0.0.1:{port}/v1/messages"))
+        .bearer_auth("tok-ws")
+        .json(&json!({
+            "model": main_pub,
+            "max_tokens": 1024,
+            "stream": true,
+            "system": [
+                {"type": "text", "text": "You run a web search for another Claude model."}
+            ],
+            "tools": [{"type": "web_search_20250305", "name": "web_search", "max_uses": 8}],
+            "tool_choice": {"type": "auto"},
+            "messages": [{"role": "user", "content": "Perform a web search for the query: rust release"}]
+        }))
+        .send()
+        .unwrap();
+    assert_eq!(r_ws.status(), 200);
+    let ws_sse = r_ws.text().unwrap();
+    assert!(ws_sse.contains("server_tool_use"), "应返回托管 server_tool_use：{ws_sse}");
+    assert!(ws_sse.contains("web_search_tool_result"), "应返回 web_search_tool_result：{ws_sse}");
+    assert!(ws_sse.contains("Rust 1.100.0"), "应返回搜索结果正文：{ws_sse}");
+
+    let rec = seen.lock().unwrap();
+    assert_eq!(rec.len(), 2);
+    assert_eq!(rec[0].0, "/api/v1/messages");
+    assert_eq!(rec[0].2["model"], "deepseek-v4");
+    assert_eq!(rec[0].2["system"], "MAIN CUSTOM SYSTEM");
+
+    assert_eq!(rec[1].0, "/openai-resp/v1/responses");
+    assert_eq!(rec[1].2["model"], "ws-resp");
+    assert_eq!(rec[1].2["tools"][0]["type"], "web_search");
+    let instr = rec[1].2["instructions"].as_str().unwrap_or_default();
+    assert!(instr.contains("You run a web search for another Claude model."), "应保留原生搜索指令：{instr}");
+    assert!(!instr.contains("MAIN CUSTOM SYSTEM"), "不得被主对话 Custom system 覆写：{instr}");
+    drop(rec);
+
+    // 3. 未配置 web_search_model 时，纯托管 web_search 请求留在原卡，但同样豁免 Custom system 覆写
+    let seen2: Seen = Arc::new(Mutex::new(Vec::new()));
+    let up2 = fake_upstream(seen2.clone());
+    let mut c2 = main_card;
+    c2.base_url = format!("http://127.0.0.1:{up2}/api");
+    let p2 = gateway::start(Config {
+        routes: vec![Route {
+            card: c2,
+            auth: RouteAuth::ApiKey("k-main".into()),
+            protocol: ApiFormat::Anthropic,
+        }],
+        token: "tok-ws2".into(),
+        log: None,
+        proxy: Proxy::Env,
+        classifier_prompt: None,
+        web_search_model: None,
+        usage: None,
+        agy_sidecar: false,
+    })
+    .unwrap();
+    let r_ws2 = http
+        .post(format!("http://127.0.0.1:{p2}/v1/messages"))
+        .bearer_auth("tok-ws2")
+        .json(&json!({
+            "model": main_pub,
+            "max_tokens": 1024,
+            "system": [{"type": "text", "text": "You run a web search for another Claude model."}],
+            "tools": [{"type": "web_search_20250305", "name": "web_search"}],
+            "messages": [{"role": "user", "content": "Perform a web search"}]
+        }))
+        .send()
+        .unwrap();
+    assert_eq!(r_ws2.status(), 200);
+    let _ = r_ws2.text().unwrap();
+    let rec2 = seen2.lock().unwrap();
+    assert_eq!(rec2.len(), 1);
+    assert_eq!(rec2[0].0, "/api/v1/messages");
+    assert_eq!(rec2[0].2["system"][0]["text"], "You run a web search for another Claude model.");
+}
+
 

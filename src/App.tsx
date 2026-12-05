@@ -42,10 +42,18 @@ import CardForm from "./CardForm";
 import GlobalForm from "./GlobalForm";
 import Launcher from "./Launcher";
 import UsageView from "./UsageView";
+import MonitorView from "./MonitorView";
 import PageBackdrop from "./PageBackdrop";
 
-type TopView = "launch" | "profiles" | "cards" | "usage" | "global";
-const TOP_VIEW_INDEX: Record<TopView, number> = { launch: 0, profiles: 1, cards: 2, usage: 3, global: 4 };
+type TopView = "launch" | "profiles" | "cards" | "usage" | "monitor" | "global";
+const TOP_VIEW_INDEX: Record<TopView, number> = {
+  launch: 0,
+  profiles: 1,
+  cards: 2,
+  usage: 3,
+  monitor: 4,
+  global: 5,
+};
 type Theme = "light" | "dark";
 type ToastItem = { id: number; text: string; bad?: boolean };
 
@@ -590,6 +598,7 @@ export default function App() {
                 ["profiles", "环境"],
                 ["cards", "模型卡"],
                 ["usage", "用量"],
+                ["monitor", "监控"],
                 ["global", "设置"],
               ] as [TopView, string][]
             ).map(([id, lbl]) => (
@@ -608,6 +617,7 @@ export default function App() {
             <button
               type="button"
               className="search-btn"
+              title="搜索环境、模型卡或设置 (Ctrl+K)"
               onClick={() => {
                 setPaletteQuery("");
                 setPaletteIdx(0);
@@ -616,7 +626,7 @@ export default function App() {
             >
               <span className="search-btn-lead">
                 <SearchIcon className="ui-icon" />
-                <span>搜索环境、模型卡或设置</span>
+                <span className="search-btn-text">搜索环境、模型卡或设置</span>
               </span>
               <span className="kbd">Ctrl K</span>
             </button>
@@ -911,6 +921,19 @@ export default function App() {
               exit="exit"
             >
               <UsageView getViewMotion={getViewMotion} onToast={toast} />
+            </motion.div>
+          )}
+
+          {view === "monitor" && (
+            <motion.div
+              key="view-monitor"
+              className="stage-pane"
+              variants={STAGE_CONTAINER_VARIANTS}
+              initial="hidden"
+              animate="show"
+              exit="exit"
+            >
+              <MonitorView getViewMotion={getViewMotion} onToast={toast} />
             </motion.div>
           )}
 

@@ -5,18 +5,22 @@ pub mod cli;
 pub mod convert;
 pub mod core;
 pub mod gateway;
+pub mod monitor;
 pub mod oauth;
 pub mod openai_oauth;
 pub mod usage_store;
 
 use core::{ApiFormat, Auth, AuthStatus, Card, CardKind, DirCheck, Global, GlobalPolicyState, Library, Profile, Switch, SwitchDef, Usage};
+use monitor::{LiveGatewaySession, MonitorManager, MonitorPush, MonitorSnapshot};
 use openai_oauth::DeviceFlowStart;
 use serde::Serialize;
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
     process::Command,
+    sync::Arc,
 };
+use tauri::Emitter;
 
 type Res<T> = Result<T, String>;
 
@@ -530,9 +534,58 @@ async fn clear_usage_records() -> Res<()> {
     .map_err(err)
 }
 
+#[tauri::command]
+fn get_monitor_snapshot(mgr: tauri::State<'_, MonitorManager>) -> MonitorSnapshot {
+    mgr.snapshot()
+}
+
+#[tauri::command]
+async fn set_monitor_enabled(
+    enabled: bool,
+    app: tauri::AppHandle,
+    mgr: tauri::State<'_, MonitorManager>,
+) -> Res<MonitorSnapshot> {
+    let push: monitor::PushFn = Arc::new(move |payload: MonitorPush| {
+        let _ = app.emit("monitor:update", payload);
+    });
+    Ok(mgr.set_enabled(enabled, push))
+}
+
+#[tauri::command]
+fn refresh_monitor_sessions(mgr: tauri::State<'_, MonitorManager>) -> Vec<LiveGatewaySession> {
+    mgr.refresh_sessions()
+}
+
+#[tauri::command]
+fn clear_monitor_traces(app: tauri::AppHandle, mgr: tauri::State<'_, MonitorManager>) {
+    let push: monitor::PushFn = Arc::new(move |payload: MonitorPush| {
+        let _ = app.emit("monitor:update", payload);
+    });
+    mgr.clear(Some(&push));
+}
+
+#[tauri::command]
+async fn export_monitor_json(
+    path: String,
+    trace_ids: Option<Vec<String>>,
+    mgr: tauri::State<'_, MonitorManager>,
+) -> Res<usize> {
+    let traces = mgr.export_traces(trace_ids.as_deref());
+    let count = traces.len();
+    tauri::async_runtime::spawn_blocking(move || {
+        let json = serde_json::to_vec_pretty(&traces)?;
+        std::fs::write(&path, json)?;
+        Ok::<usize, anyhow::Error>(count)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(err)
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        .manage(MonitorManager::new())
         .plugin(tauri_plugin_dialog::init())
         .invoke_handler(tauri::generate_handler![
             get_state,
@@ -570,7 +623,12 @@ pub fn run() {
             save_model_price,
             delete_model_price,
             export_usage_csv,
-            clear_usage_records
+            clear_usage_records,
+            get_monitor_snapshot,
+            set_monitor_enabled,
+            refresh_monitor_sessions,
+            clear_monitor_traces,
+            export_monitor_json
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

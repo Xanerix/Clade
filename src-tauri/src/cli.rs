@@ -18,6 +18,14 @@ pub fn run_cli(name: &str, extra: &[String]) -> ExitCode {
 }
 
 fn run(name: &str, extra: &[String]) -> anyhow::Result<u8> {
+    struct GatewayRegGuard;
+    impl Drop for GatewayRegGuard {
+        fn drop(&mut self) {
+            crate::monitor::cleanup_current_process_registrations();
+        }
+    }
+    let _reg_guard = GatewayRegGuard;
+
     if core::find_claude().is_none() {
         anyhow::bail!(
             "未检测到 Claude Code CLI（claude）。请先安装 Claude Code，并在终端确认 claude --version 可用。\n安装命令（PowerShell）：irm https://claude.ai/install.ps1 | iex"

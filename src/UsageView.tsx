@@ -832,6 +832,7 @@ export default function UsageView({
         {/* 统一筛选条（位于所有图表上方） */}
         <motion.div className="usage-filters" variants={viewMotion.indexed} custom={1}>
           <select
+            className="usage-sel-profile"
             aria-label="按环境筛选"
             value={profileFilter}
             onChange={(e) => setProfileFilter(e.target.value)}
@@ -845,6 +846,7 @@ export default function UsageView({
           </select>
 
           <select
+            className="usage-sel-card"
             aria-label="按模型卡筛选"
             value={cardFilter}
             onChange={(e) => setCardFilter(e.target.value)}
@@ -859,6 +861,7 @@ export default function UsageView({
           </select>
 
           <select
+            className="usage-sel-model"
             aria-label="按模型筛选"
             value={modelFilter}
             onChange={(e) => setModelFilter(e.target.value)}
