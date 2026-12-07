@@ -102,6 +102,42 @@ fn fake_upstream(seen: Seen) -> u16 {
                                 };
                                 return ([("content-type", "text/event-stream")], sse).into_response();
                             }
+                            if model == "ws-4-rounds" || model == "ws-limit-graceful" || model == "ws-limit-stubborn" {
+                                let contents = v
+                                    .pointer("/request/contents")
+                                    .and_then(Value::as_array)
+                                    .cloned()
+                                    .unwrap_or_default();
+                                let resp_turns = contents
+                                    .iter()
+                                    .filter(|c| {
+                                        c.pointer("/parts").and_then(Value::as_array).is_some_and(|ps| {
+                                            ps.iter().any(|p| p.get("functionResponse").is_some())
+                                        })
+                                    })
+                                    .count();
+                                let saw_limit_notice = contents.iter().any(|c| {
+                                    c.pointer("/parts").and_then(Value::as_array).is_some_and(|ps| {
+                                        ps.iter().any(|p| {
+                                            p.pointer("/functionResponse/response/output")
+                                                .and_then(Value::as_str)
+                                                .is_some_and(|s| s.contains("Search limit reached"))
+                                        })
+                                    })
+                                });
+                                let sse = if model == "ws-4-rounds" && resp_turns >= 4 {
+                                    "data: {\"response\":{\"responseId\":\"ca-ws4\",\"modelVersion\":\"ws-4-rounds\",\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"4 轮搜索汇总完成\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":30,\"candidatesTokenCount\":8}}}\n\n".to_string()
+                                } else if model == "ws-limit-graceful" && saw_limit_notice {
+                                    "data: {\"response\":{\"responseId\":\"ca-wsl\",\"modelVersion\":\"ws-limit-graceful\",\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"达到搜索上限后正常收尾\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":30,\"candidatesTokenCount\":8}}}\n\n".to_string()
+                                } else {
+                                    let q = format!("round-{}", resp_turns + 1);
+                                    format!(
+                                        "data: {{\"response\":{{\"responseId\":\"ca-wsr-{}\",\"modelVersion\":\"{model}\",\"candidates\":[{{\"content\":{{\"parts\":[{{\"functionCall\":{{\"name\":\"search_web\",\"args\":{{\"query\":\"{q}\"}}}}}}]}},\"finishReason\":\"STOP\"}}],\"usageMetadata\":{{\"promptTokenCount\":20,\"candidatesTokenCount\":5}}}}}}\n\n",
+                                        resp_turns + 1
+                                    )
+                                };
+                                return ([("content-type", "text/event-stream")], sse).into_response();
+                            }
                             if stream {
                                 let sse = "data: {\"response\":{\"responseId\":\"ca-s1\",\"modelVersion\":\"gemini-2.5-pro\",\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"来自CodeAssist\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":10,\"candidatesTokenCount\":4}}}\n\n";
                                 return ([("content-type", "text/event-stream")], sse).into_response();
@@ -1895,7 +1931,25 @@ fn antigravity_search_web_mixed_round_and_non_stream() {
         assert_eq!(calls.len(), 1, "混合轮次不应触发内部搜索");
     }
 
-    // 2. stream:false 也执行内部搜索并续接，不把 search_web 交给客户端
+    // 2. 主对话（普通客户端 WebSearch 工具，不含托管 web_search_*）：流式与非流式均不截胡，映射为 WebSearch 交给客户端
+    let r = http
+        .post(format!("http://127.0.0.1:{port}/v1/messages"))
+        .bearer_auth("tok-wsx")
+        .json(&json!({
+            "model": "cl-claude-agy-wsx--ws-search",
+            "max_tokens": 128,
+            "stream": true,
+            "tools": tools,
+            "messages": [{"role": "user", "content": "latest rust stream"}]
+        }))
+        .send()
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let main_sse = r.text().unwrap();
+    assert!(main_sse.contains("\"type\":\"tool_use\""), "{main_sse}");
+    assert!(main_sse.contains("\"name\":\"WebSearch\""), "{main_sse}");
+    assert!(main_sse.contains("\"stop_reason\":\"tool_use\""), "{main_sse}");
+
     let r = http
         .post(format!("http://127.0.0.1:{port}/v1/messages"))
         .bearer_auth("tok-wsx")
@@ -1911,25 +1965,15 @@ fn antigravity_search_web_mixed_round_and_non_stream() {
     assert_eq!(r.status(), 200);
     let body: Value = r.json().unwrap();
     let content = body["content"].as_array().unwrap();
-    assert!(content.iter().all(|b| b["type"] != "tool_use"), "{body}");
-    assert!(content.iter().any(|b| b["text"] == "最新 Rust 为 1.100.0"), "{body}");
-    assert_eq!(body["stop_reason"], "end_turn", "{body}");
-    assert_eq!(body["usage"]["output_tokens"], 14, "非流式也应跨轮累加 output_tokens (6+8=14)：{body}");
+    assert!(content.iter().any(|b| b["type"] == "tool_use" && b["name"] == "WebSearch" && b["input"]["query"] == "rust latest"), "{body}");
+    assert_eq!(body["stop_reason"], "tool_use", "{body}");
     {
         let calls = seen.lock().unwrap();
-        let paths: Vec<&str> = calls[1..].iter().map(|c| c.0.as_str()).collect();
-        assert_eq!(
-            paths,
-            [
-                "/codeassist/v1internal:streamGenerateContent",
-                "/codeassist/v1internal:generateContent",
-                "/codeassist/v1internal:streamGenerateContent",
-            ]
-        );
-        assert_eq!(calls[3].2["request"]["labels"]["last_step_index"], "1");
+        assert_eq!(calls.len(), 3, "主对话普通 WebSearch 不应触发内部 generateContent 搜索：{calls:?}");
+        assert!(calls.iter().all(|c| c.0 == "/codeassist/v1internal:streamGenerateContent"));
     }
 
-    // 2b. stream:false 且请求托管 web_search_20250305 时，同样返回 server_tool_use + web_search_tool_result 与用量
+    // 2b. stream:false 且请求托管 web_search_20250305 时，走内部搜索循环并返回 server_tool_use + web_search_tool_result 与用量
     let r = http
         .post(format!("http://127.0.0.1:{port}/v1/messages"))
         .bearer_auth("tok-wsx")
@@ -1945,15 +1989,198 @@ fn antigravity_search_web_mixed_round_and_non_stream() {
     assert_eq!(r.status(), 200);
     let hosted_body: Value = r.json().unwrap();
     let hosted_content = hosted_body["content"].as_array().unwrap();
+    assert!(hosted_content.iter().all(|b| b["type"] != "tool_use"), "{hosted_body}");
     assert!(hosted_content.iter().any(|b| b["type"] == "server_tool_use" && b["name"] == "web_search"), "{hosted_body}");
     assert!(hosted_content.iter().any(|b| b["type"] == "web_search_tool_result"), "{hosted_body}");
+    assert!(hosted_content.iter().any(|b| b["text"] == "最新 Rust 为 1.100.0"), "{hosted_body}");
+    assert_eq!(hosted_body["stop_reason"], "end_turn", "{hosted_body}");
     assert_eq!(hosted_body["usage"]["server_tool_use"]["web_search_requests"], 1, "{hosted_body}");
-    assert_eq!(hosted_body["usage"]["output_tokens"], 14, "{hosted_body}");
+    assert_eq!(hosted_body["usage"]["output_tokens"], 14, "非流式也应跨轮累加 output_tokens (6+8=14)：{hosted_body}");
+    {
+        let calls = seen.lock().unwrap();
+        let paths: Vec<&str> = calls[3..].iter().map(|c| c.0.as_str()).collect();
+        assert_eq!(
+            paths,
+            [
+                "/codeassist/v1internal:streamGenerateContent",
+                "/codeassist/v1internal:generateContent",
+                "/codeassist/v1internal:streamGenerateContent",
+            ]
+        );
+        assert_eq!(calls[5].2["request"]["labels"]["last_step_index"], "1");
+    }
 
     // 3. 日志不记搜索 query
     let text = std::fs::read_to_string(&log).unwrap();
     assert!(text.contains("search_web round=1"), "{text}");
     assert!(!text.contains("rust latest"), "{text}");
+}
+
+#[test]
+fn antigravity_search_web_multi_round_and_graceful_limit() {
+    let seen: Seen = Default::default();
+    let up = fake_upstream(seen.clone());
+    let agy_card = Card {
+        id: "agy-wsl".into(),
+        name: "Antigravity WS Limit".into(),
+        kind: CardKind::Antigravity,
+        protocol: ApiFormat::GeminiNative,
+        base_url: format!("http://127.0.0.1:{up}/codeassist"),
+        auth: Auth::Bearer,
+        model_list: vec![
+            CardModel { id: "ws-4-rounds".into(), context: 200_000 },
+            CardModel { id: "ws-limit-graceful".into(), context: 200_000 },
+            CardModel { id: "ws-limit-stubborn".into(), context: 200_000 },
+        ],
+        ..Default::default()
+    };
+    let agy_creds = AntigravityCreds {
+        access_token: "at-wsl".into(),
+        refresh_token: String::new(),
+        email: "u@gmail.com".into(),
+        project_id: "proj-wsl".into(),
+        plan: "AI Pro".into(),
+        expires_at_ms: chrono::Utc::now().timestamp_millis() + 3_600_000,
+        updated_at_ms: 0,
+    };
+    let port = gateway::start(Config {
+        routes: vec![Route {
+            card: agy_card,
+            auth: RouteAuth::Antigravity(Arc::new(tokio::sync::Mutex::new(agy_creds))),
+            protocol: ApiFormat::GeminiNative,
+        }],
+        token: "tok-wsl".into(),
+        log: None,
+        proxy: Proxy::Env,
+        classifier_prompt: None,
+        web_search_model: None,
+        usage: None,
+        agy_sidecar: false,
+    })
+    .unwrap();
+    let http = reqwest::blocking::Client::builder().no_proxy().build().unwrap();
+    let hosted_tools = json!([{"type": "web_search_20250305", "name": "web_search"}]);
+
+    // 1. 超过旧 3 轮限制（4 轮连续搜索）应正常完成
+    let r = http
+        .post(format!("http://127.0.0.1:{port}/v1/messages"))
+        .bearer_auth("tok-wsl")
+        .json(&json!({
+            "model": "cl-claude-agy-wsl--ws-4-rounds",
+            "max_tokens": 128,
+            "stream": true,
+            "tools": hosted_tools,
+            "messages": [{"role": "user", "content": "deep research"}]
+        }))
+        .send()
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let sse = r.text().unwrap();
+    assert!(sse.contains("4 轮搜索汇总完成"), "{sse}");
+    assert!(!sse.contains("event: error"), "{sse}");
+    assert!(sse.contains("\"web_search_requests\":4"), "{sse}");
+    {
+        let mut calls = seen.lock().unwrap();
+        let search_count = calls.iter().filter(|c| c.0 == "/codeassist/v1internal:generateContent").count();
+        assert_eq!(search_count, 4);
+        calls.clear();
+    }
+
+    // 2. 流式达到 10 轮上限时不再发真实搜索，而是回传上限提示让模型收尾作答
+    let r = http
+        .post(format!("http://127.0.0.1:{port}/v1/messages"))
+        .bearer_auth("tok-wsl")
+        .json(&json!({
+            "model": "cl-claude-agy-wsl--ws-limit-graceful",
+            "max_tokens": 128,
+            "stream": true,
+            "tools": hosted_tools,
+            "messages": [{"role": "user", "content": "endless search"}]
+        }))
+        .send()
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let sse = r.text().unwrap();
+    assert!(sse.contains("达到搜索上限后正常收尾"), "{sse}");
+    assert!(!sse.contains("event: error"), "{sse}");
+    assert!(sse.contains("\"web_search_requests\":10"), "{sse}");
+    {
+        let mut calls = seen.lock().unwrap();
+        let search_count = calls.iter().filter(|c| c.0 == "/codeassist/v1internal:generateContent").count();
+        assert_eq!(search_count, 10, "超过上限后不应再执行真实搜索");
+        calls.clear();
+    }
+
+    // 3. 非流式达到 10 轮上限同样优雅收尾
+    let r = http
+        .post(format!("http://127.0.0.1:{port}/v1/messages"))
+        .bearer_auth("tok-wsl")
+        .json(&json!({
+            "model": "cl-claude-agy-wsl--ws-limit-graceful",
+            "max_tokens": 128,
+            "stream": false,
+            "tools": hosted_tools,
+            "messages": [{"role": "user", "content": "endless search non-stream"}]
+        }))
+        .send()
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let body: Value = r.json().unwrap();
+    let content = body["content"].as_array().unwrap();
+    assert!(content.iter().any(|b| b["text"] == "达到搜索上限后正常收尾"), "{body}");
+    assert_eq!(body["stop_reason"], "end_turn", "{body}");
+    assert_eq!(body["usage"]["server_tool_use"]["web_search_requests"], 10, "{body}");
+    {
+        let mut calls = seen.lock().unwrap();
+        let search_count = calls.iter().filter(|c| c.0 == "/codeassist/v1internal:generateContent").count();
+        assert_eq!(search_count, 10);
+        calls.clear();
+    }
+
+    // 4. 模型无视上限提示继续调用 search_web 时兜底熔断报错（流式 & 非流式）
+    let r = http
+        .post(format!("http://127.0.0.1:{port}/v1/messages"))
+        .bearer_auth("tok-wsl")
+        .json(&json!({
+            "model": "cl-claude-agy-wsl--ws-limit-stubborn",
+            "max_tokens": 128,
+            "stream": true,
+            "tools": hosted_tools,
+            "messages": [{"role": "user", "content": "stubborn stream"}]
+        }))
+        .send()
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let sse = r.text().unwrap();
+    assert!(sse.contains("event: error"), "{sse}");
+    assert!(sse.contains("search_web 循环超过 10 轮"), "{sse}");
+    {
+        let mut calls = seen.lock().unwrap();
+        let search_count = calls.iter().filter(|c| c.0 == "/codeassist/v1internal:generateContent").count();
+        assert_eq!(search_count, 10);
+        calls.clear();
+    }
+
+    let r = http
+        .post(format!("http://127.0.0.1:{port}/v1/messages"))
+        .bearer_auth("tok-wsl")
+        .json(&json!({
+            "model": "cl-claude-agy-wsl--ws-limit-stubborn",
+            "max_tokens": 128,
+            "stream": false,
+            "tools": hosted_tools,
+            "messages": [{"role": "user", "content": "stubborn non-stream"}]
+        }))
+        .send()
+        .unwrap();
+    assert_eq!(r.status(), 502);
+    let err: Value = r.json().unwrap();
+    assert_eq!(err["error"]["message"], "search_web 循环超过 10 轮", "{err}");
+    {
+        let calls = seen.lock().unwrap();
+        let search_count = calls.iter().filter(|c| c.0 == "/codeassist/v1internal:generateContent").count();
+        assert_eq!(search_count, 10);
+    }
 }
 
 /// 实机联调：使用 ~/.clade 里已登录的 OpenAI 登录卡测试状态、拉取模型、查额度、流式/非流式/工具调用转发。

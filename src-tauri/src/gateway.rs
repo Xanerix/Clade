@@ -1885,6 +1885,10 @@ const ANTIGRAVITY_SSE_KEEPALIVE: Duration = Duration::from_secs(8);
 /// Antigravity 内部 `search_web` 请求总超时（含连接、响应头与响应体读取），
 /// 避免搜索连接卡死时外层 ping 保活导致流式会话永久挂起。
 const ANTIGRAVITY_SEARCH_WEB_TIMEOUT: Duration = Duration::from_secs(45);
+/// Antigravity 单次 `/v1/messages` 请求内允许执行真实 `search_web` 的最大轮数。
+/// 达到上限后若模型仍继续请求搜索，网关不再发搜索请求，而是回传上限提示让模型基于已有结果收尾作答。
+const ANTIGRAVITY_MAX_SEARCH_ROUNDS: usize = 10;
+const ANTIGRAVITY_SEARCH_WEB_LIMIT_NOTICE: &str = "Search limit reached for this response (maximum search rounds exceeded). Do not call search_web again. Answer the user now using the information already gathered above.";
 
 #[allow(clippy::too_many_arguments)]
 async fn forward_antigravity(
@@ -2230,8 +2234,9 @@ async fn forward_antigravity(
     if let (Some(t), Some(r)) = (&trace, first_round) {
         t.upstream_response_body(r, &bytes);
     }
-    // 非流式也要执行 search_web 内部循环：本轮工具调用全是 search_web 时搜索并续接，
-    // 中间轮的 thinking/text（去掉隐藏轮 thoughtSignature）以及托管搜索块拼到最终消息前面，并跨轮累加 output_tokens。
+    // 仅在请求声明了托管 web_search_* 工具时执行内部 search_web 循环：
+    // 主对话的普通 WebSearch 工具不拦截，直接映射为 tool_use("WebSearch") 交回 Claude Code 前端展示与调度；
+    // 托管搜索循环中，中间轮的 thinking/text（去掉隐藏轮 thoughtSignature）及托管搜索块拼到最终消息前，并跨轮累加 output_tokens。
     let ws_name = web_search_name.as_deref();
     let mut is_sse = is_sse;
     let mut inner = search_inner;
@@ -2239,108 +2244,120 @@ async fn forward_antigravity(
     let mut prior_output_tokens: u64 = 0;
     let mut hosted_ws_count: u64 = 0;
     let mut rounds = 0usize;
-    loop {
-        let raw = match antigravity_round_to_anthropic(&bytes, is_sse, ws_name, None) {
-            Ok(v) => v,
-            Err(e) => {
-                gw.log(&format!("{tag} 502 {}ms 转换响应失败：{e}", start.elapsed().as_millis()));
-                return api_error(StatusCode::BAD_GATEWAY, "api_error", format!("clade 网关转换 {card_id} 响应失败：{e}"));
-            }
-        };
-        let blocks = raw.get("content").and_then(Value::as_array).cloned().unwrap_or_default();
-        let calls: Vec<&Value> = blocks.iter().filter(|b| b["type"] == "tool_use").collect();
-        if calls.is_empty() || calls.iter().any(|b| b["name"] != "search_web") {
-            break;
-        }
-        if rounds >= 3 {
-            gw.log(&format!("{tag} 502 {}ms search_web 循环超过 3 轮", start.elapsed().as_millis()));
-            return api_error(StatusCode::BAD_GATEWAY, "api_error", "search_web 循环超过 3 轮".into());
-        }
-        let queries = search_web_query_strings(calls.iter().map(|b| b["input"].clone()).collect());
-        if queries.is_empty() {
-            gw.log(&format!("{tag} 502 {}ms search_web 缺少 query", start.elapsed().as_millis()));
-            return api_error(StatusCode::BAD_GATEWAY, "api_error", "search_web 缺少 query".into());
-        }
-        // 先保留本轮可见内容（剥离隐藏 search_web 轮次的 thoughtSignature，避免回传错配触发 400）
-        for mut b in blocks {
-            if b["type"] == "tool_use" {
-                continue;
-            }
-            if b["type"] == "thinking" {
-                if let Some(obj) = b.as_object_mut() {
-                    obj.remove("signature");
+    let mut limit_notified = false;
+    if let Some(hosted_name) = ws_name {
+        loop {
+            let raw = match antigravity_round_to_anthropic(&bytes, is_sse, ws_name, None) {
+                Ok(v) => v,
+                Err(e) => {
+                    gw.log(&format!("{tag} 502 {}ms 转换响应失败：{e}", start.elapsed().as_millis()));
+                    return api_error(StatusCode::BAD_GATEWAY, "api_error", format!("clade 网关转换 {card_id} 响应失败：{e}"));
                 }
-                if b.get("thinking").and_then(Value::as_str).unwrap_or("").is_empty() {
+            };
+            let blocks = raw.get("content").and_then(Value::as_array).cloned().unwrap_or_default();
+            let calls: Vec<&Value> = blocks.iter().filter(|b| b["type"] == "tool_use").collect();
+            if calls.is_empty() || calls.iter().any(|b| b["name"] != "search_web") {
+                break;
+            }
+            if rounds >= ANTIGRAVITY_MAX_SEARCH_ROUNDS && limit_notified {
+                let msg = format!("search_web 循环超过 {ANTIGRAVITY_MAX_SEARCH_ROUNDS} 轮");
+                gw.log(&format!("{tag} 502 {}ms {msg}", start.elapsed().as_millis()));
+                return api_error(StatusCode::BAD_GATEWAY, "api_error", msg);
+            }
+            let queries = search_web_query_strings(calls.iter().map(|b| b["input"].clone()).collect());
+            if queries.is_empty() {
+                gw.log(&format!("{tag} 502 {}ms search_web 缺少 query", start.elapsed().as_millis()));
+                return api_error(StatusCode::BAD_GATEWAY, "api_error", "search_web 缺少 query".into());
+            }
+            // 先保留本轮可见内容（剥离隐藏 search_web 轮次的 thoughtSignature，避免回传错配触发 400）
+            for mut b in blocks {
+                if b["type"] == "tool_use" {
                     continue;
                 }
+                if b["type"] == "thinking" {
+                    if let Some(obj) = b.as_object_mut() {
+                        obj.remove("signature");
+                    }
+                    if b.get("thinking").and_then(Value::as_str).unwrap_or("").is_empty() {
+                        continue;
+                    }
+                }
+                prior_content.push(b);
             }
-            prior_content.push(b);
-        }
-        prior_output_tokens = prior_output_tokens.saturating_add(
-            raw.pointer("/usage/output_tokens").and_then(Value::as_u64).unwrap_or(0),
-        );
-        // 搜索与续接直接复用首轮刚校验/刷新过的 fresh_token，刻意不再做二次 401 刷新重试。
-        let mut exchanges = Vec::new();
-        for query in queries {
-            gw.log(&format!("{tag} search_web round={}", rounds + 1));
-            let res = antigravity_search_web_monitored(&gw, &fresh_token, &search_base, &query, &tag, trace.as_ref()).await;
-            if let Some(hosted_name) = ws_name {
-                let (use_blk, res_blk) = convert::build_hosted_web_search_blocks(hosted_name, &query, res.content);
-                prior_content.push(use_blk);
-                prior_content.push(res_blk);
-                hosted_ws_count = hosted_ws_count.saturating_add(1);
-            }
-            let call_id = format!("search_{}", uuid::Uuid::new_v4().simple());
-            exchanges.push((call_id, query, res.output));
-        }
-        let body = antigravity_search_followup_body(&gw, &mut inner, &search_model, &exchanges);
-        let follow_headers = antigravity_headers(sidecar_upstream.as_deref());
-        let follow_round = trace.as_ref().map(|t| {
-            let mon_h = antigravity_wire_headers(&upstream_url_follow, &follow_headers, body.len());
-            t.upstream_request_ordered("POST", &upstream_url_follow, mon_h, &body, "search_followup")
-        });
-        let next = match gw
-            .agy_client
-            .post(&search_url)
-            .headers(follow_headers)
-            .bearer_auth(&fresh_token)
-            .body(body)
-            .send()
-            .await
-        {
-            Ok(r) => r,
-            Err(e) => {
-                gw.log(&format!("{tag} 502 {}ms 搜索后续接失败：{e}", start.elapsed().as_millis()));
-                return api_error(StatusCode::BAD_GATEWAY, "api_error", format!("clade 网关搜索后续接失败：{e}"));
-            }
-        };
-        let next_status = next.status();
-        if let (Some(t), Some(r)) = (&trace, follow_round) {
-            t.upstream_response_head(r, next_status.as_u16(), next.headers());
-        }
-        if !next_status.is_success() {
-            let text = next.bytes().await.unwrap_or_default();
+            prior_output_tokens = prior_output_tokens.saturating_add(
+                raw.pointer("/usage/output_tokens").and_then(Value::as_u64).unwrap_or(0),
+            );
+            let hit_limit = rounds >= ANTIGRAVITY_MAX_SEARCH_ROUNDS;
+            let exchanges = if hit_limit {
+                limit_notified = true;
+                gw.log(&format!("{tag} search_web limit_reached rounds={rounds}"));
+                search_web_limit_exchanges(queries)
+            } else {
+                // 搜索与续接直接复用首轮刚校验/刷新过的 fresh_token，刻意不再做二次 401 刷新重试。
+                let mut list = Vec::with_capacity(queries.len());
+                for query in queries {
+                    gw.log(&format!("{tag} search_web round={}", rounds + 1));
+                    let res = antigravity_search_web_monitored(&gw, &fresh_token, &search_base, &query, &tag, trace.as_ref()).await;
+                    let (use_blk, res_blk) = convert::build_hosted_web_search_blocks(hosted_name, &query, res.content);
+                    prior_content.push(use_blk);
+                    prior_content.push(res_blk);
+                    hosted_ws_count = hosted_ws_count.saturating_add(1);
+                    let call_id = format!("search_{}", uuid::Uuid::new_v4().simple());
+                    list.push((call_id, query, res.output));
+                }
+                list
+            };
+            let body = antigravity_search_followup_body(&gw, &mut inner, &search_model, &exchanges);
+            let follow_headers = antigravity_headers(sidecar_upstream.as_deref());
+            let follow_round = trace.as_ref().map(|t| {
+                let mon_h = antigravity_wire_headers(&upstream_url_follow, &follow_headers, body.len());
+                t.upstream_request_ordered("POST", &upstream_url_follow, mon_h, &body, "search_followup")
+            });
+            let next = match gw
+                .agy_client
+                .post(&search_url)
+                .headers(follow_headers)
+                .bearer_auth(&fresh_token)
+                .body(body)
+                .send()
+                .await
+            {
+                Ok(r) => r,
+                Err(e) => {
+                    gw.log(&format!("{tag} 502 {}ms 搜索后续接失败：{e}", start.elapsed().as_millis()));
+                    return api_error(StatusCode::BAD_GATEWAY, "api_error", format!("clade 网关搜索后续接失败：{e}"));
+                }
+            };
+            let next_status = next.status();
             if let (Some(t), Some(r)) = (&trace, follow_round) {
-                t.upstream_response_body(r, &text);
+                t.upstream_response_head(r, next_status.as_u16(), next.headers());
             }
-            let shown: String = String::from_utf8_lossy(&text).chars().take(2000).collect();
-            gw.log(&format!("{tag} {} {}ms {shown}", next_status.as_u16(), start.elapsed().as_millis()));
-            let err_json = convert::openai_error_to_anthropic(next_status.as_u16(), &text);
-            return (next_status, Json(err_json)).into_response();
-        }
-        let next_ct = next.headers().get(header::CONTENT_TYPE).and_then(|h| h.to_str().ok()).unwrap_or("");
-        is_sse = next_ct.contains("text/event-stream") || !next_ct.contains("application/json");
-        bytes = match next.bytes().await {
-            Ok(b) => b,
-            Err(e) => {
-                gw.log(&format!("{tag} 502 {}ms 读取上游响应失败：{e}", start.elapsed().as_millis()));
-                return api_error(StatusCode::BAD_GATEWAY, "api_error", format!("clade 网关读取 {card_id} 响应失败：{e}"));
+            if !next_status.is_success() {
+                let text = next.bytes().await.unwrap_or_default();
+                if let (Some(t), Some(r)) = (&trace, follow_round) {
+                    t.upstream_response_body(r, &text);
+                }
+                let shown: String = String::from_utf8_lossy(&text).chars().take(2000).collect();
+                gw.log(&format!("{tag} {} {}ms {shown}", next_status.as_u16(), start.elapsed().as_millis()));
+                let err_json = convert::openai_error_to_anthropic(next_status.as_u16(), &text);
+                return (next_status, Json(err_json)).into_response();
             }
-        };
-        if let (Some(t), Some(r)) = (&trace, follow_round) {
-            t.upstream_response_body(r, &bytes);
+            let next_ct = next.headers().get(header::CONTENT_TYPE).and_then(|h| h.to_str().ok()).unwrap_or("");
+            is_sse = next_ct.contains("text/event-stream") || !next_ct.contains("application/json");
+            bytes = match next.bytes().await {
+                Ok(b) => b,
+                Err(e) => {
+                    gw.log(&format!("{tag} 502 {}ms 读取上游响应失败：{e}", start.elapsed().as_millis()));
+                    return api_error(StatusCode::BAD_GATEWAY, "api_error", format!("clade 网关读取 {card_id} 响应失败：{e}"));
+                }
+            };
+            if let (Some(t), Some(r)) = (&trace, follow_round) {
+                t.upstream_response_body(r, &bytes);
+            }
+            if !hit_limit {
+                rounds += 1;
+            }
         }
-        rounds += 1;
     }
     match antigravity_round_to_anthropic(&bytes, is_sse, ws_name, Some(antigravity_sim::agy_tool_to_claude)) {
         Ok(mut anthropic) => {
@@ -2696,6 +2713,17 @@ fn search_web_query_strings(calls: Vec<Value>) -> Vec<String> {
         .collect()
 }
 
+/// 达到搜索轮数上限时，为本轮 `search_web` 调用构造上限提示 `functionResponse`，引导模型收尾作答。
+fn search_web_limit_exchanges(queries: Vec<String>) -> Vec<(String, String, String)> {
+    queries
+        .into_iter()
+        .map(|query| {
+            let call_id = format!("search_{}", uuid::Uuid::new_v4().simple());
+            (call_id, query, ANTIGRAVITY_SEARCH_WEB_LIMIT_NOTICE.to_string())
+        })
+        .collect()
+}
+
 /// search_web 续接请求：推进会话 step、更新 labels，追加搜索往返后构造请求体。
 fn antigravity_search_followup_body(
     gw: &Gateway,
@@ -2740,6 +2768,7 @@ fn antigravity_stream_rounds(
         let mut resp = first_resp;
         let mut cur_round = first_round;
         let mut rounds = 0usize;
+        let mut limit_notified = false;
         loop {
             let mut upstream = resp.bytes_stream();
             let mut cap = monitor::Utf8ChunkCapturer::default();
@@ -2788,12 +2817,17 @@ fn antigravity_stream_rounds(
             if conv.is_finished() {
                 return;
             }
+            // 仅托管 web_search_* 请求在网关内部循环搜索；主对话普通 WebSearch 工具交回客户端展示与执行。
+            let Some(hosted_name) = web_search_name.as_deref() else {
+                break;
+            };
             if !conv.has_only_search_web_calls() {
                 break;
             }
-            if rounds >= 3 {
-                gw.log(&format!("{tag} 502 {}ms search_web 循环超过 3 轮", start.elapsed().as_millis()));
-                yield Ok(Bytes::from(conv.error_event("search_web 循环超过 3 轮".into())));
+            if rounds >= ANTIGRAVITY_MAX_SEARCH_ROUNDS && limit_notified {
+                let msg = format!("search_web 循环超过 {ANTIGRAVITY_MAX_SEARCH_ROUNDS} 轮");
+                gw.log(&format!("{tag} 502 {}ms {msg}", start.elapsed().as_millis()));
+                yield Ok(Bytes::from(conv.error_event(msg)));
                 return;
             }
             let queries = search_web_query_strings(conv.take_search_web_queries());
@@ -2805,28 +2839,34 @@ fn antigravity_stream_rounds(
             for ev in conv.end_round() {
                 yield Ok(Bytes::from(ev));
             }
-            // 搜索与续接复用首轮刚校验/刷新过的 token，刻意不再做二次 401 刷新重试。
-            let mut exchanges = Vec::new();
-            for query in queries {
-                gw.log(&format!("{tag} search_web round={}", rounds + 1));
-                let mut search = Box::pin(antigravity_search_web_monitored(&gw, &token, &base, &query, &tag, trace.as_ref()));
-                let res = loop {
-                    tokio::select! {
-                        out = &mut search => break out,
-                        _ = tokio::time::sleep(ANTIGRAVITY_SSE_KEEPALIVE) => {
-                            yield Ok(Bytes::from_static(convert::GeminiSseConverter::ping_event().as_bytes()));
+            let hit_limit = rounds >= ANTIGRAVITY_MAX_SEARCH_ROUNDS;
+            let exchanges = if hit_limit {
+                limit_notified = true;
+                gw.log(&format!("{tag} search_web limit_reached rounds={rounds}"));
+                search_web_limit_exchanges(queries)
+            } else {
+                // 搜索与续接复用首轮刚校验/刷新过的 token，刻意不再做二次 401 刷新重试。
+                let mut list = Vec::with_capacity(queries.len());
+                for query in queries {
+                    gw.log(&format!("{tag} search_web round={}", rounds + 1));
+                    let mut search = Box::pin(antigravity_search_web_monitored(&gw, &token, &base, &query, &tag, trace.as_ref()));
+                    let res = loop {
+                        tokio::select! {
+                            out = &mut search => break out,
+                            _ = tokio::time::sleep(ANTIGRAVITY_SSE_KEEPALIVE) => {
+                                yield Ok(Bytes::from_static(convert::GeminiSseConverter::ping_event().as_bytes()));
+                            }
                         }
-                    }
-                };
-                drop(search);
-                if let Some(hosted_name) = web_search_name.as_deref() {
+                    };
+                    drop(search);
                     for ev in conv.emit_hosted_web_search(hosted_name, &query, res.content) {
                         yield Ok(Bytes::from(ev));
                     }
+                    let call_id = format!("search_{}", uuid::Uuid::new_v4().simple());
+                    list.push((call_id, query, res.output));
                 }
-                let call_id = format!("search_{}", uuid::Uuid::new_v4().simple());
-                exchanges.push((call_id, query, res.output));
-            }
+                list
+            };
             let body = antigravity_search_followup_body(&gw, &mut inner, &model, &exchanges);
             let follow_headers = antigravity_headers(sidecar_upstream.as_deref());
             cur_round = trace.as_ref().map(|t| {
@@ -2855,7 +2895,9 @@ fn antigravity_stream_rounds(
                         t.upstream_response_head(r_id, r.status().as_u16(), r.headers());
                     }
                     resp = r;
-                    rounds += 1;
+                    if !hit_limit {
+                        rounds += 1;
+                    }
                 }
                 Ok(r) => {
                     let status = r.status();
