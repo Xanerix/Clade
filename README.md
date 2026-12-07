@@ -5,7 +5,7 @@ Windows 专用的 [Claude Code](https://docs.anthropic.com/en/docs/claude-code) 
 核心隔离方式：**每个环境对应一个独立的 `CLAUDE_CONFIG_DIR`**（`~/.clade/Agents/<name>`），避免反复改写全局 `~/.claude/settings.json`，支持多账号 / 多协议模型并行运行，并内置本地聚合网关与可视化管理界面。
 
 > [!WARNING]
-> 目前无法保证Antigravity服务不会封禁，项目作者目前已稳定使用6天
+> 目前无法保证Antigravity服务不会封禁，项目作者目前已稳定使用14天
 
 ## 功能特性
 
