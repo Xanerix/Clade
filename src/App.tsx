@@ -17,6 +17,7 @@ import {
 } from "./motion";
 import {
   API_FORMAT_LABEL,
+  cardRateLimitSummary,
   isLoginCardKind,
   usesCard,
   type AuthStatus,
@@ -522,6 +523,15 @@ export default function App() {
               <div className="book-title">{c.name || c.id}</div>
               <div className="book-id">{c.id}</div>
             </div>
+            {c.kind !== "official" && cardRateLimitSummary(c) && (
+              <span
+                className="book-tag"
+                style={{ flexShrink: 0 }}
+                title={`主动速率控制\n${cardRateLimitSummary(c)}`}
+              >
+                限速
+              </span>
+            )}
           </div>
 
           {loginCard ? (

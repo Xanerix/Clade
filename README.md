@@ -14,7 +14,7 @@ Windows 专用的 [Claude Code](https://docs.anthropic.com/en/docs/claude-code) 
   - **Claude 官方卡**：每个官方卡对应独立凭据目录（`~/.clade/Cards/<id>`），一次 `claude auth login --claudeai` 即可供多个环境共用，也支持不选卡直接沿用全局 `~/.claude` 登录。
   - **OpenAI 登录卡（Codex OAuth）**：ChatGPT Plus/Pro 订阅账号，支持浏览器 PKCE 登录与设备码登录、模型拉取与额度查询。
   - **Antigravity 登录卡（Cloud Code Assist）**：Google Antigravity 账号，支持浏览器 PKCE 登录、模型拉取、额度查询与退出撤销；流式长思考期间支持抢先开启 `thinking` 块与 SSE `ping` 保活。
-  - **AI Studio 网页账户卡**：Google AI Studio 网页账号，支持粘贴 Cookie / cURL / storage-state，或直接从本机 Chrome Profile 导入；由内置的 AIStudio2API sidecar 完成 WAA proof、网页协议与 Anthropic 适配。Chrome 导入会保存 OAuth 与 DBSC 续签材料，sidecar 运行时每 30 秒轮换 DBSC 会话、WAA 会话约 12 小时自动刷新，clade 每 30 秒把更新后的 storage-state 写回凭据管理器。支持多账号选择、模型拉取、套餐显示，只能用于聚合模式。需要本地构建 `aistudio2api.exe`（`bun run build:aistudio-sidecar`）。
+  - **AI Studio 网页账户卡**：Google AI Studio 网页账号，通过本机油猴脚本（Tampermonkey / Violentmonkey）桥接真实浏览器会话与官网 WAA，零第三方可执行文件、无需导入 Cookie。支持多账号绑定、模型拉取与套餐识别，只能用于聚合模式。
   - **额度与过期提示**：官方账号与 OAuth 登录卡可在界面查看额度进度条与登录到期时间（到期前 7 天标红）；AI Studio 没有额度查询接口，用尽时由上游返回 429。
 - **直连与本地聚合网关**
   - **直连模式**：绑定单张 Anthropic 协议第三方卡、官方卡或全局 `~/.claude` 登录。
@@ -52,12 +52,6 @@ clade                            # 打开 GUI
 clade <profile> [claude 参数...]  # 在当前工作目录启动指定环境
 ```
 
-AI Studio 卡的 sidecar 不提交到仓库。首次使用前，把 AIStudio2API 源码放在同级目录（或设置 `AISTUDIO2API_PATH`），然后运行：
-
-```powershell
-bun run build:aistudio-sidecar   # 首次会下载 llvm-mingw、SpiderMonkey、libwebp 并构建管理端
-```
-
 ## 数据目录结构
 
 ```text
@@ -80,7 +74,7 @@ bun run build:aistudio-sidecar   # 首次会下载 llvm-mingw、SpiderMonkey、l
 密钥与 OAuth 凭据全部存于 Windows 凭据管理器（服务名 `clade`）：
 
 - 第三方 API Key：`card:<卡 id>`
-- OpenAI / Antigravity OAuth 凭据与 AI Studio storage state：`oauth:<卡 id>`（超长自动分片为 `oauth:<卡 id>:<idx>`）
+- OpenAI / Antigravity OAuth 凭据与 AI Studio 账号绑定：`oauth:<卡 id>`（超长自动分片为 `oauth:<卡 id>:<idx>`），AI Studio 油猴桥接令牌：`aistudio:bridge_token`
 
 ## 注意事项与免责声明
 

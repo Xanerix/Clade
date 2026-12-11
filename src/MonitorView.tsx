@@ -1514,6 +1514,9 @@ export default function MonitorView({
                     </div>
                     <div className="mon-row-bot mono">
                       <span>{fmtLatency(t.elapsedMs)}</span>
+                      {t.rateLimitWaitMs > 0 && (
+                        <span title="主动速率控制排队等待耗时">限速等 {fmtLatency(t.rateLimitWaitMs)}</span>
+                      )}
                       {t.firstTokenMs !== null && <span>TTFT {fmtLatency(t.firstTokenMs)}</span>}
                       {(t.inputTokens > 0 || t.outputTokens > 0) && (
                         <span>
@@ -1574,6 +1577,9 @@ export default function MonitorView({
                       </span>
                     )}
                     <span className="mono">耗时 {fmtLatency(selected.elapsedMs)}</span>
+                    {selected.rateLimitWaitMs > 0 && (
+                      <span className="mono">限速等待 {fmtLatency(selected.rateLimitWaitMs)}</span>
+                    )}
                     {selected.firstTokenMs !== null && (
                       <span className="mono">首字 {fmtLatency(selected.firstTokenMs)}</span>
                     )}

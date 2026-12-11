@@ -11,6 +11,7 @@ use crate::core::{
 use crate::monitor::{self, GatewayRegistration, MonitorEvent, MonitorHub};
 use crate::oauth;
 use crate::openai_oauth::{self, OpenAiOAuthCreds};
+use crate::rate_limit::{self, CombinedPermit, RouteRateLimiter};
 use crate::usage_store::{self, AnthropicSseUsageTap, RecordInput};
 use anyhow::{bail, Result};
 use axum::{
@@ -219,6 +220,8 @@ fn sidecar_proxy(proxy: &Proxy) -> Option<String> {
 
 struct Gateway {
     routes: Vec<Route>,
+    /// 每张模型卡对应的主动速率限制器（含卡级与模型级覆写，下标与 routes 一致，全未配置时为 None）
+    limiters: Vec<Option<RouteRateLimiter>>,
     /// 去掉 [1m] 的发布 ID -> (第几张卡, 上游模型名)
     models: HashMap<String, (usize, String)>,
     token: String,
@@ -323,8 +326,14 @@ impl Gateway {
             None => (String::new(), String::new()),
         };
         let monitor = Arc::new(MonitorHub::new(gateway_id, mon_profile, mon_project, monitor_token));
+        let limiters = cfg
+            .routes
+            .iter()
+            .map(|r| RouteRateLimiter::new(&r.card))
+            .collect();
         Ok(Self {
             routes: cfg.routes,
+            limiters,
             models,
             token: cfg.token,
             client,
@@ -465,6 +474,14 @@ impl TraceHandle {
             start,
             next_round: Arc::new(AtomicU32::new(0)),
         }
+    }
+
+    fn rate_limit_wait(&self, waited_ms: u64) {
+        self.hub.emit(MonitorEvent::RateLimitWait {
+            trace_id: self.trace_id.clone(),
+            timestamp_ms: monitor::now_millis(),
+            waited_ms,
+        });
     }
 
     fn upstream_request(&self, method: &str, url: &str, headers: &HeaderMap, body: &[u8], stage: &str) -> u32 {
@@ -842,7 +859,7 @@ async fn forward(gw: Arc<Gateway>, req: Request) -> Response {
                 &parts.headers,
                 &bytes,
             );
-            return tap_response(resp, None, Some(trace), String::new(), String::new(), String::new(), String::new(), false, start).await;
+            return tap_response(resp, None, Some(trace), None, String::new(), String::new(), String::new(), String::new(), false, start).await;
         }
         return resp;
     };
@@ -932,6 +949,47 @@ async fn forward(gw: Arc<Gateway>, req: Request) -> Response {
         }
     }
 
+    // 排队等待限速或等待上游响应头期间，若客户端主动断开连接，确保向监控补发 RequestEnd
+    struct PendingCancelGuard(Option<TraceHandle>);
+    impl PendingCancelGuard {
+        fn disarm(&mut self) {
+            self.0 = None;
+        }
+    }
+    impl Drop for PendingCancelGuard {
+        fn drop(&mut self) {
+            if let Some(t) = self.0.take() {
+                t.finish(0, None, 0, 0, 0, 0, Some("等待期间客户端已取消或连接断开".into()));
+            }
+        }
+    }
+    let mut cancel_guard = PendingCancelGuard(trace.clone());
+
+    // 主动速率控制：按模型级覆写与卡级默认排队平滑等待，客户端取消时自动释放队列与并发槽位
+    let permit = if let Some(limiter) = &gw.limiters[route_idx] {
+        let est_tokens = if limiter.has_tpm_for(&upstream_model_owned) {
+            rate_limit::estimate_request_tokens(&v)
+        } else {
+            0
+        };
+        if let Some(p) = limiter.acquire(&upstream_model_owned, est_tokens).await {
+            if p.waited_ms() > 0 {
+                gw.log(&format!(
+                    "POST {path} proto={proto_label} model={upstream_model_owned} card={card_id} rate_limit waited={}ms",
+                    p.waited_ms()
+                ));
+                if let Some(t) = &trace {
+                    t.rate_limit_wait(p.waited_ms());
+                }
+            }
+            Some(p)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
     let resp = if route.card.kind == CardKind::OpenAiOAuth {
         forward_openai_oauth(&gw, route, &parts, path, &upstream_model_owned, &v, start, trace.as_ref()).await
     } else if route.card.kind == CardKind::Antigravity {
@@ -946,14 +1004,16 @@ async fn forward(gw: Arc<Gateway>, req: Request) -> Response {
             ApiFormat::GeminiNative => forward_gemini_native(&gw, route, &parts, path, &upstream_model_owned, &v, start, trace.as_ref()).await,
         }
     };
+    cancel_guard.disarm();
 
-    // 仅对 /v1/messages 记录用量（跳过 count_tokens 等辅助端点）；监控开启时一并捕获客户端出站响应
+    // 仅对 /v1/messages 记录用量（跳过 count_tokens 等辅助端点）；监控开启或持有限速许可时一并包裹响应
     let usage_ctx = if path == "/v1/messages" { gw.usage.clone() } else { None };
-    if usage_ctx.is_some() || trace.is_some() {
+    if usage_ctx.is_some() || trace.is_some() || permit.is_some() {
         return tap_response(
             resp,
             usage_ctx,
             trace,
+            permit,
             card_id,
             card_name,
             upstream_model_owned,
@@ -972,6 +1032,7 @@ async fn tap_response(
     resp: Response,
     usage_ctx: Option<UsageContext>,
     trace: Option<TraceHandle>,
+    mut permit: Option<CombinedPermit>,
     card_id: String,
     card_name: String,
     model: String,
@@ -995,9 +1056,10 @@ async fn tap_response(
 
     if is_sse && status.is_success() {
         // 响应流在客户端取消（按 Esc / Ctrl+C 断连）时会被 axum 直接 drop，
-        // 守卫保证这种提前中断也会向监控补发 RequestEnd，避免记录永久停在 streaming。
+        // 守卫保证这种提前中断也会向监控补发 RequestEnd、结算 TPM 并释放并发槽位。
         struct StreamFinishGuard {
             trace: Option<TraceHandle>,
+            permit: Option<CombinedPermit>,
             status_code: u16,
             first_token_ms: Option<u64>,
             tap: AnthropicSseUsageTap,
@@ -1005,9 +1067,25 @@ async fn tap_response(
             finished: bool,
         }
         impl StreamFinishGuard {
+            fn settle_rate_limit(&mut self) {
+                if let Some(p) = self.permit.as_mut() {
+                    let actual = self
+                        .tap
+                        .input_tokens
+                        .saturating_add(self.tap.output_tokens)
+                        .saturating_add(self.tap.cache_creation_tokens);
+                    if actual > 0 {
+                        p.settle_tokens(actual);
+                    }
+                }
+            }
+
             fn complete(&mut self, stream_err: Option<String>) -> Option<String> {
                 self.finished = true;
                 self.tap.finish();
+                self.settle_rate_limit();
+                // 流结束后立即释放并发槽位，不等外部落库完成
+                self.permit = None;
                 let final_err = stream_err.or_else(|| self.tap.error_message.clone());
                 if let Some(t) = &self.trace {
                     t.flush_client_response_chunks(&mut self.cap);
@@ -1030,6 +1108,8 @@ async fn tap_response(
                     return;
                 }
                 self.tap.finish();
+                self.settle_rate_limit();
+                self.permit = None;
                 if let Some(t) = &self.trace {
                     t.flush_client_response_chunks(&mut self.cap);
                     let err = self
@@ -1054,6 +1134,7 @@ async fn tap_response(
         let tapped = async_stream::stream! {
             let mut guard = StreamFinishGuard {
                 trace,
+                permit,
                 status_code,
                 first_token_ms: None,
                 tap: AnthropicSseUsageTap::default(),
@@ -1135,6 +1216,21 @@ async fn tap_response(
         None
     };
 
+    // 非流式或错误响应：结算 TPM 并释放并发许可
+    if let Some(p) = permit.as_mut() {
+        if status.is_success() {
+            let actual = input_tokens
+                .saturating_add(output_tokens)
+                .saturating_add(cache_creation_tokens);
+            if actual > 0 {
+                p.settle_tokens(actual);
+            }
+        } else if status == StatusCode::BAD_REQUEST || status == StatusCode::BAD_GATEWAY {
+            p.cancel_tpm();
+        }
+    }
+    drop(permit);
+
     if let Some(t) = &trace {
         if !bytes.is_empty() {
             let mut cap = monitor::Utf8ChunkCapturer::default();
@@ -1192,12 +1288,13 @@ fn spawn_record_usage(db_path: Option<PathBuf>, rec: RecordInput) {
     });
 }
 
-/// AI Studio 网页账户卡：懒启动 sidecar，再把 Anthropic 请求转给它。
+/// AI Studio 网页账户卡：将 Anthropic 请求编成 Playground wire 数组，经本机油猴桥接在真实浏览器中发送，
+/// 再把流式 JSPB 响应还原为标准 Gemini SSE 喂给现有的 `convert::GeminiSseConverter`。
 #[allow(clippy::too_many_arguments)]
 async fn forward_ai_studio(
     gw: &Gateway,
     route: &Route,
-    parts: &axum::http::request::Parts,
+    _parts: &axum::http::request::Parts,
     path: &str,
     upstream_model: &str,
     v: &Value,
@@ -1210,18 +1307,178 @@ async fn forward_ai_studio(
     let RouteAuth::AiStudio(state) = &route.auth else {
         return api_error(StatusCode::INTERNAL_SERVER_ERROR, "api_error", "clade 网关：AI Studio 路由缺少凭据".into());
     };
-    let sidecar = match state.ensure().await {
-        Ok(sidecar) => sidecar,
+
+    let want_stream = v.get("stream").and_then(Value::as_bool) == Some(true);
+    let web_search_name = convert::anthropic_web_search_tool_name(v).map(String::from);
+    let tag = format!("POST {path} proto=ai_studio upstream=/GenerateContent model={upstream_model} card={}", route.card.id);
+
+    let gemini_req = match convert::anthropic_to_gemini(v) {
+        Ok(b) => b,
         Err(e) => {
-            gw.log(&format!("POST {path} proto=ai_studio model={upstream_model} card={} 502 sidecar 启动失败：{e}", route.card.id));
-            return api_error(StatusCode::BAD_GATEWAY, "api_error", format!("clade 网关启动 AI Studio sidecar 失败：{e}"));
+            gw.log(&format!("{tag} 400 {}ms 转换请求失败：{e}", start.elapsed().as_millis()));
+            return api_error(StatusCode::BAD_REQUEST, "invalid_request_error", format!("clade 网关转换请求失败：{e}"));
         }
     };
-    let mut local_card = route.card.clone();
-    local_card.base_url = format!("http://127.0.0.1:{}", sidecar.port());
-    local_card.auth = Auth::Bearer;
-    let local = Route { card: local_card, auth: RouteAuth::ApiKey(sidecar.key().to_string()), protocol: ApiFormat::Anthropic };
-    forward_anthropic(gw, &local, parts, path, upstream_model, v, start, trace).await
+    let thinking = crate::aistudio_wire::ThinkingOption::from_anthropic(v);
+    let encoded = match crate::aistudio_wire::encode_generate_request(upstream_model, &gemini_req, thinking) {
+        Ok(enc) => enc,
+        Err(e) => {
+            gw.log(&format!("{tag} 400 {}ms 编码 Playground 请求失败：{e}", start.elapsed().as_millis()));
+            return api_error(StatusCode::BAD_REQUEST, "invalid_request_error", format!("clade 网关编码 AI Studio 请求失败：{e}"));
+        }
+    };
+
+    let round = trace.map(|t| {
+        let preview_body = encoded.assemble("[WAA_PROOF]");
+        let mut mon_headers = HeaderMap::new();
+        mon_headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json+protobuf"));
+        t.upstream_request("POST", crate::aistudio_wire::GENERATE_CONTENT_URL, &mon_headers, preview_body.as_bytes(), "main")
+    });
+
+    let gen_resp = match crate::aistudio::start_generate(state, &encoded).await {
+        Ok(r) => r,
+        Err(e) => {
+            gw.log(&format!("{tag} 502 {}ms 油猴桥接失败：{e}", start.elapsed().as_millis()));
+            return api_error(StatusCode::BAD_GATEWAY, "api_error", format!("AI Studio 浏览器桥接失败：{e}"));
+        }
+    };
+
+    let status = StatusCode::from_u16(gen_resp.status).unwrap_or(StatusCode::BAD_GATEWAY);
+    if let (Some(t), Some(r)) = (trace, round) {
+        t.upstream_response_head(r, status.as_u16(), &HeaderMap::new());
+    }
+    let ms = start.elapsed().as_millis();
+
+    if !status.is_success() {
+        let mut raw_err = String::new();
+        let mut s = gen_resp.stream;
+        while let Some(item) = s.next().await {
+            if let Ok(chunk) = item {
+                raw_err.push_str(&chunk);
+            }
+        }
+        if let (Some(t), Some(r)) = (trace, round) {
+            t.upstream_response_body(r, raw_err.as_bytes());
+        }
+        let (mapped_code, err_msg) = crate::aistudio_wire::decode_rpc_error(raw_err.as_bytes());
+        let final_status = StatusCode::from_u16(if status.as_u16() >= 400 { status.as_u16() } else { mapped_code })
+            .unwrap_or(StatusCode::BAD_GATEWAY);
+        gw.log(&format!("{tag} {} {ms}ms {err_msg}", final_status.as_u16()));
+        let err_type = match final_status.as_u16() {
+            400 => "invalid_request_error",
+            401 => "authentication_error",
+            403 => "permission_error",
+            404 => "not_found_error",
+            429 => "rate_limit_error",
+            529 | 503 => "overloaded_error",
+            _ => "api_error",
+        };
+        return api_error(final_status, err_type, err_msg);
+    }
+
+    // 把油猴推送的 MakerSuite 稀疏数组文本块实时解码为标准 Gemini SSE（data: {...}\n\n）
+    let tool_name_rev = encoded.tool_name_rev;
+    let model_name = upstream_model.to_string();
+    let trace_clone = trace.cloned();
+    let gemini_sse_stream = async_stream::stream! {
+        let mut scanner = crate::aistudio_wire::SparseFrameScanner::new();
+        let mut primary_gen_id: Option<String> = None;
+        let mut raw_stream = gen_resp.stream;
+        let mut tapped = Vec::new();
+
+        while let Some(item) = raw_stream.next().await {
+            let chunk = match item {
+                Ok(c) => c,
+                Err(e) => {
+                    yield Err::<Bytes, String>(e);
+                    break;
+                }
+            };
+            if trace_clone.is_some() {
+                tapped.extend_from_slice(chunk.as_bytes());
+            }
+            let items = match scanner.push(&chunk) {
+                Ok(v) => v,
+                Err(e) => {
+                    yield Err::<Bytes, String>(e.to_string());
+                    break;
+                }
+            };
+            for wire_item in items {
+                match wire_item {
+                    crate::aistudio_wire::WireStreamItem::Frame(frame) => {
+                        match crate::aistudio_wire::decode_frame_to_gemini_chunk(
+                            &frame,
+                            &tool_name_rev,
+                            &model_name,
+                            &mut primary_gen_id,
+                        ) {
+                            Ok(Some(gemini_chunk)) => {
+                                if let Ok(line) = serde_json::to_string(&gemini_chunk) {
+                                    yield Ok(Bytes::from(format!("data: {line}\n\n")));
+                                }
+                            }
+                            Ok(None) => {}
+                            Err(e) => {
+                                yield Err::<Bytes, String>(e.to_string());
+                                break;
+                            }
+                        }
+                    }
+                    crate::aistudio_wire::WireStreamItem::TrailerError(err_val) => {
+                        if let Some((code, msg)) = crate::aistudio_wire::extract_grpc_status(&err_val) {
+                            let http_code = crate::aistudio_wire::grpc_to_http_status(code);
+                            let err_chunk = json!({ "error": { "code": http_code, "message": msg } });
+                            if let Ok(line) = serde_json::to_string(&err_chunk) {
+                                yield Ok(Bytes::from(format!("data: {line}\n\n")));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let (Some(t), Some(r)) = (&trace_clone, round) {
+            t.upstream_response_body(r, &tapped);
+        }
+    };
+
+    if want_stream {
+        gw.log(&format!("{tag} 200 {ms}ms"));
+        let body = Body::from_stream(convert::gemini_sse_to_anthropic_sse_with_options(
+            gemini_sse_stream,
+            Some(Duration::from_secs(8)),
+            web_search_name,
+        ));
+        return Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "text/event-stream; charset=utf-8")
+            .header(header::CACHE_CONTROL, "no-cache")
+            .body(body)
+            .unwrap();
+    }
+
+    // 非流式：聚合所有 Gemini SSE 帧再转为单个 Anthropic JSON
+    let mut sse_bytes = Vec::new();
+    let mut pinned = Box::pin(gemini_sse_stream);
+    while let Some(item) = pinned.next().await {
+        match item {
+            Ok(b) => sse_bytes.extend_from_slice(&b),
+            Err(e) => {
+                gw.log(&format!("{tag} 502 {}ms 读取 AI Studio 流失败：{e}", start.elapsed().as_millis()));
+                return api_error(StatusCode::BAD_GATEWAY, "api_error", format!("读取 AI Studio 响应失败：{e}"));
+            }
+        }
+    }
+    match convert::collect_gemini_sse_to_anthropic_with_web_search(&sse_bytes, web_search_name.as_deref()) {
+        Ok(anthropic) => {
+            gw.log(&format!("{tag} 200 {}ms", start.elapsed().as_millis()));
+            (StatusCode::OK, Json(anthropic)).into_response()
+        }
+        Err(e) => {
+            gw.log(&format!("{tag} 502 {}ms 聚合响应失败：{e}", start.elapsed().as_millis()));
+            api_error(StatusCode::BAD_GATEWAY, "api_error", format!("clade 网关转换 AI Studio 响应失败：{e}"))
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

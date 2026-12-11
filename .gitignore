@@ -31,4 +31,3 @@ docs/
 
 # Go sidecar 构建产物
 src-tauri/resources/agy-proxy.exe*
-src-tauri/resources/aistudio2api.exe*

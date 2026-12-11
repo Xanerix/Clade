@@ -1,33 +1,50 @@
-//! AI Studio 网页账户卡：凭据存 Windows 凭据管理器，生成请求交给 AIStudio2API 的 CLI sidecar。
+//! AI Studio 网页账户卡：通过本机油猴桥接（Tampermonkey / Violentmonkey）在真实浏览器会话内执行
+//! Google AI Studio Playground 请求与官方 WAA proof 计算，零第三方二进制、零进程注入。
 //!
-//! 这里只负责账户导入、模型目录、sidecar 生命周期和凭据写回；WAA proof、MakerSuite 编码、
-//! 流式解码与 Anthropic 适配都在 sidecar 里完成。协议是未公开的，sidecar 升级后可能失效。
+//! 跨进程架构：
+//! - 固定本机端口 `127.0.0.1:47821`（可用 `CLADE_AISTUDIO_BRIDGE_PORT` 覆盖）运行自选举 Bridge 服务；
+//! - GUI 启动时拉起 Bridge；若 GUI 未运行，首个 `clade.exe` 网关进程自动绑定端口成为 Host，
+//!   其余 `clade.exe` 进程检测健康后经本机 HTTP 复用同一个 Bridge，多个终端共享同一组浏览器标签页；
+//! - 油猴脚本通过 `GM_xmlhttpRequest`（穿透页面 CSP）长轮询领取任务，在真实页面中调用官方 WAA
+//!   与 `XMLHttpRequest` 流式回传，不再保存或搬运任何 Google Cookie。
 
-use std::collections::VecDeque;
-use std::io::{BufRead, BufReader};
-use std::net::TcpListener;
-use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::collections::{HashMap, VecDeque};
+use std::net::SocketAddr;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, Context, Result};
+use axum::body::Body;
+use axum::extract::{Path as AxumPath, Query, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use bytes::Bytes;
+use futures::{Stream, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use tokio::sync::{mpsc, Notify};
 
-use crate::{core, gateway};
+use crate::aistudio_wire::{self, EncodedGenerateRequest};
+use crate::core;
 
-/// 卡的凭据：整份 Playwright storage state 原样保存，sidecar 运行时会更新它。
-#[derive(Serialize, Deserialize, Clone, Default)]
+pub const DEFAULT_BRIDGE_PORT: u16 = 47821;
+const USERSCRIPT_TEMPLATE: &str = include_str!("../resources/clade-aistudio-bridge.user.js");
+const CLIENT_STALE_SECS: u64 = 45;
+const POLL_WAIT_SECS: u64 = 15;
+const POLL_WAIT_UNREADY_SECS: u64 = 2;
+
+// ---------- 凭据（只保存绑定的账号信息，不存 Cookie） ----------
+
+/// AI Studio 卡的绑定凭据（兼容旧版含 `storageState` 的 JSON，多余字段自动忽略）。
+#[derive(Serialize, Deserialize, Clone, Default, Debug)]
 #[serde(rename_all = "camelCase", default)]
 pub struct AiStudioCreds {
     pub email: String,
-    pub locale: String,
-    pub timezone: String,
     pub auth_user: u8,
-    /// `storage-state.json` 的 JSON 文本
-    pub storage_state: String,
-    /// Free / Pro / Ultra / Plus，来自 sidecar 的账户目录
+    /// Free / Pro / Ultra / Plus
     pub tier: String,
 }
 
@@ -35,12 +52,23 @@ pub fn load_creds(card_id: &str) -> Result<Option<AiStudioCreds>> {
     crate::oauth::load_creds_json(card_id)
 }
 
-fn save_creds(card_id: &str, creds: &AiStudioCreds) -> Result<()> {
+pub fn save_creds(card_id: &str, creds: &AiStudioCreds) -> Result<()> {
     crate::oauth::save_creds_json(card_id, creds)
 }
 
 pub fn logout(card_id: &str) -> Result<()> {
     crate::oauth::delete_creds(card_id)
+}
+
+pub fn bind_account(card_id: &str, email: &str, auth_user: u8, tier: &str) -> Result<AiStudioCreds> {
+    let email = email.trim().to_string();
+    let creds = AiStudioCreds {
+        email,
+        auth_user: auth_user.min(9),
+        tier: tier.trim().to_string(),
+    };
+    save_creds(card_id, &creds)?;
+    Ok(creds)
 }
 
 pub fn auth_status(card_id: &str) -> Result<core::AuthStatus> {
@@ -55,1170 +83,1004 @@ pub fn auth_status(card_id: &str) -> Result<core::AuthStatus> {
     })
 }
 
-/// 一次 Cookie 扫描识别出的 Google 账号。
-#[derive(Serialize, Debug)]
+// ---------- Bridge 配置与油猴脚本渲染 ----------
+
+pub fn bridge_port() -> u16 {
+    std::env::var("CLADE_AISTUDIO_BRIDGE_PORT")
+        .ok()
+        .and_then(|s| s.trim().parse::<u16>().ok())
+        .filter(|&p| p > 0)
+        .unwrap_or(DEFAULT_BRIDGE_PORT)
+}
+
+/// 读取或首次生成本机 Bridge 共享令牌（存 Windows 凭据管理器，支持环境变量覆盖供测试使用）。
+pub fn bridge_token() -> Result<String> {
+    if let Ok(env_tok) = std::env::var("CLADE_AISTUDIO_BRIDGE_TOKEN") {
+        let trimmed = env_tok.trim();
+        if !trimmed.is_empty() {
+            return Ok(trimmed.to_string());
+        }
+    }
+    static CACHED: OnceLock<String> = OnceLock::new();
+    if let Some(tok) = CACHED.get() {
+        return Ok(tok.clone());
+    }
+    let entry = keyring::Entry::new("clade", "aistudio:bridge_token")?;
+    let tok = match entry.get_password() {
+        Ok(existing) if !existing.trim().is_empty() => existing.trim().to_string(),
+        _ => {
+            let fresh = format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple());
+            entry.set_password(&fresh).context("保存 AI Studio Bridge 令牌到凭据管理器失败")?;
+            fresh
+        }
+    };
+    let _ = CACHED.set(tok.clone());
+    Ok(tok)
+}
+
+/// 渲染可直接粘贴进油猴（Tampermonkey / Violentmonkey）的完整脚本。
+pub fn render_userscript() -> Result<String> {
+    let port = bridge_port();
+    let token = bridge_token()?;
+    Ok(USERSCRIPT_TEMPLATE
+        .replace("{{PORT}}", &port.to_string())
+        .replace("{{TOKEN}}", &token))
+}
+
+// ---------- Bridge 数据结构 ----------
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
-pub struct CookieChoice {
+pub struct BridgeClientInfo {
+    pub client_id: String,
+    #[serde(default)]
     pub email: String,
+    #[serde(default)]
     pub auth_user: u8,
-    pub benefit_tier: String,
-    pub restricted: String,
-    pub device_bound: bool,
+    #[serde(default)]
+    pub tier: String,
+    #[serde(default)]
+    pub has_api_key: bool,
+    #[serde(default)]
+    pub has_waa: bool,
+    #[serde(default)]
+    pub ready: bool,
+    #[serde(default)]
+    pub page_url: String,
+    #[serde(default)]
+    pub last_seen_ms: u64,
 }
 
-/// 只跑管理接口的临时 sidecar：不启动生成服务，用来扫描 Cookie、列 Chrome Profile 或导入 Chrome 账户。
-struct AdminSidecar {
-    child: Child,
-    port: u16,
-    key: String,
-    temp: PathBuf,
-    auth: PathBuf,
-}
-
-impl AdminSidecar {
-    fn start(global: &core::Global) -> Result<Self> {
-        let exe = find_sidecar().context("找不到 aistudio2api.exe，先运行 bun run build:aistudio-sidecar")?;
-        let temp = temp_dir("admin");
-        let auth = temp.join("auth");
-        std::fs::create_dir_all(&auth)?;
-        let port = free_port()?;
-        let preview = free_port()?;
-        let key = uuid::Uuid::new_v4().simple().to_string();
-        let mut cmd = Command::new(&exe);
-        cmd.current_dir(&temp)
-            .arg("-open-ui=false")
-            .env("LISTEN_ADDR", format!("127.0.0.1:{port}"))
-            .env("PREVIEW_LISTEN_ADDR", format!("127.0.0.1:{preview}"))
-            .env("AISTUDIO_AUTH_STATES", &auth)
-            .env("PROXY_API_KEY", &key)
-            .env("AUTO_START", "false")
-            .env("LOG_FILE", "false")
-            .env("WAA_BACKEND", "spidermonkey")
-            .env("HIDE_DOCK_ICON", "true")
-            .env("ADMIN_AUTH_ENABLED", "false")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        apply_proxy_env(&mut cmd, global, false);
-        hide_window(&mut cmd);
-        let child = cmd.spawn().with_context(|| format!("启动 {} 失败", exe.display()))?;
-        let sidecar = Self { child, port, key, temp, auth };
-        sidecar.wait_health()?;
-        Ok(sidecar)
-    }
-
-    fn wait_health(&self) -> Result<()> {
-        let client = local_client()?;
-        let started = Instant::now();
-        while started.elapsed() < Duration::from_secs(20) {
-            if let Ok(resp) = client.get(format!("http://127.0.0.1:{}/health", self.port)).send()
-                && resp.status().is_success()
-            {
-                return Ok(());
-            }
-            std::thread::sleep(Duration::from_millis(200));
-        }
-        bail!("sidecar 管理服务没有就绪")
-    }
-
-    fn request(&self, method: reqwest::Method, path: &str, body: Option<Value>) -> Result<Value> {
-        let client = local_client()?;
-        let mut req = client
-            .request(method, format!("http://127.0.0.1:{}{path}", self.port))
-            .header("Authorization", format!("Bearer {}", self.key))
-            .timeout(Duration::from_secs(240));
-        if let Some(body) = body {
-            req = req.json(&body);
-        }
-        let resp = req.send().with_context(|| format!("连接 sidecar {path} 失败"))?;
-        let status = resp.status();
-        let text = resp.text().unwrap_or_default();
-        if !status.is_success() {
-            bail!("sidecar {path} 返回 HTTP {}：{}", status.as_u16(), tail(&text, 800));
-        }
-        if text.trim().is_empty() {
-            return Ok(Value::Null);
-        }
-        serde_json::from_str(&text).with_context(|| format!("解析 sidecar {path} 响应失败"))
-    }
-
-    fn get(&self, path: &str) -> Result<Value> {
-        self.request(reqwest::Method::GET, path, None)
-    }
-
-    fn post(&self, path: &str, body: Value) -> Result<Value> {
-        self.request(reqwest::Method::POST, path, Some(body))
-    }
-
-    fn auth_dir(&self) -> &Path {
-        &self.auth
-    }
-}
-
-impl Drop for AdminSidecar {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        let _ = std::fs::remove_dir_all(&self.temp);
-    }
-}
-
-fn discover_proxy(global: &core::Global) -> String {
-    match core::resolve_proxy(global) {
-        gateway::Proxy::Set { http, .. } => http,
-        _ => String::new(),
-    }
-}
-
-/// 用 sidecar 的 discover 接口列出 Cookie 里同时登录的 Google 账号；不改任何账户。
-pub fn discover_cookies(source: &str, global: &core::Global) -> Result<Vec<CookieChoice>> {
-    let raw = if Path::new(source).is_file() {
-        std::fs::read_to_string(source).with_context(|| format!("读取 Cookie 文件 {source} 失败"))?
-    } else {
-        source.to_string()
-    };
-    let cookies = normalize_cookie_input(&raw);
-    if cookies.trim().is_empty() {
-        bail!("Cookie 内容为空");
-    }
-    let sidecar = AdminSidecar::start(global)?;
-    let v = sidecar.post(
-        "/api/accounts/import/cookies/discover",
-        json!({"cookies": cookies, "proxy": discover_proxy(global)}),
-    )?;
-    let mut out = Vec::new();
-    for item in v.get("accounts").and_then(Value::as_array).cloned().unwrap_or_default() {
-        let email = item.get("email").and_then(Value::as_str).unwrap_or_default().trim().to_string();
-        if email.is_empty() {
-            continue;
-        }
-        out.push(CookieChoice {
-            email,
-            auth_user: item.get("auth_user").and_then(Value::as_u64).unwrap_or(0).min(9) as u8,
-            benefit_tier: item.get("benefit_tier").and_then(Value::as_str).unwrap_or_default().to_string(),
-            restricted: item.get("restricted").and_then(Value::as_str).unwrap_or_default().to_string(),
-            device_bound: item.get("device_bound").and_then(Value::as_bool).unwrap_or(false),
-        });
-    }
-    Ok(out)
-}
-
-/// 本机 Chrome Profile 中已登录的 Google 账户。
-#[derive(Serialize, Debug)]
+#[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
-pub struct ChromeProfile {
-    pub id: String,
-    pub profile: String,
-    pub display_name: String,
-    pub email: String,
-    pub imported: bool,
-    pub benefit_tier: String,
-    pub restricted: String,
+pub struct BridgeStatus {
+    pub running: bool,
+    pub port: u16,
+    pub clients: Vec<BridgeClientInfo>,
 }
 
-pub fn chrome_profiles(global: &core::Global) -> Result<Vec<ChromeProfile>> {
-    let sidecar = AdminSidecar::start(global)?;
-    let v = sidecar.get("/api/accounts/import/chrome")?;
-    let mut out = Vec::new();
-    for item in v.get("profiles").and_then(Value::as_array).cloned().unwrap_or_default() {
-        let id = item.get("id").and_then(Value::as_str).unwrap_or_default().to_string();
-        if id.is_empty() {
-            continue;
-        }
-        out.push(ChromeProfile {
-            id,
-            profile: item.get("profile").and_then(Value::as_str).unwrap_or_default().to_string(),
-            display_name: item.get("display_name").and_then(Value::as_str).unwrap_or_default().to_string(),
-            email: item.get("email").and_then(Value::as_str).unwrap_or_default().to_string(),
-            imported: item.get("imported").and_then(Value::as_bool).unwrap_or(false),
-            benefit_tier: item.get("benefit_tier").and_then(Value::as_str).unwrap_or_default().to_string(),
-            restricted: item.get("restricted").and_then(Value::as_str).unwrap_or_default().to_string(),
-        });
-    }
-    Ok(out)
-}
-
-/// 从本机 Chrome Profile 导入账户；保存的 storage state 带 OAuth 与 DBSC 材料，后续由 sidecar 自动续签。
-pub fn import_chrome(card_id: &str, profile_id: &str, email: &str, global: &core::Global) -> Result<AiStudioCreds> {
-    let sidecar = AdminSidecar::start(global)?;
-    let v = sidecar.post(
-        "/api/accounts/import/chrome",
-        json!({
-            "accounts": [{"id": profile_id, "email": email}],
-            "proxy": discover_proxy(global),
-            "locale": "",
-            "timezone": "",
-        }),
-    )?;
-    let task_id = v
-        .pointer("/task/id")
-        .and_then(Value::as_str)
-        .context("sidecar 没有返回 Chrome 导入任务")?
-        .to_string();
-    let deadline = Instant::now() + Duration::from_secs(240);
-    let mut label = email.to_string();
-    loop {
-        if Instant::now() >= deadline {
-            bail!("导入 Chrome 账户超时");
-        }
-        let tasks = sidecar.get("/api/accounts/tasks")?;
-        if let Some(task) = tasks
-            .get("tasks")
-            .and_then(Value::as_array)
-            .and_then(|items| items.iter().find(|t| t.get("id").and_then(Value::as_str) == Some(task_id.as_str())))
-            && let Some(item) = task.get("items").and_then(Value::as_array).and_then(|items| items.first())
-        {
-            if let Some(value) = item.get("label").and_then(Value::as_str).filter(|value| !value.is_empty()) {
-                label = value.to_string();
-            }
-            match item.get("state").and_then(Value::as_str).unwrap_or_default() {
-                "done" => break,
-                "failed" => bail!("导入 Chrome 账户失败：{}", item.get("error").and_then(Value::as_str).unwrap_or("未知错误")),
-                _ => {}
-            }
-        }
-        std::thread::sleep(Duration::from_millis(500));
-    }
-    let dir = find_account_dir(sidecar.auth_dir(), &label)?;
-    let account: AccountFile = std::fs::read_to_string(dir.join("account.json"))
-        .ok()
-        .and_then(|text| serde_json::from_str(&text).ok())
-        .unwrap_or(AccountFile { label: label.clone(), locale: String::new(), timezone: String::new(), auth_user: 0 });
-    let storage = std::fs::read_to_string(dir.join("storage-state.json"))
-        .with_context(|| format!("读取 {} 的 storage-state.json 失败", dir.display()))?;
-    let tier = sidecar
-        .get("/api/accounts")
-        .ok()
-        .and_then(|v| {
-            v.get("accounts").and_then(Value::as_array).and_then(|accounts| {
-                accounts
-                    .iter()
-                    .find(|a| a.get("id").and_then(Value::as_str).is_some_and(|id| id.eq_ignore_ascii_case(&label)))
-                    .and_then(|a| a.get("benefit_tier"))
-                    .and_then(Value::as_str)
-                    .map(String::from)
-            })
-        })
-        .unwrap_or_default();
-    let creds = AiStudioCreds {
-        email: if account.label.trim().is_empty() { label } else { account.label },
-        locale: account.locale,
-        timezone: account.timezone,
-        auth_user: account.auth_user,
-        storage_state: storage,
-        tier,
-    };
-    save_creds(card_id, &creds)?;
-    Ok(creds)
-}
-
-fn find_account_dir(auth: &Path, preferred: &str) -> Result<PathBuf> {
-    let direct = auth.join(preferred);
-    if direct.join("storage-state.json").is_file() {
-        return Ok(direct);
-    }
-    let mut found = Vec::new();
-    for entry in std::fs::read_dir(auth).with_context(|| format!("读取 {} 失败", auth.display()))? {
-        let entry = entry?;
-        let dir = entry.path();
-        if dir.is_dir() && dir.join("storage-state.json").is_file() {
-            found.push(dir);
-        }
-    }
-    match found.len() {
-        1 => Ok(found.remove(0)),
-        0 => bail!("Chrome 导入没有写出账户目录"),
-        _ => bail!("Chrome 导入了多个账户，但没有找到 {preferred}"),
-    }
-}
-
-#[derive(Deserialize)]
-struct AccountFile {
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+struct RegisterPayload {
+    client_id: String,
     #[serde(default)]
-    label: String,
+    email: String,
     #[serde(default)]
-    locale: String,
+    auth_user: u8,
     #[serde(default)]
-    timezone: String,
+    tier: String,
+    #[serde(default)]
+    has_api_key: bool,
+    #[serde(default)]
+    has_waa: bool,
+    #[serde(default)]
+    ready: bool,
+    #[serde(default)]
+    page_url: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+struct BridgeTask {
+    task_id: String,
+    kind: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    body_prefix: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    body_suffix: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    prompt: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    digest: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    g1_tier_header: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+struct TaskEvent {
+    #[serde(default)]
+    seq: u64,
+    kind: String,
+    #[serde(default)]
+    status: u16,
+    #[serde(default)]
+    text: String,
+    #[serde(default)]
+    error: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+struct RpcListModelsReq {
+    #[serde(default)]
+    email: String,
     #[serde(default)]
     auth_user: u8,
 }
 
-/// 用 sidecar 的 `setup` 解析 Cookie、识别邮箱、校验访问，再把账户目录读成凭据。
-pub fn import_cookies(card_id: &str, source: &str, email: Option<&str>, auth_user: u8, global: &core::Global) -> Result<AiStudioCreds> {
-    let raw = if Path::new(source).is_file() {
-        std::fs::read_to_string(source).with_context(|| format!("读取 Cookie 文件 {source} 失败"))?
-    } else {
-        source.to_string()
-    };
-    let raw = normalize_cookie_input(&raw);
-    if raw.trim().is_empty() {
-        bail!("Cookie 内容为空");
-    }
-    let exe = find_sidecar().context("找不到 aistudio2api.exe，先运行 bun run build:aistudio-sidecar")?;
-    let temp = temp_dir("import");
-    let auth = temp.join("auth");
-    std::fs::create_dir_all(&auth)?;
-    let file = temp.join("cookies.txt");
-    std::fs::write(&file, raw)?;
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+struct RpcListModelsResp {
+    status: u16,
+    models_raw: String,
+    tier_raw: String,
+    email: String,
+    auth_user: u8,
+}
 
-    let mut cmd = Command::new(&exe);
-    cmd.current_dir(&temp)
-        .env("AISTUDIO_AUTH_STATES", &auth)
-        .arg("setup")
-        .arg("--cookie-file")
-        .arg(&file);
-    if let Some(email) = email.map(str::trim).filter(|s| !s.is_empty()) {
-        cmd.arg("--email").arg(email);
-    }
-    cmd.arg("--authuser").arg(auth_user.min(9).to_string());
-    apply_proxy_env(&mut cmd, global, true);
-    hide_window(&mut cmd);
-    let out = cmd.output().with_context(|| format!("运行 {} setup 失败", exe.display()))?;
-    if !out.status.success() {
-        let text = String::from_utf8_lossy(&out.stderr);
-        let text: String = text.chars().rev().take(2000).collect::<String>().chars().rev().collect();
-        let _ = std::fs::remove_dir_all(&temp);
-        bail!("导入 Cookie 失败：{text}");
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+struct RpcGenerateReq {
+    #[serde(default)]
+    email: String,
+    #[serde(default)]
+    auth_user: u8,
+    url: String,
+    body_prefix: String,
+    body_suffix: String,
+    prompt: String,
+    digest: String,
+    #[serde(default)]
+    g1_tier_header: String,
+}
+
+// ---------- 本机 Bridge 服务端实现 ----------
+
+struct ClientSlot {
+    info: BridgeClientInfo,
+    last_seen: Instant,
+    queue: VecDeque<BridgeTask>,
+    notify: Arc<Notify>,
+}
+
+struct BridgeState {
+    token: String,
+    clients: Mutex<HashMap<String, ClientSlot>>,
+    tasks: Mutex<HashMap<String, mpsc::UnboundedSender<TaskEvent>>>,
+}
+
+impl BridgeState {
+    fn new(token: String) -> Arc<Self> {
+        Arc::new(Self {
+            token,
+            clients: Mutex::new(HashMap::new()),
+            tasks: Mutex::new(HashMap::new()),
+        })
     }
 
-    let mut accounts = read_account_dirs(&auth)?;
-    if accounts.len() != 1 {
-        let found: Vec<String> = accounts.iter().map(|(email, _)| email.clone()).collect();
-        let _ = std::fs::remove_dir_all(&temp);
-        if accounts.is_empty() {
-            bail!("sidecar 没有写出账户目录");
+    fn auth_ok(&self, headers: &HeaderMap) -> bool {
+        headers
+            .get("x-clade-token")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|t| t == self.token)
+    }
+
+    fn prune_stale(clients: &mut HashMap<String, ClientSlot>) {
+        let limit = Duration::from_secs(CLIENT_STALE_SECS);
+        clients.retain(|_, slot| slot.last_seen.elapsed() <= limit);
+    }
+
+    fn list_clients(&self) -> Vec<BridgeClientInfo> {
+        let mut map = self.clients.lock().unwrap();
+        Self::prune_stale(&mut map);
+        let mut list: Vec<BridgeClientInfo> = map.values().map(|s| s.info.clone()).collect();
+        list.sort_by(|a, b| b.ready.cmp(&a.ready).then_with(|| a.email.cmp(&b.email)));
+        list
+    }
+
+    /// 挑选匹配目标邮箱（或未指定邮箱时最就绪）的在线油猴客户端，并把任务入队。
+    fn enqueue_task(
+        &self,
+        target_email: &str,
+        target_auth_user: u8,
+        require_waa: bool,
+        task: BridgeTask,
+    ) -> Result<(String, mpsc::UnboundedReceiver<TaskEvent>), String> {
+        let mut map = self.clients.lock().unwrap();
+        Self::prune_stale(&mut map);
+        if map.is_empty() {
+            return Err("没有已连接的 AI Studio 浏览器标签页，请打开 https://aistudio.google.com 并确认油猴脚本已启用".into());
         }
-        bail!("Cookie 里有多个 Google 账户（{}），请在表单里填写要使用的邮箱", found.join("、"));
-    }
-    let (dir_email, dir) = accounts.remove(0);
-    let account: AccountFile = std::fs::read_dir(&dir)
-        .ok()
-        .into_iter()
-        .flatten()
-        .flatten()
-        .find(|e| e.file_name() == "account.json")
-        .and_then(|e| std::fs::read_to_string(e.path()).ok())
-        .and_then(|text| serde_json::from_str(&text).ok())
-        .unwrap_or(AccountFile { label: dir_email.clone(), locale: String::new(), timezone: String::new(), auth_user: 0 });
-    let storage = std::fs::read_to_string(dir.join("storage-state.json")).with_context(|| format!("读取 {} 的 storage-state.json 失败", dir.display()))?;
-    let creds = AiStudioCreds {
-        email: if account.label.trim().is_empty() { dir_email } else { account.label },
-        locale: account.locale,
-        timezone: account.timezone,
-        auth_user: account.auth_user,
-        storage_state: storage,
-        tier: String::new(),
-    };
-    save_creds(card_id, &creds)?;
-    let _ = std::fs::remove_dir_all(&temp);
-    Ok(creds)
-}
 
-/// 允许直接粘贴 DevTools 的「Copy as cURL」：从中取出 Cookie 请求头再交给 sidecar。
-fn normalize_cookie_input(raw: &str) -> String {
-    let text = raw.trim();
-    if !text.to_ascii_lowercase().starts_with("curl ") {
-        return text.to_string();
-    }
-    // DevTools 的「Copy as cURL (cmd)」用 ^" 转义引号；Cookie 值里不含引号，直接取到下一个 ^"。
-    if let Some(cookie) = cmd_curl_arg(text, "-b").or_else(|| cmd_curl_arg(text, "--cookie")) {
-        return format!("Cookie: {cookie}");
-    }
-    if let Some(cookie) = cmd_curl_header(text, "cookie") {
-        return format!("Cookie:{cookie}");
-    }
-    if let Some(cookie) = curl_header(text, "cookie") {
-        return format!("Cookie:{cookie}");
-    }
-    if let Some(cookie) = curl_arg(text, "-b").or_else(|| curl_arg(text, "--cookie")) {
-        return format!("Cookie: {cookie}");
-    }
-    text.to_string()
-}
+        let want_email = target_email.trim();
+        let chosen_id = if !want_email.is_empty() {
+            // 优先精确匹配邮箱（且如果存在同邮箱多标签页，优先 ready 且 auth_user 匹配的）
+            map.iter()
+                .filter(|(_, s)| s.info.email.eq_ignore_ascii_case(want_email))
+                .max_by_key(|(_, s)| (s.info.ready, s.info.auth_user == target_auth_user, s.info.has_api_key))
+                .map(|(id, _)| id.clone())
+                // 若页面 DOM 暂未识别出邮箱且只有一个标签页在线，允许回退到该唯一标签页
+                .or_else(|| {
+                    if map.len() == 1 && map.values().next().is_some_and(|s| s.info.email.is_empty()) {
+                        map.keys().next().cloned()
+                    } else {
+                        None
+                    }
+                })
+                .ok_or_else(|| {
+                    let online: Vec<String> = map
+                        .values()
+                        .map(|s| if s.info.email.is_empty() { "未识别邮箱".into() } else { s.info.email.clone() })
+                        .collect();
+                    format!(
+                        "未找到邮箱为 {want_email} 的在线 AI Studio 标签页（当前在线：{}）",
+                        online.join("、")
+                    )
+                })?
+        } else {
+            map.iter()
+                .max_by_key(|(_, s)| (s.info.ready, s.info.has_api_key))
+                .map(|(id, _)| id.clone())
+                .unwrap()
+        };
 
-fn cmd_curl_arg(text: &str, flag: &str) -> Option<String> {
-    let lower = text.to_ascii_lowercase();
-    let marker = format!("{flag} ");
-    let mut from = 0;
-    while let Some(pos) = lower[from..].find(&marker) {
-        let start = from + pos + marker.len();
-        let rest = text[start..].trim_start();
-        if let Some(rest) = rest.strip_prefix("^\"")
-            && let Some(end) = rest.find("^\"")
-            && rest[..end].contains('=')
-        {
-            return Some(rest[..end].to_string());
+        let slot = map.get_mut(&chosen_id).unwrap();
+        if require_waa && !slot.info.has_waa {
+            return Err("AI Studio 标签页尚未捕获 WAA 服务，请在浏览器聊天页刷新一次（Ctrl+R）后再试".into());
         }
-        from = start;
+
+        let (tx, rx) = mpsc::unbounded_channel();
+        let task_id = task.task_id.clone();
+        self.tasks.lock().unwrap().insert(task_id.clone(), tx);
+        slot.queue.push_back(task);
+        slot.notify.notify_one();
+        Ok((task_id, rx))
     }
-    None
+
+    fn remove_task(&self, task_id: &str) {
+        self.tasks.lock().unwrap().remove(task_id);
+    }
 }
 
-fn cmd_curl_header(text: &str, name: &str) -> Option<String> {
-    let lower = text.to_ascii_lowercase();
-    for marker in ["-h ^\"", "--header ^\""] {
-        let mut from = 0;
-        while let Some(pos) = lower[from..].find(marker) {
-            let start = from + pos + marker.len();
-            let rest = &text[start..];
-            let Some(end) = rest.find("^\"") else { break };
-            let header = &rest[..end];
-            if header.get(..name.len()).is_some_and(|prefix| prefix.eq_ignore_ascii_case(name))
-                && header.as_bytes().get(name.len()) == Some(&b':')
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn unauthorized() -> Response {
+    (StatusCode::UNAUTHORIZED, Json(json!({ "error": "invalid bridge token" }))).into_response()
+}
+
+async fn handle_health(State(st): State<Arc<BridgeState>>, headers: HeaderMap) -> Response {
+    if !st.auth_ok(&headers) {
+        return unauthorized();
+    }
+    Json(json!({ "ok": true, "clients": st.list_clients().len() })).into_response()
+}
+
+async fn handle_clients(State(st): State<Arc<BridgeState>>, headers: HeaderMap) -> Response {
+    if !st.auth_ok(&headers) {
+        return unauthorized();
+    }
+    Json(json!({ "clients": st.list_clients() })).into_response()
+}
+
+async fn handle_register(
+    State(st): State<Arc<BridgeState>>,
+    headers: HeaderMap,
+    Json(body): Json<RegisterPayload>,
+) -> Response {
+    if !st.auth_ok(&headers) {
+        return unauthorized();
+    }
+    if body.client_id.trim().is_empty() {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "missing clientId" }))).into_response();
+    }
+    let info = BridgeClientInfo {
+        client_id: body.client_id.clone(),
+        email: body.email.trim().to_string(),
+        auth_user: body.auth_user.min(9),
+        tier: body.tier.trim().to_string(),
+        has_api_key: body.has_api_key,
+        has_waa: body.has_waa,
+        ready: body.ready,
+        page_url: body.page_url,
+        last_seen_ms: now_ms(),
+    };
+    let mut map = st.clients.lock().unwrap();
+    BridgeState::prune_stale(&mut map);
+    match map.get_mut(&body.client_id) {
+        Some(slot) => {
+            slot.info = info;
+            slot.last_seen = Instant::now();
+        }
+        None => {
+            map.insert(
+                body.client_id,
+                ClientSlot {
+                    info,
+                    last_seen: Instant::now(),
+                    queue: VecDeque::new(),
+                    notify: Arc::new(Notify::new()),
+                },
+            );
+        }
+    }
+    Json(json!({ "ok": true })).into_response()
+}
+
+#[derive(Deserialize)]
+struct UnregisterPayload {
+    #[serde(rename = "clientId")]
+    client_id: String,
+}
+
+async fn handle_unregister(
+    State(st): State<Arc<BridgeState>>,
+    headers: HeaderMap,
+    Json(body): Json<UnregisterPayload>,
+) -> Response {
+    if !st.auth_ok(&headers) {
+        return unauthorized();
+    }
+    st.clients.lock().unwrap().remove(&body.client_id);
+    Json(json!({ "ok": true })).into_response()
+}
+
+#[derive(Deserialize)]
+struct PollQuery {
+    client_id: String,
+}
+
+async fn handle_poll(
+    State(st): State<Arc<BridgeState>>,
+    headers: HeaderMap,
+    Query(q): Query<PollQuery>,
+) -> Response {
+    if !st.auth_ok(&headers) {
+        return unauthorized();
+    }
+    let (notify, wait_secs) = {
+        let mut map = st.clients.lock().unwrap();
+        let Some(slot) = map.get_mut(&q.client_id) else {
+            return StatusCode::NO_CONTENT.into_response();
+        };
+        slot.last_seen = Instant::now();
+        slot.info.last_seen_ms = now_ms();
+        if let Some(task) = slot.queue.pop_front() {
+            return Json(task).into_response();
+        }
+        let secs = if slot.info.ready && !slot.info.email.is_empty() {
+            POLL_WAIT_SECS
+        } else {
+            POLL_WAIT_UNREADY_SECS
+        };
+        (slot.notify.clone(), secs)
+    };
+
+    let _ = tokio::time::timeout(Duration::from_secs(wait_secs), notify.notified()).await;
+
+    let mut map = st.clients.lock().unwrap();
+    if let Some(slot) = map.get_mut(&q.client_id) {
+        slot.last_seen = Instant::now();
+        slot.info.last_seen_ms = now_ms();
+        if let Some(task) = slot.queue.pop_front() {
+            return Json(task).into_response();
+        }
+    }
+    StatusCode::NO_CONTENT.into_response()
+}
+
+async fn handle_task_event(
+    State(st): State<Arc<BridgeState>>,
+    headers: HeaderMap,
+    AxumPath(task_id): AxumPath<String>,
+    Json(event): Json<TaskEvent>,
+) -> Response {
+    if !st.auth_ok(&headers) {
+        return unauthorized();
+    }
+    let is_final = event.kind == "done" || event.kind == "error";
+    let cancel = {
+        let mut tasks = st.tasks.lock().unwrap();
+        match tasks.get(&task_id) {
+            Some(tx) => {
+                let closed = tx.send(event).is_err();
+                if is_final || closed {
+                    tasks.remove(&task_id);
+                }
+                closed
+            }
+            None => true,
+        }
+    };
+    Json(json!({ "ok": true, "cancel": cancel })).into_response()
+}
+
+async fn handle_rpc_list_models(
+    State(st): State<Arc<BridgeState>>,
+    headers: HeaderMap,
+    Json(req): Json<RpcListModelsReq>,
+) -> Response {
+    if !st.auth_ok(&headers) {
+        return unauthorized();
+    }
+    let task_id = format!("lm-{}", uuid::Uuid::new_v4().simple());
+    let task = BridgeTask {
+        task_id: task_id.clone(),
+        kind: "list_models".into(),
+        url: None,
+        body_prefix: None,
+        body_suffix: None,
+        prompt: None,
+        digest: None,
+        g1_tier_header: None,
+    };
+    let (_, mut rx) = match st.enqueue_task(&req.email, req.auth_user, false, task) {
+        Ok(pair) => pair,
+        Err(msg) => return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({ "error": msg }))).into_response(),
+    };
+
+    let waited = tokio::time::timeout(Duration::from_secs(45), async {
+        while let Some(ev) = rx.recv().await {
+            if ev.kind == "error" {
+                return Err(ev.error);
+            }
+            if ev.kind == "done" {
+                return Ok((ev.status, ev.text));
+            }
+        }
+        Err("浏览器油猴未返回模型列表结果".into())
+    })
+    .await;
+
+    st.remove_task(&task_id);
+
+    match waited {
+        Ok(Ok((status, text))) => {
+            let parsed: Value = serde_json::from_str(&text).unwrap_or_default();
+            let resp = RpcListModelsResp {
+                status,
+                models_raw: parsed.get("modelsRaw").and_then(Value::as_str).unwrap_or_default().to_string(),
+                tier_raw: parsed.get("tierRaw").and_then(Value::as_str).unwrap_or_default().to_string(),
+                email: parsed.get("email").and_then(Value::as_str).unwrap_or_default().to_string(),
+                auth_user: parsed.get("authUser").and_then(Value::as_u64).unwrap_or(0).min(9) as u8,
+            };
+            Json(resp).into_response()
+        }
+        Ok(Err(e)) => (StatusCode::BAD_GATEWAY, Json(json!({ "error": e }))).into_response(),
+        Err(_) => (StatusCode::GATEWAY_TIMEOUT, Json(json!({ "error": "等待浏览器油猴拉取模型超时（45 秒）" }))).into_response(),
+    }
+}
+
+async fn handle_rpc_generate(
+    State(st): State<Arc<BridgeState>>,
+    headers: HeaderMap,
+    Json(req): Json<RpcGenerateReq>,
+) -> Response {
+    if !st.auth_ok(&headers) {
+        return unauthorized();
+    }
+    let task_id = format!("gen-{}", uuid::Uuid::new_v4().simple());
+    let task = BridgeTask {
+        task_id: task_id.clone(),
+        kind: "generate".into(),
+        url: Some(req.url),
+        body_prefix: Some(req.body_prefix),
+        body_suffix: Some(req.body_suffix),
+        prompt: Some(req.prompt),
+        digest: Some(req.digest),
+        g1_tier_header: if req.g1_tier_header.is_empty() { None } else { Some(req.g1_tier_header) },
+    };
+    let (_, mut rx) = match st.enqueue_task(&req.email, req.auth_user, true, task) {
+        Ok(pair) => pair,
+        Err(msg) => return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({ "error": msg }))).into_response(),
+    };
+
+    let st_cleanup = st.clone();
+    let tid_cleanup = task_id.clone();
+    let stream = async_stream::stream! {
+        struct DropGuard { st: Arc<BridgeState>, tid: String }
+        impl Drop for DropGuard {
+            fn drop(&mut self) {
+                self.st.remove_task(&self.tid);
+            }
+        }
+        let _guard = DropGuard { st: st_cleanup, tid: tid_cleanup };
+
+        while let Some(ev) = rx.recv().await {
+            let is_end = ev.kind == "done" || ev.kind == "error";
+            if let Ok(mut line) = serde_json::to_string(&ev) {
+                line.push('\n');
+                yield Ok::<Bytes, std::io::Error>(Bytes::from(line));
+            }
+            if is_end {
+                break;
+            }
+        }
+    };
+
+    Response::builder()
+        .status(StatusCode::OK)
+        .header("content-type", "application/x-ndjson")
+        .header("cache-control", "no-cache")
+        .body(Body::from_stream(stream))
+        .unwrap()
+}
+
+async fn handle_cors_preflight() -> Response {
+    Response::builder()
+        .status(StatusCode::NO_CONTENT)
+        .header("access-control-allow-origin", "*")
+        .header("access-control-allow-methods", "GET, POST, OPTIONS")
+        .header("access-control-allow-headers", "X-Clade-Token, Content-Type")
+        .header("access-control-allow-private-network", "true")
+        .body(Body::empty())
+        .unwrap()
+}
+
+async fn add_cors_headers(
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    if req.method() == axum::http::Method::OPTIONS {
+        return handle_cors_preflight().await;
+    }
+    let mut resp = next.run(req).await;
+    let headers = resp.headers_mut();
+    headers.insert("access-control-allow-origin", axum::http::HeaderValue::from_static("*"));
+    headers.insert("access-control-allow-private-network", axum::http::HeaderValue::from_static("true"));
+    resp
+}
+
+fn build_bridge_router(state: Arc<BridgeState>) -> Router {
+    Router::new()
+        .route("/bridge/health", get(handle_health))
+        .route("/bridge/clients", get(handle_clients))
+        .route("/bridge/register", post(handle_register))
+        .route("/bridge/unregister", post(handle_unregister))
+        .route("/bridge/poll", get(handle_poll))
+        .route("/bridge/task/{task_id}/event", post(handle_task_event))
+        .route("/bridge/rpc/list_models", post(handle_rpc_list_models))
+        .route("/bridge/rpc/generate", post(handle_rpc_generate))
+        .layer(axum::extract::DefaultBodyLimit::max(64 * 1024 * 1024))
+        .layer(axum::middleware::from_fn(add_cors_headers))
+        .with_state(state)
+}
+
+// ---------- 自选举启动（本进程 Host 或复用已运行 Host） ----------
+
+static BRIDGE_START_LOCK: Mutex<()> = Mutex::new(());
+
+fn local_blocking_client() -> Result<reqwest::blocking::Client> {
+    Ok(reqwest::blocking::Client::builder()
+        .no_proxy()
+        .connect_timeout(Duration::from_secs(2))
+        .build()?)
+}
+
+fn local_async_client() -> Result<reqwest::Client> {
+    Ok(reqwest::Client::builder()
+        .no_proxy()
+        .connect_timeout(Duration::from_secs(2))
+        .build()?)
+}
+
+fn probe_bridge_health(port: u16, token: &str) -> bool {
+    let Ok(client) = local_blocking_client() else { return false };
+    client
+        .get(format!("http://127.0.0.1:{port}/bridge/health"))
+        .header("X-Clade-Token", token)
+        .timeout(Duration::from_secs(2))
+        .send()
+        .is_ok_and(|r| r.status().is_success())
+}
+
+/// 在后台线程中拉起 Bridge Host（GUI 启动时调用，忽略端口已被其他 clade 进程占用的情况）。
+pub fn start_bridge_background() {
+    let _ = ensure_bridge_running();
+}
+
+/// 确保 `127.0.0.1:<port>` 上有健康的 clade AI Studio Bridge（若已有其他 clade 进程在运行则直接复用）。
+pub fn ensure_bridge_running() -> Result<()> {
+    let _guard = BRIDGE_START_LOCK.lock().unwrap();
+    let port = bridge_port();
+    let token = bridge_token()?;
+    if probe_bridge_health(port, &token) {
+        return Ok(());
+    }
+
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let std_listener = match std::net::TcpListener::bind(addr) {
+        Ok(l) => l,
+        Err(e) => {
+            // 并发竞态下可能刚被另一个 clade 进程绑上，再探测一次
+            if probe_bridge_health(port, &token) {
+                return Ok(());
+            }
+            bail!("AI Studio Bridge 端口 127.0.0.1:{port} 已被其他程序占用：{e}");
+        }
+    };
+    std_listener.set_nonblocking(true)?;
+
+    let state = BridgeState::new(token);
+    std::thread::Builder::new()
+        .name("clade-aistudio-bridge".into())
+        .spawn(move || {
+            let rt = match tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
             {
-                return Some(header[name.len() + 1..].trim().to_string());
-            }
-            from = start;
+                Ok(rt) => rt,
+                Err(_) => return,
+            };
+            rt.block_on(async move {
+                let Ok(listener) = tokio::net::TcpListener::from_std(std_listener) else { return };
+                let app = build_bridge_router(state);
+                let _ = axum::serve(listener, app).await;
+            });
+        })
+        .context("启动 AI Studio Bridge 后台线程失败")?;
+
+    // 等待端口就绪
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        if probe_bridge_health(port, &bridge_token()?) {
+            return Ok(());
         }
+        std::thread::sleep(Duration::from_millis(50));
     }
-    None
+    Ok(())
 }
 
-fn curl_header(text: &str, name: &str) -> Option<String> {
-    let lower = text.to_ascii_lowercase();
-    for marker in ["-h ", "--header "] {
-        let mut from = 0;
-        while let Some(pos) = lower[from..].find(marker) {
-            let start = from + pos + marker.len();
-            let (value, consumed) = quoted(text[start..].trim_start())?;
-            if value.get(..name.len()).is_some_and(|prefix| prefix.eq_ignore_ascii_case(name))
-                && value.as_bytes().get(name.len()) == Some(&b':')
-            {
-                return Some(value[name.len() + 1..].trim().to_string());
-            }
-            from = start + consumed;
-        }
+// ---------- GUI / 同步调用接口 ----------
+
+pub fn bridge_status() -> Result<BridgeStatus> {
+    let port = bridge_port();
+    ensure_bridge_running()?;
+    let token = bridge_token()?;
+    let client = local_blocking_client()?;
+    let resp = client
+        .get(format!("http://127.0.0.1:{port}/bridge/clients"))
+        .header("X-Clade-Token", &token)
+        .timeout(Duration::from_secs(5))
+        .send()
+        .context("查询 AI Studio Bridge 状态失败")?;
+    if !resp.status().is_success() {
+        bail!("查询 AI Studio Bridge 返回 HTTP {}", resp.status().as_u16());
     }
-    None
+    let v: Value = resp.json().context("解析 AI Studio Bridge 客户端列表失败")?;
+    let clients: Vec<BridgeClientInfo> = v
+        .get("clients")
+        .and_then(|c| serde_json::from_value(c.clone()).ok())
+        .unwrap_or_default();
+    Ok(BridgeStatus { running: true, port, clients })
 }
 
-fn curl_arg(text: &str, flag: &str) -> Option<String> {
-    let lower = text.to_ascii_lowercase();
-    let marker = format!("{flag} ");
-    let mut from = 0;
-    while let Some(pos) = lower[from..].find(&marker) {
-        let start = from + pos + marker.len();
-        let (value, consumed) = quoted(text[start..].trim_start())?;
-        if value.contains('=') {
-            return Some(value.to_string());
-        }
-        from = start + consumed;
+/// 通过在线油猴标签页拉取 Playground 聊天模型列表，并顺带更新卡绑定的邮箱与套餐。
+pub fn fetch_models(card_id: &str) -> Result<Vec<core::CardModel>> {
+    ensure_bridge_running()?;
+    let port = bridge_port();
+    let token = bridge_token()?;
+    let mut creds = load_creds(card_id)?.unwrap_or_default();
+
+    let client = local_blocking_client()?;
+    let resp = client
+        .post(format!("http://127.0.0.1:{port}/bridge/rpc/list_models"))
+        .header("X-Clade-Token", &token)
+        .json(&RpcListModelsReq {
+            email: creds.email.clone(),
+            auth_user: creds.auth_user,
+        })
+        .timeout(Duration::from_secs(55))
+        .send()
+        .context("连接本机 AI Studio Bridge 失败")?;
+
+    let status = resp.status();
+    let text = resp.text().unwrap_or_default();
+    if !status.is_success() {
+        let msg = serde_json::from_str::<Value>(&text)
+            .ok()
+            .and_then(|v| v.get("error").and_then(Value::as_str).map(String::from))
+            .unwrap_or_else(|| format!("HTTP {}：{text}", status.as_u16()));
+        bail!("{msg}");
     }
-    None
+
+    let data: RpcListModelsResp = serde_json::from_str(&text).context("解析 Bridge ListModels 响应失败")?;
+    if data.status != 200 {
+        let (_, err_msg) = aistudio_wire::decode_rpc_error(data.models_raw.as_bytes());
+        bail!("AI Studio ListModels 返回 HTTP {}：{err_msg}", data.status);
+    }
+
+    let (tier_code, tier_name) = aistudio_wire::parse_benefit_tier(&data.tier_raw);
+    if !data.email.trim().is_empty() && creds.email.trim().is_empty() {
+        creds.email = data.email.trim().to_string();
+    }
+    creds.auth_user = data.auth_user;
+    if !data.tier_raw.trim().is_empty() {
+        creds.tier = tier_name;
+    }
+    if !creds.email.trim().is_empty() {
+        let _ = save_creds(card_id, &creds);
+    }
+
+    aistudio_wire::parse_list_models(&data.models_raw, tier_code)
 }
 
-fn quoted(text: &str) -> Option<(String, usize)> {
-    let mut chars = text.char_indices();
-    let (_, quote) = chars.next()?;
-    if quote != '\'' && quote != '"' {
-        return None;
-    }
-    let rest = &text[quote.len_utf8()..];
-    let end = rest.find(quote)?;
-    Some((rest[..end].to_string(), quote.len_utf8() + end + quote.len_utf8()))
-}
+// ---------- 网关异步流式调用 ----------
 
-fn read_account_dirs(auth: &Path) -> Result<Vec<(String, PathBuf)>> {
-    let mut out = Vec::new();
-    for entry in std::fs::read_dir(auth).with_context(|| format!("读取 {} 失败", auth.display()))? {
-        let entry = entry?;
-        if !entry.file_type()?.is_dir() {
-            continue;
-        }
-        let dir = entry.path();
-        if !dir.join("storage-state.json").is_file() {
-            continue;
-        }
-        let name = entry.file_name().to_string_lossy().into_owned();
-        out.push((name, dir));
-    }
-    Ok(out)
-}
-
-/// 拉模型：临时起一个 sidecar，读它的模型目录与套餐，再停掉。
-pub fn fetch_models(card_id: &str, global: &core::Global) -> Result<Vec<core::CardModel>> {
-    let mut creds = load_creds(card_id)?.with_context(|| format!("AI Studio 卡 {card_id} 还没有导入 Cookie"))?;
-    let sidecar = AiStudioSidecar::start(card_id, &creds, global)?;
-    let client = local_client()?;
-    let models = match client.get(format!("http://127.0.0.1:{}/api/models", sidecar.port)).header("Authorization", format!("Bearer {}", sidecar.key)).send() {
-        Ok(resp) => {
-            let status = resp.status();
-            let text = resp.text().unwrap_or_default();
-            if !status.is_success() {
-                bail!("sidecar 读取模型目录失败（HTTP {}）：{}", status.as_u16(), tail(&text, 500));
-            }
-            serde_json::from_str::<Value>(&text).ok().and_then(|v| v.get("models").and_then(Value::as_array).cloned()).unwrap_or_default()
-        }
-        Err(e) => bail!("连接 sidecar 失败：{e}"),
-    };
-    if let Ok(resp) = client.get(format!("http://127.0.0.1:{}/api/accounts", sidecar.port)).header("Authorization", format!("Bearer {}", sidecar.key)).send()
-        && let Ok(text) = resp.text()
-        && let Ok(v) = serde_json::from_str::<Value>(&text)
-    {
-        if let Some(account) = v.get("accounts").and_then(Value::as_array).and_then(|a| a.first()) {
-            if let Some(tier) = account.get("benefit_tier").and_then(Value::as_str).filter(|s| !s.is_empty()) {
-                creds.tier = tier.to_string();
-            }
-            let state = account.get("state").and_then(Value::as_str).unwrap_or_default();
-            if state == "auth_required" || state == "restricted" {
-                let message = account.get("message").and_then(Value::as_str).unwrap_or("账户不可用");
-                drop(sidecar);
-                save_creds(card_id, &creds)?;
-                bail!("AI Studio 账户不可用（{state}）：{message}");
-            }
-        }
-    }
-    let mut out: Vec<core::CardModel> = Vec::new();
-    for model in models {
-        let id = model.get("id").and_then(Value::as_str).unwrap_or_default().trim_start_matches("models/").to_string();
-        if id.is_empty() {
-            continue;
-        }
-        // Build/Applet 通道是社区封禁最集中的入口，模型清单里直接排除。
-        if id.ends_with("-build") {
-            continue;
-        }
-        if model.get("unavailable").and_then(Value::as_str).is_some_and(|s| !s.is_empty()) {
-            continue;
-        }
-        if let Some(chat) = model
-            .get("capabilities")
-            .and_then(Value::as_object)
-            .and_then(|c| c.get("chat_model"))
-            .and_then(Value::as_bool)
-            && !chat
-        {
-            continue;
-        }
-        let methods = model.get("methods").and_then(Value::as_array).cloned().unwrap_or_default();
-        if !methods.iter().any(|m| m.as_str() == Some("generateContent")) {
-            continue;
-        }
-        let context = model.get("input_token_limit").and_then(Value::as_u64).filter(|&n| n > 0).unwrap_or(core::DEFAULT_CONTEXT);
-        if !out.iter().any(|m| m.id == id) {
-            out.push(core::CardModel { id, context });
-        }
-    }
-    drop(sidecar);
-    save_creds(card_id, &creds)?;
-    Ok(out)
-}
-
-/// 网关的 AI Studio 路由：懒启动 sidecar，请求走它的 Anthropic `/v1/messages`。
+/// 网关持有的 AI Studio 路由状态。
 pub struct AiStudioRoute {
     pub card_id: String,
-    pub global: core::Global,
     pub creds: Mutex<AiStudioCreds>,
-    pub sidecar: tokio::sync::Mutex<Option<Arc<AiStudioSidecar>>>,
 }
 
 impl AiStudioRoute {
-    pub fn new(card_id: String, creds: AiStudioCreds, global: core::Global) -> Arc<Self> {
-        Arc::new(Self { card_id, global, creds: Mutex::new(creds), sidecar: tokio::sync::Mutex::new(None) })
-    }
-
-    pub async fn ensure(&self) -> Result<Arc<AiStudioSidecar>> {
-        let mut guard = self.sidecar.lock().await;
-        if let Some(sidecar) = guard.as_ref() {
-            return Ok(sidecar.clone());
-        }
-        let card_id = self.card_id.clone();
-        let creds = self.creds.lock().unwrap().clone();
-        let global = self.global.clone();
-        let sidecar = tokio::task::spawn_blocking(move || AiStudioSidecar::start(&card_id, &creds, &global)).await.context("启动 AI Studio sidecar 任务失败")??;
-        let sidecar = Arc::new(sidecar);
-        *guard = Some(sidecar.clone());
-        Ok(sidecar)
+    pub fn new(card_id: String, creds: AiStudioCreds) -> Arc<Self> {
+        Arc::new(Self { card_id, creds: Mutex::new(creds) })
     }
 }
 
-/// 一个正在运行的 AIStudio2API CLI 进程。
-pub struct AiStudioSidecar {
-    child: Child,
-    port: u16,
-    key: String,
-    email: String,
-    card_id: String,
-    temp: PathBuf,
-    job: Option<JobHandle>,
-    logs: Arc<Mutex<VecDeque<String>>>,
-    sync_stop: Arc<std::sync::atomic::AtomicBool>,
-    sync_thread: Option<std::thread::JoinHandle<()>>,
+/// 经油猴执行 `GenerateContent` 后的响应流（原始 MakerSuite 文本增量块）。
+pub struct GenerateStreamResponse {
+    pub status: u16,
+    pub stream: Pin<Box<dyn Stream<Item = Result<String, String>> + Send>>,
 }
 
-impl AiStudioSidecar {
-    pub fn start(card_id: &str, creds: &AiStudioCreds, global: &core::Global) -> Result<Self> {
-        if creds.email.trim().is_empty() {
-            bail!("AI Studio 账户缺少邮箱");
-        }
-        if creds.storage_state.trim().is_empty() {
-            bail!("AI Studio 账户缺少 storage state");
-        }
-        let exe = find_sidecar().context("找不到 aistudio2api.exe，先运行 bun run build:aistudio-sidecar")?;
-        let temp = temp_dir("run");
-        let auth = temp.join("auth");
-        let account_dir = auth.join(&creds.email);
-        std::fs::create_dir_all(&account_dir)?;
-        let account = json!({
-            "label": creds.email,
-            "enabled": true,
-            "proxy": "",
-            "locale": creds.locale,
-            "timezone": creds.timezone,
-            "auth_user": creds.auth_user,
-        });
-        std::fs::write(account_dir.join("account.json"), serde_json::to_vec_pretty(&account)?)?;
-        std::fs::write(account_dir.join("storage-state.json"), &creds.storage_state)?;
+/// 经本机 Bridge 派发一次 `GenerateContent` 任务，等到上游 HTTP 状态码到达后返回增量文本流。
+pub async fn start_generate(route: &AiStudioRoute, req: &EncodedGenerateRequest) -> Result<GenerateStreamResponse> {
+    tokio::task::spawn_blocking(ensure_bridge_running)
+        .await
+        .context("启动 AI Studio Bridge 任务失败")??;
 
-        let port = free_port()?;
-        let preview = free_port()?;
-        let key = format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple());
-        let mut cmd = Command::new(&exe);
-        cmd.current_dir(&temp)
-            .arg("-open-ui=false")
-            .env("LISTEN_ADDR", format!("127.0.0.1:{port}"))
-            .env("PREVIEW_LISTEN_ADDR", format!("127.0.0.1:{preview}"))
-            .env("AISTUDIO_AUTH_STATES", &auth)
-            .env("PROXY_API_KEY", &key)
-            .env("AUTO_START", "false")
-            .env("LOG_FILE", "false")
-            .env("WAA_BACKEND", "spidermonkey")
-            .env("HIDE_DOCK_ICON", "true")
-            .env("ADMIN_AUTH_ENABLED", "false")
-            .env("REQUEST_BODY_LOG", "false")
-            // 只走 Playground；Build/Applet 通道风险最高，显式关闭。
-            .env("UPSTREAM_CHANNELS", "playground")
-            .env("BUILD_CHAT_MODELS", "false")
-            // 单卡单账号，出错不换号重试；并发降到 1，宁可排队也不给上游突发。
-            .env("MAX_ACCOUNT_SWITCHES", "0")
-            .env("PER_ACCOUNT_CONCURRENCY", "1")
-            .env("MAX_ACTIVE_WORKERS", "1")
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        apply_proxy_env(&mut cmd, global, false);
-        hide_window(&mut cmd);
-        let mut child = cmd.spawn().with_context(|| format!("启动 {} 失败", exe.display()))?;
-        let job = assign_job(child.id());
-        let logs = Arc::new(Mutex::new(VecDeque::new()));
-        if let Some(stdout) = child.stdout.take() {
-            collect_logs(stdout, logs.clone());
-        }
-        if let Some(stderr) = child.stderr.take() {
-            collect_logs(stderr, logs.clone());
-        }
+    let port = bridge_port();
+    let token = bridge_token()?;
+    let creds = route.creds.lock().unwrap().clone();
+    let g1_tier = aistudio_wire::tier_request_header(&creds.tier).unwrap_or("").to_string();
 
-        let sync_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let sync_thread = Some(spawn_cookie_sync(card_id, &account_dir, sync_stop.clone()));
-        let sidecar = Self {
-            child,
-            port,
-            key,
-            email: creds.email.clone(),
-            card_id: card_id.to_string(),
-            temp,
-            job,
-            logs,
-            sync_stop,
-            sync_thread,
+    let payload = RpcGenerateReq {
+        email: creds.email,
+        auth_user: creds.auth_user,
+        url: aistudio_wire::GENERATE_CONTENT_URL.to_string(),
+        body_prefix: req.body_prefix.clone(),
+        body_suffix: req.body_suffix.clone(),
+        prompt: req.binding_prompt.clone(),
+        digest: req.digest.clone(),
+        g1_tier_header: g1_tier,
+    };
+
+    let client = local_async_client()?;
+    let resp = client
+        .post(format!("http://127.0.0.1:{port}/bridge/rpc/generate"))
+        .header("X-Clade-Token", &token)
+        .json(&payload)
+        .send()
+        .await
+        .context("连接本机 AI Studio Bridge 失败")?;
+
+    if !resp.status().is_success() {
+        let code = resp.status().as_u16();
+        let text = resp.text().await.unwrap_or_default();
+        let msg = serde_json::from_str::<Value>(&text)
+            .ok()
+            .and_then(|v| v.get("error").and_then(Value::as_str).map(String::from))
+            .unwrap_or_else(|| format!("Bridge 返回 HTTP {code}：{text}"));
+        bail!("{msg}");
+    }
+
+    // 消费 NDJSON 事件，直到拿到首个 head（确定上游 HTTP 状态码）或直接报错
+    let mut byte_stream = resp.bytes_stream();
+    let mut line_buf = String::new();
+    let mut initial_chunks: Vec<String> = Vec::new();
+    let mut upstream_status: Option<u16> = None;
+    let mut finished_early = false;
+
+    while upstream_status.is_none() {
+        let Some(next) = tokio::time::timeout(Duration::from_secs(60), byte_stream.next())
+            .await
+            .context("等待浏览器油猴计算 WAA 并连接 AI Studio 超时（60 秒）")?
+        else {
+            bail!("AI Studio Bridge 提前断开连接");
         };
-        if let Err(first) = sidecar.wait_ready() {
-            let text = first.to_string();
-            // 上游偶发 EOF / CORS 预检失败时重启一次生成服务；账户本身不可用就不浪费时间重试。
-            if text.contains("账户不可用") || text.contains("没有加载到账户") {
-                return Err(first);
-            }
-            if let Ok(client) = local_client() {
-                let _ = client
-                    .post(format!("http://127.0.0.1:{}/api/control/restart", sidecar.port))
-                    .timeout(Duration::from_secs(10))
-                    .send();
-            }
-            sidecar.wait_ready().with_context(|| format!("重试后仍失败（第一次：{text}）"))?;
-        }
-        Ok(sidecar)
-    }
+        let bytes = next.map_err(|e| anyhow::anyhow!("读取 Bridge 响应流失败：{e}"))?;
+        line_buf.push_str(&String::from_utf8_lossy(&bytes));
 
-    pub fn port(&self) -> u16 {
-        self.port
-    }
-
-    pub fn key(&self) -> &str {
-        &self.key
-    }
-
-    fn wait_ready(&self) -> Result<()> {
-        let client = local_client()?;
-        let health = format!("http://127.0.0.1:{}/health", self.port);
-        let started = Instant::now();
-        while started.elapsed() < Duration::from_secs(20) {
-            if let Ok(resp) = client.get(&health).send()
-                && resp.status().is_success()
-            {
-                break;
+        while let Some(pos) = line_buf.find('\n') {
+            let line = line_buf[..pos].trim().to_string();
+            line_buf.drain(..=pos);
+            if line.is_empty() {
+                continue;
             }
-            std::thread::sleep(Duration::from_millis(200));
-        }
-        let start_url = format!("http://127.0.0.1:{}/api/control/start", self.port);
-        if let Ok(resp) = client.post(&start_url).body("").send() {
-            let status = resp.status();
-            let text = resp.text().unwrap_or_default();
-            if !status.is_success() {
-                bail!("sidecar 启动生成服务失败（HTTP {}）：{}", status.as_u16(), tail(&text, 800));
-            }
-            if let Ok(v) = serde_json::from_str::<Value>(&text)
-                && let Some(message) = v.pointer("/error/message").and_then(Value::as_str)
-            {
-                bail!("sidecar 启动生成服务失败：{message}");
-            }
-        }
-        let status_url = format!("http://127.0.0.1:{}/api/status", self.port);
-        let models_url = format!("http://127.0.0.1:{}/api/models", self.port);
-        let deadline = Instant::now() + Duration::from_secs(180);
-        let mut last = String::new();
-        let mut stopped = 0u32;
-        while Instant::now() < deadline {
-            if let Ok(resp) = client.get(&status_url).send()
-                && let Ok(text) = resp.text()
-                && let Ok(v) = serde_json::from_str::<Value>(&text)
-            {
-                let state = v.get("state").and_then(Value::as_str).unwrap_or_default();
-                let ready = v.get("ready").and_then(Value::as_bool).unwrap_or(false);
-                let total = v.pointer("/accounts/total").and_then(Value::as_u64).unwrap_or(0);
-                let auth_required = v.pointer("/accounts/auth_required").and_then(Value::as_u64).unwrap_or(0);
-                last = format!("state={state} ready={ready} total={total} auth_required={auth_required}");
-                if total == 0 {
-                    self.fail("sidecar 没有加载到账户，检查 Cookie 与邮箱是否有效")?;
+            let ev: TaskEvent = serde_json::from_str(&line).context("解析 Bridge 事件失败")?;
+            match ev.kind.as_str() {
+                "error" => bail!("{}", if ev.error.is_empty() { "浏览器油猴执行失败".into() } else { ev.error }),
+                "head" => {
+                    upstream_status = Some(if ev.status == 0 { 200 } else { ev.status });
                 }
-                if auth_required > 0 {
-                    let message = self.account_message(&client).unwrap_or_else(|| "账户需要重新登录".into());
-                    self.fail(&format!("AI Studio 账户不可用：{message}"))?;
-                }
-                if state == "STOPPED" && !ready {
-                    stopped += 1;
-                    if stopped >= 30 {
-                        let message = self.account_message(&client).unwrap_or_default();
-                        self.fail(&format!("sidecar 生成服务启动失败{message}"))?;
-                    }
-                } else {
-                    stopped = 0;
-                }
-                if ready {
-                    if let Ok(models) = client.get(&models_url).header("Authorization", format!("Bearer {}", self.key)).send()
-                        && let Ok(text) = models.text()
-                        && let Ok(v) = serde_json::from_str::<Value>(&text)
-                        && v.get("models").and_then(Value::as_array).is_some_and(|m| !m.is_empty())
-                    {
-                        return Ok(());
+                "chunk" => {
+                    if !ev.text.is_empty() {
+                        initial_chunks.push(ev.text);
                     }
                 }
+                "done" => {
+                    upstream_status = Some(if ev.status == 0 { 200 } else { ev.status });
+                    finished_early = true;
+                }
+                _ => {}
             }
-            std::thread::sleep(Duration::from_millis(500));
         }
-        self.fail(&format!("等待 sidecar 就绪超时（{last}）"))
     }
 
-    fn account_message(&self, client: &reqwest::blocking::Client) -> Option<String> {
-        let url = format!("http://127.0.0.1:{}/api/accounts", self.port);
-        let text = client.get(url).header("Authorization", format!("Bearer {}", self.key)).send().ok()?.text().ok()?;
-        let v: Value = serde_json::from_str(&text).ok()?;
-        let account = v.get("accounts")?.as_array()?.first()?;
-        let state = account.get("state").and_then(Value::as_str).unwrap_or_default();
-        let message = account.get("message").and_then(Value::as_str).unwrap_or_default();
-        let catalog = account.get("catalog_error").and_then(Value::as_str).unwrap_or_default();
-        Some(format!("{state} {message} {catalog}").trim().to_string())
-    }
-
-    fn fail<T>(&self, message: &str) -> Result<T> {
-        let logs = self.logs.lock().unwrap();
-        let tail: Vec<String> = logs.iter().rev().take(12).cloned().collect();
-        let tail = tail.into_iter().rev().collect::<Vec<_>>().join("\n");
-        if tail.is_empty() {
-            bail!("{message}");
+    let status = upstream_status.unwrap_or(200);
+    let stream = async_stream::stream! {
+        for c in initial_chunks {
+            yield Ok(c);
         }
-        bail!("{message}\n{tail}")
-    }
-}
-
-impl Drop for AiStudioSidecar {
-    fn drop(&mut self) {
-        if let Ok(client) = local_client() {
-            let _ = client
-                .post(format!("http://127.0.0.1:{}/api/control/stop", self.port))
-                .header("Authorization", format!("Bearer {}", self.key))
-                .timeout(Duration::from_secs(2))
-                .send();
+        if finished_early {
+            return;
         }
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        self.sync_stop.store(true, std::sync::atomic::Ordering::Relaxed);
-        if let Some(handle) = self.sync_thread.take() {
-            let _ = handle.join();
-        }
-        // 把 sidecar 更新过的 Cookie 写回凭据管理器；写失败不影响退出。
-        sync_cookie_once(&self.card_id, &self.temp.join("auth").join(&self.email));
-        let _ = std::fs::remove_dir_all(&self.temp);
-        drop(self.job.take());
-    }
-}
-
-/// 每 30 秒把 sidecar 更新过的 storage-state 写回凭据管理器；进程被强制结束时最多丢 30 秒的轮换。
-fn spawn_cookie_sync(card_id: &str, account_dir: &Path, stop: Arc<std::sync::atomic::AtomicBool>) -> std::thread::JoinHandle<()> {
-    let card_id = card_id.to_string();
-    let account_dir = account_dir.to_path_buf();
-    std::thread::spawn(move || {
-        while !stop.load(std::sync::atomic::Ordering::Relaxed) {
-            for _ in 0..30 {
-                if stop.load(std::sync::atomic::Ordering::Relaxed) {
+        let mut buf = line_buf;
+        while let Some(next) = byte_stream.next().await {
+            let bytes = match next {
+                Ok(b) => b,
+                Err(e) => {
+                    yield Err(format!("读取 Bridge 响应流失败：{e}"));
                     return;
                 }
-                std::thread::sleep(Duration::from_secs(1));
+            };
+            buf.push_str(&String::from_utf8_lossy(&bytes));
+            while let Some(pos) = buf.find('\n') {
+                let line = buf[..pos].trim().to_string();
+                buf.drain(..=pos);
+                if line.is_empty() {
+                    continue;
+                }
+                let Ok(ev) = serde_json::from_str::<TaskEvent>(&line) else { continue };
+                match ev.kind.as_str() {
+                    "chunk" => {
+                        if !ev.text.is_empty() {
+                            yield Ok(ev.text);
+                        }
+                    }
+                    "error" => {
+                        yield Err(if ev.error.is_empty() { "浏览器油猴执行失败".into() } else { ev.error });
+                        return;
+                    }
+                    "done" => return,
+                    _ => {}
+                }
             }
-            sync_cookie_once(&card_id, &account_dir);
         }
+    };
+
+    Ok(GenerateStreamResponse {
+        status,
+        stream: Box::pin(stream),
     })
-}
-
-fn sync_cookie_once(card_id: &str, account_dir: &Path) {
-    let storage = std::fs::read_to_string(account_dir.join("storage-state.json")).unwrap_or_default();
-    if storage.trim().is_empty() {
-        return;
-    }
-    if let Ok(Some(mut creds)) = crate::oauth::load_creds_json::<AiStudioCreds>(card_id) {
-        if creds.storage_state != storage {
-            creds.storage_state = storage;
-            let _ = save_creds(card_id, &creds);
-        }
-    }
-}
-
-fn local_client() -> Result<reqwest::blocking::Client> {
-    reqwest::blocking::Client::builder()
-        .no_proxy()
-        .timeout(Duration::from_secs(5))
-        .build()
-        .context("创建本机 HTTP 客户端失败")
-}
-
-fn temp_dir(kind: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("clade-aistudio-{kind}-{}", uuid::Uuid::new_v4().simple()));
-    let _ = std::fs::create_dir_all(&dir);
-    dir
-}
-
-fn free_port() -> Result<u16> {
-    let listener = TcpListener::bind(("127.0.0.1", 0)).context("选择空闲端口失败")?;
-    Ok(listener.local_addr()?.port())
-}
-
-fn tail(text: &str, limit: usize) -> String {
-    let chars: Vec<char> = text.chars().collect();
-    if chars.len() <= limit {
-        text.to_string()
-    } else {
-        chars[chars.len() - limit..].iter().collect()
-    }
-}
-
-fn collect_logs<R: std::io::Read + Send + 'static>(reader: R, logs: Arc<Mutex<VecDeque<String>>>) {
-    std::thread::spawn(move || {
-        let reader = BufReader::new(reader);
-        for line in reader.lines().map_while(|l| l.ok()) {
-            let mut logs = logs.lock().unwrap();
-            if logs.len() >= 40 {
-                logs.pop_front();
-            }
-            logs.push_back(line);
-        }
-    });
-}
-
-fn hide_window(cmd: &mut Command) {
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        // CREATE_NO_WINDOW：不要把 sidecar 的控制台窗口弹出来
-        cmd.creation_flags(0x0800_0000);
-    }
-}
-
-/// 把 clade 的代理策略映射到 sidecar 的 `PROXY` 环境变量；`for_setup` 时用 `--proxy` 参数。
-fn apply_proxy_env(cmd: &mut Command, global: &core::Global, for_setup: bool) {
-    match core::resolve_proxy(global) {
-        gateway::Proxy::Set { http, .. } => {
-            if for_setup {
-                cmd.arg("--proxy").arg(http);
-            } else {
-                cmd.env("PROXY", http);
-            }
-        }
-        gateway::Proxy::Off => {
-            cmd.env("NO_PROXY", "*").env("no_proxy", "*");
-        }
-        gateway::Proxy::Env | gateway::Proxy::System => {}
-    }
-}
-
-/// 按优先级查找 aistudio2api.exe。
-pub fn find_sidecar() -> Option<PathBuf> {
-    if let Ok(p) = std::env::var("CLADE_AISTUDIO_SIDECAR") {
-        let p = PathBuf::from(p);
-        if p.is_file() {
-            return Some(p);
-        }
-    }
-    let exe = std::env::current_exe().ok()?;
-    let dir = exe.parent()?;
-    let candidates = [
-        dir.join("aistudio2api.exe"),
-        dir.join("resources").join("aistudio2api.exe"),
-        dir.join("..").join("..").join("resources").join("aistudio2api.exe"),
-        dir.join("..").join("..").join("..").join("resources").join("aistudio2api.exe"),
-    ];
-    candidates.into_iter().find(|p| p.is_file())
-}
-
-// ---------- Windows Job Object：clade 退出时一并结束 sidecar ----------
-
-struct JobHandle(windows_sys::Win32::Foundation::HANDLE);
-
-// HANDLE 是进程内的内核对象句柄，JobHandle 只在创建它的进程内使用。
-unsafe impl Send for JobHandle {}
-unsafe impl Sync for JobHandle {}
-
-impl Drop for JobHandle {
-    fn drop(&mut self) {
-        unsafe {
-            windows_sys::Win32::Foundation::CloseHandle(self.0);
-        }
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn normalize_cookie_input_extracts_curl_header() {
-        let curl = "curl 'https://aistudio.google.com/' -H 'User-Agent: x' -H 'Cookie: SAPISID=a; __Secure-1PSID=b'";
-        assert_eq!(normalize_cookie_input(curl), "Cookie:SAPISID=a; __Secure-1PSID=b");
-        assert_eq!(normalize_cookie_input("SAPISID=a; __Secure-1PSID=b"), "SAPISID=a; __Secure-1PSID=b");
-    }
+    #[tokio::test]
+    async fn bridge_roundtrip_register_list_models_and_streaming_generate() {
+        let token = "test-bridge-token-123".to_string();
+        let state = BridgeState::new(token.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let app = build_bridge_router(state.clone());
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
 
-    #[test]
-    fn normalize_cookie_input_extracts_curl_cookie_flag() {
-        let curl = "curl --cookie 'SAPISID=a; __Secure-1PSID=b' https://aistudio.google.com/";
-        assert_eq!(normalize_cookie_input(curl), "Cookie: SAPISID=a; __Secure-1PSID=b");
-    }
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let base = format!("http://127.0.0.1:{port}");
 
-    #[test]
-    fn normalize_cookie_input_extracts_cmd_curl_cookie() {
-        let curl = "curl --url ^\"https://aistudio.google.com/^\" ^\n  -b ^\"SAPISID=a; __Secure-1PSID=b^\"";
-        assert_eq!(normalize_cookie_input(curl), "Cookie: SAPISID=a; __Secure-1PSID=b");
-    }
-
-    #[test]
-    #[ignore]
-    fn cleanup_test_creds() {
-        let _ = crate::oauth::delete_creds("ai-gateway-test");
-        let _ = crate::oauth::delete_creds("aistudio-test");
-    }
-
-    /// 真实本机 Chrome Profile 列表。
-    #[test]
-    #[ignore]
-    fn chrome_profiles_real() {
-        let list = chrome_profiles(&core::Global::default()).expect("列出 Chrome Profile");
-        println!("{list:?}");
-    }
-
-    /// 真实 Chrome 导入 + 用导入后的凭据启动 sidecar 生成：需要 AISTUDIO_TEST_CHROME_ID / AISTUDIO_TEST_CHROME_EMAIL。
-    #[test]
-    #[ignore]
-    fn import_chrome_real_and_generate() {
-        let profile = std::env::var("AISTUDIO_TEST_CHROME_ID").expect("AISTUDIO_TEST_CHROME_ID");
-        let email = std::env::var("AISTUDIO_TEST_CHROME_EMAIL").expect("AISTUDIO_TEST_CHROME_EMAIL");
-        let creds = import_chrome("chrome-test", &profile, &email, &core::Global::default()).expect("导入 Chrome 账户");
-        println!("email={} auth_user={} tier={} storage_len={}", creds.email, creds.auth_user, creds.tier, creds.storage_state.len());
-        assert_eq!(creds.email, email);
-        let state: Value = serde_json::from_str(&creds.storage_state).expect("storage state JSON");
-        assert!(state.get("aistudio2api").is_some(), "缺少 OAuth/DBSC 认证扩展");
-        let sidecar = AiStudioSidecar::start(
-            "chrome-test",
-            &creds,
-            &core::Global { proxy: Some(core::Switch::Off), ..Default::default() },
-        )
-        .expect("启动 sidecar");
-        let client = local_client().unwrap();
-        let resp = client
-            .post(format!("http://127.0.0.1:{}/v1/messages", sidecar.port()))
-            .bearer_auth(sidecar.key())
-            .json(&json!({
-                "model": "gemini-3.6-flash",
-                "max_tokens": 128,
-                "messages": [{"role": "user", "content": "Reply with exactly OK"}],
-                "stream": false
-            }))
-            .timeout(Duration::from_secs(180))
+        // 1. 假油猴注册
+        let r = client
+            .post(format!("{base}/bridge/register"))
+            .header("X-Clade-Token", &token)
+            .json(&RegisterPayload {
+                client_id: "tab-test".into(),
+                email: "tester@example.com".into(),
+                auth_user: 0,
+                tier: "Pro".into(),
+                has_api_key: true,
+                has_waa: true,
+                ready: true,
+                page_url: "https://aistudio.google.com/prompts/new_chat".into(),
+            })
             .send()
-            .expect("请求 sidecar");
-        let status = resp.status();
-        let text = resp.text().unwrap();
-        assert!(status.is_success(), "{status}: {text}");
-        assert!(text.contains("\"type\":\"message\""), "{text}");
-        drop(sidecar);
-        let _ = crate::oauth::delete_creds("chrome-test");
-    }
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
 
-    /// 真实 Cookie 扫描：需要 AISTUDIO_TEST_CURL。
-    #[test]
-    #[ignore]
-    fn discover_real_curl() {
-        let source = std::env::var("AISTUDIO_TEST_CURL").expect("AISTUDIO_TEST_CURL");
-        let list = discover_cookies(&source, &core::Global::default()).expect("扫描 Cookie");
-        println!("{list:?}");
-        assert!(list.iter().any(|c| c.email == "xd.xanerix@gmail.com"), "{list:?}");
-    }
+        // 2. 启动后台假油猴 poll 线程响应一次 generate 任务
+        let poll_client = client.clone();
+        let poll_base = base.clone();
+        let poll_token = token.clone();
+        let worker = tokio::spawn(async move {
+            let resp = poll_client
+                .get(format!("{poll_base}/bridge/poll?client_id=tab-test"))
+                .header("X-Clade-Token", &poll_token)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), 200);
+            let task: BridgeTask = resp.json().await.unwrap();
+            assert_eq!(task.kind, "generate");
+            assert_eq!(task.g1_tier_header.as_deref(), Some("TIER1"));
 
-    /// 真实 Cookie 导入：需要 AISTUDIO_TEST_CURL 指向 DevTools「Copy as cURL」文件。
-    #[test]
-    #[ignore]
-    fn import_real_curl() {
-        let source = std::env::var("AISTUDIO_TEST_CURL").expect("AISTUDIO_TEST_CURL");
-        let creds = import_cookies("aistudio-test", &source, None, 1, &core::Global::default()).expect("导入 Cookie");
-        assert_eq!(creds.email, "xd.xanerix@gmail.com");
-        assert_eq!(creds.auth_user, 1);
-        assert!(!creds.storage_state.is_empty());
-        assert!(creds.tier.is_empty());
-        let _ = crate::oauth::delete_creds("aistudio-test");
-    }
+            let post_ev = |ev: TaskEvent| {
+                let c = poll_client.clone();
+                let u = format!("{poll_base}/bridge/task/{}/event", task.task_id);
+                let t = poll_token.clone();
+                async move {
+                    let r = c.post(u).header("X-Clade-Token", &t).json(&ev).send().await.unwrap();
+                    assert_eq!(r.status(), 200);
+                }
+            };
+            post_ev(TaskEvent { seq: 0, kind: "head".into(), status: 200, text: String::new(), error: String::new() }).await;
+            post_ev(TaskEvent {
+                seq: 1,
+                kind: "chunk".into(),
+                status: 0,
+                text: r#"[[[[[[[[,"hello"]],"model"],1]]]]]"#.into(),
+                error: String::new(),
+            })
+            .await;
+            post_ev(TaskEvent { seq: 2, kind: "done".into(), status: 200, text: String::new(), error: String::new() }).await;
+        });
 
-    /// 经 clade 网关到 sidecar 的真实请求：需要 AISTUDIO_TEST_CURL。
-    #[test]
-    #[ignore]
-    fn gateway_real_generation() {
-        let source = std::env::var("AISTUDIO_TEST_CURL").expect("AISTUDIO_TEST_CURL");
-        let creds = import_cookies("ai-gateway-test", &source, None, 1, &core::Global::default()).expect("导入 Cookie");
-        let route = AiStudioRoute::new("ai-gateway-test".into(), creds, core::Global { proxy: Some(core::Switch::Off), ..Default::default() });
-        let card = core::Card {
-            id: "ai-gateway-test".into(),
-            name: "AI Studio 测试".into(),
-            kind: core::CardKind::AiStudio,
-            model_list: vec![core::CardModel { id: "gemini-3.6-flash".into(), context: core::DEFAULT_CONTEXT }],
-            ..Default::default()
-        };
-        let token = "gateway-test-token".to_string();
-        let port = crate::gateway::start(crate::gateway::Config {
-            routes: vec![crate::gateway::Route {
-                card,
-                auth: crate::gateway::RouteAuth::AiStudio(route),
-                protocol: core::ApiFormat::Anthropic,
-            }],
-            token: token.clone(),
-            log: None,
-            proxy: crate::gateway::Proxy::Off,
-            classifier_prompt: None,
-            web_search_model: None,
-            compact_model: None,
-            usage: None,
-            agy_sidecar: false,
-        })
-        .expect("启动网关");
-        let client = reqwest::blocking::Client::builder().no_proxy().timeout(Duration::from_secs(240)).build().unwrap();
+        // 3. 发起 /bridge/rpc/generate 并消费 NDJSON
         let resp = client
-            .post(format!("http://127.0.0.1:{port}/v1/messages"))
-            .header("x-api-key", &token)
-            .json(&json!({
-                "model": "cl-claude-ai-gateway-test--gemini-3.6-flash",
-                "max_tokens": 128,
-                "messages": [{"role": "user", "content": "Reply with exactly OK"}]
-            }))
+            .post(format!("{base}/bridge/rpc/generate"))
+            .header("X-Clade-Token", &token)
+            .json(&RpcGenerateReq {
+                email: "tester@example.com".into(),
+                auth_user: 0,
+                url: aistudio_wire::GENERATE_CONTENT_URL.into(),
+                body_prefix: "[".into(),
+                body_suffix: "]".into(),
+                prompt: "hi".into(),
+                digest: "abc".into(),
+                g1_tier_header: "TIER1".into(),
+            })
             .send()
-            .expect("请求网关");
-        let status = resp.status();
-        let text = resp.text().unwrap();
-        assert!(status.is_success(), "{status}: {text}");
-        assert!(text.contains("\"type\":\"message\""), "{text}");
-        assert!(text.contains("OK"), "{text}");
-    }
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        let text = resp.text().await.unwrap();
+        let lines: Vec<TaskEvent> = text
+            .lines()
+            .filter(|l| !l.is_empty())
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[0].kind, "head");
+        assert_eq!(lines[0].status, 200);
+        assert_eq!(lines[1].kind, "chunk");
+        assert!(lines[1].text.contains("hello"));
+        assert_eq!(lines[2].kind, "done");
 
-    /// 真实账号的 sidecar 冒烟测试：需要 AISTUDIO_TEST_AUTH（含 <邮箱>/ 的 auth 目录）与 AISTUDIO_TEST_EMAIL。
-    #[test]
-    #[ignore]
-    fn sidecar_real_generation() {
-        let auth = std::env::var("AISTUDIO_TEST_AUTH").expect("AISTUDIO_TEST_AUTH");
-        let email = std::env::var("AISTUDIO_TEST_EMAIL").expect("AISTUDIO_TEST_EMAIL");
-        let dir = Path::new(&auth).join(&email);
-        let account: AccountFile = serde_json::from_str(&std::fs::read_to_string(dir.join("account.json")).unwrap()).unwrap();
-        let creds = AiStudioCreds {
-            email,
-            locale: account.locale,
-            timezone: account.timezone,
-            auth_user: account.auth_user,
-            storage_state: std::fs::read_to_string(dir.join("storage-state.json")).unwrap(),
-            tier: String::new(),
-        };
-        let global = core::Global { proxy: Some(core::Switch::Off), ..Default::default() };
-        let sidecar = AiStudioSidecar::start("aistudio-test", &creds, &global).expect("启动 sidecar");
-        let client = local_client().unwrap();
-        let resp = client
-            .post(format!("http://127.0.0.1:{}/v1/messages", sidecar.port()))
-            .bearer_auth(sidecar.key())
-            .json(&json!({
-                "model": "gemini-3.6-flash",
-                "max_tokens": 128,
-                "messages": [{"role": "user", "content": "Reply with exactly OK"}],
-                "stream": false
-            }))
-            .timeout(Duration::from_secs(180))
-            .send()
-            .expect("请求 sidecar");
-        let status = resp.status();
-        let text = resp.text().unwrap();
-        assert!(status.is_success(), "{status}: {text}");
-        assert!(text.contains("\"type\":\"message\""), "{text}");
-        drop(sidecar);
-        let _ = crate::oauth::delete_creds("aistudio-test");
-    }
-}
-
-fn assign_job(pid: u32) -> Option<JobHandle> {
-    use windows_sys::Win32::Foundation::{CloseHandle, FALSE};
-    use windows_sys::Win32::System::JobObjects::{
-        AssignProcessToJobObject, CreateJobObjectW, JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-        JobObjectExtendedLimitInformation, SetInformationJobObject,
-    };
-    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_SET_QUOTA, PROCESS_TERMINATE};
-
-    unsafe {
-        let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
-        if job.is_null() {
-            return None;
-        }
-        let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
-        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-        let ok = SetInformationJobObject(
-            job,
-            JobObjectExtendedLimitInformation,
-            &info as *const _ as *const _,
-            std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
-        );
-        if ok == 0 {
-            CloseHandle(job);
-            return None;
-        }
-        let process = OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, FALSE, pid);
-        if process.is_null() {
-            CloseHandle(job);
-            return None;
-        }
-        let assigned = AssignProcessToJobObject(job, process);
-        CloseHandle(process);
-        if assigned == 0 {
-            CloseHandle(job);
-            return None;
-        }
-        Some(JobHandle(job))
+        worker.await.unwrap();
+        server.abort();
     }
 }

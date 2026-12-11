@@ -49,7 +49,7 @@ fn test_card() -> Card {
 }
 
 fn model(id: &str, context: u64) -> CardModel {
-    CardModel { id: id.into(), context }
+    CardModel { id: id.into(), context, rate_limit: None }
 }
 
 fn pick(card: &str, id: &str) -> Pick {

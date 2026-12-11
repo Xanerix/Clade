@@ -170,6 +170,11 @@ pub enum MonitorEvent {
         client_body_bytes: usize,
         client_body_truncated: bool,
     },
+    RateLimitWait {
+        trace_id: String,
+        timestamp_ms: i64,
+        waited_ms: u64,
+    },
     UpstreamRequest {
         trace_id: String,
         round: u32,
@@ -479,6 +484,8 @@ pub struct MonitorTrace {
     pub client_response_body_truncated: bool,
     pub elapsed_ms: Option<u64>,
     pub first_token_ms: Option<u64>,
+    #[serde(default)]
+    pub rate_limit_wait_ms: u64,
     pub input_tokens: u64,
     pub output_tokens: u64,
     pub cache_read_tokens: u64,
@@ -596,6 +603,7 @@ impl MonitorStore {
                     client_response_body_truncated: false,
                     elapsed_ms: None,
                     first_token_ms: None,
+                    rate_limit_wait_ms: 0,
                     input_tokens: 0,
                     output_tokens: 0,
                     cache_read_tokens: 0,
@@ -605,6 +613,17 @@ impl MonitorStore {
                 while self.traces.len() > self.max_traces {
                     self.traces.pop_back();
                 }
+                self.dirty_ids.insert(trace_id.clone());
+                Some(trace_id)
+            }
+            MonitorEvent::RateLimitWait {
+                trace_id,
+                timestamp_ms,
+                waited_ms,
+            } => {
+                let trace = self.traces.iter_mut().find(|t| t.trace_id == trace_id)?;
+                trace.updated_at = timestamp_ms;
+                trace.rate_limit_wait_ms = trace.rate_limit_wait_ms.saturating_add(waited_ms);
                 self.dirty_ids.insert(trace_id.clone());
                 Some(trace_id)
             }

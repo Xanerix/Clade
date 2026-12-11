@@ -37,26 +37,70 @@ export type Global = {
 export type Auth = "bearer" | "x-api-key";
 export type ApiFormat = "anthropic" | "openai_chat" | "openai_responses" | "gemini_native";
 export type CardKind = "api" | "official" | "openai_oauth" | "antigravity" | "ai_studio";
-export type CardModel = { id: string; context: number };
-/** AI Studio Cookie 扫描出的一个 Google 账号 */
-export type AiStudioCookieChoice = {
+export type CardModel = { id: string; context: number; rateLimit?: RateLimit | null };
+/** AI Studio 油猴桥接在线浏览器标签页 */
+export type AiStudioBridgeClient = {
+  clientId: string;
   email: string;
   authUser: number;
-  benefitTier: string;
-  restricted: string;
-  deviceBound: boolean;
+  tier: string;
+  hasApiKey: boolean;
+  hasWaa: boolean;
+  ready: boolean;
+  pageUrl: string;
+  lastSeenMs: number;
 };
 
-/** AI Studio 从本机 Chrome 读取到的 Google 账户 */
-export type AiStudioChromeProfile = {
-  id: string;
-  profile: string;
-  displayName: string;
-  email: string;
-  imported: boolean;
-  benefitTier: string;
-  restricted: string;
+/** AI Studio 本机油猴 Bridge 运行状态 */
+export type AiStudioBridgeStatus = {
+  running: boolean;
+  port: number;
+  clients: AiStudioBridgeClient[];
 };
+export type RateLimit = {
+  rpm?: number | null;
+  tpm?: number | null;
+  maxConcurrency?: number | null;
+  minIntervalMs?: number | null;
+};
+
+export const rateLimitCount = (rl: RateLimit | null | undefined): number => {
+  if (!rl) return 0;
+  let n = 0;
+  if (rl.rpm != null) n++;
+  if (rl.tpm != null) n++;
+  if (rl.maxConcurrency != null) n++;
+  if (rl.minIntervalMs != null) n++;
+  return n;
+};
+
+export const rateLimitSummary = (rl: RateLimit | null | undefined): string => {
+  if (!rl) return "";
+  const parts: string[] = [];
+  if (rl.rpm != null) parts.push(`RPM ${rl.rpm}`);
+  if (rl.minIntervalMs != null) parts.push(`间隔 ${rl.minIntervalMs}ms`);
+  if (rl.maxConcurrency != null) parts.push(`并发 ${rl.maxConcurrency}`);
+  if (rl.tpm != null) parts.push(`TPM ${rl.tpm}`);
+  return parts.join(" · ");
+};
+
+export const cardRateLimitCount = (c: Card): number =>
+  rateLimitCount(c.rateLimit) + c.modelList.filter((m) => rateLimitCount(m.rateLimit) > 0).length;
+
+export const cardRateLimitSummary = (c: Card): string => {
+  const parts: string[] = [];
+  const cardPart = rateLimitSummary(c.rateLimit);
+  if (cardPart) parts.push(`默认：${cardPart}`);
+  const modelParts = c.modelList
+    .map((m) => {
+      const s = rateLimitSummary(m.rateLimit);
+      return s ? `${m.id}（${s}）` : "";
+    })
+    .filter(Boolean);
+  if (modelParts.length > 0) parts.push(`按模型：${modelParts.join("；")}`);
+  return parts.join("\n");
+};
+
 export type Card = {
   id: string;
   name: string;
@@ -69,6 +113,7 @@ export type Card = {
   systemPromptPolicy?: PromptPolicy | null;
   preserveMemoryPrompt?: boolean | null;
   systemReminderPolicy?: PromptPolicy | null;
+  rateLimit?: RateLimit | null;
 };
 
 export type Mode = "direct" | "aggregate";
@@ -397,6 +442,7 @@ export type MonitorTrace = {
   clientResponseBodyTruncated: boolean;
   elapsedMs: number | null;
   firstTokenMs: number | null;
+  rateLimitWaitMs: number;
   inputTokens: number;
   outputTokens: number;
   cacheReadTokens: number;

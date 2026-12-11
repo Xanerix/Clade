@@ -2,8 +2,7 @@
   "bundle": {
     "resources": {
       "target/release/clade.exe": "clade.exe",
-      "resources/agy-proxy.exe": "agy-proxy.exe",
-      "resources/aistudio2api.exe": "aistudio2api.exe"
+      "resources/agy-proxy.exe": "agy-proxy.exe"
     }
   }
 }

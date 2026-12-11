@@ -222,16 +222,52 @@ pub const CONTEXT_1M: u64 = 1_000_000;
 
 /// 卡的模型清单里的一项
 #[derive(Serialize, Deserialize, Clone)]
-#[serde(default)]
+#[serde(rename_all = "camelCase", default)]
 pub struct CardModel {
     pub id: String,
     /// 上下文窗口（token）
     pub context: u64,
+    /// 模型级主动速率控制覆盖（留空字段跟随模型卡默认；已填字段按本模型代号独立计数并覆盖卡级同名维度）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rate_limit: Option<RateLimit>,
 }
 
 impl Default for CardModel {
     fn default() -> Self {
-        Self { id: String::new(), context: DEFAULT_CONTEXT }
+        Self { id: String::new(), context: DEFAULT_CONTEXT, rate_limit: None }
+    }
+}
+
+/// 模型卡的主动速率控制（仅在聚合模式经本地网关转发时生效；全空表示不限制）
+#[derive(Serialize, Deserialize, Clone, Default, PartialEq, Eq, Debug)]
+#[serde(rename_all = "camelCase", default)]
+pub struct RateLimit {
+    /// 每分钟最大请求数（RPM，60 秒滑动窗口）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rpm: Option<u32>,
+    /// 每分钟最大 Token 数（TPM，60 秒滑动窗口；发送前按输入估算，响应完成后用实际用量结算）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tpm: Option<u64>,
+    /// 同时在途的上游请求数上限（含流式响应传输期）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_concurrency: Option<u32>,
+    /// 同一模型卡两次请求发起之间的最小间隔（毫秒，平滑节流）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_interval_ms: Option<u64>,
+}
+
+impl RateLimit {
+    /// 没有任何生效限制时返回 true
+    pub fn is_empty(&self) -> bool {
+        self.rpm.is_none()
+            && self.tpm.is_none()
+            && self.max_concurrency.is_none()
+            && self.min_interval_ms.is_none()
+    }
+
+    /// 若全空返回 None，否则返回 Some(self)
+    pub fn normalized(self) -> Option<Self> {
+        if self.is_empty() { None } else { Some(self) }
     }
 }
 
@@ -263,6 +299,9 @@ pub struct Card {
     /// 网关转发时对 messages 中 `<system-reminder>` 与 `role: "system"` 块的处理策略（None 跟随全局）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub system_reminder_policy: Option<PromptPolicy>,
+    /// 聚合模式本地网关对本卡的主动速率控制（官方卡忽略）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rate_limit: Option<RateLimit>,
 }
 
 impl Card {
@@ -710,6 +749,22 @@ pub fn validate_name(name: &str) -> Result<()> {
     Ok(())
 }
 
+fn validate_rate_limit(rl: &RateLimit, prefix: &str) -> Result<()> {
+    if rl.rpm == Some(0) {
+        bail!("{prefix}每分钟请求数（RPM）要大于 0，留空表示不限制");
+    }
+    if rl.tpm == Some(0) {
+        bail!("{prefix}每分钟 Token 数（TPM）要大于 0，留空表示不限制");
+    }
+    if rl.max_concurrency == Some(0) {
+        bail!("{prefix}最大并发数要大于 0，留空表示不限制");
+    }
+    if rl.min_interval_ms == Some(0) {
+        bail!("{prefix}最小请求间隔要大于 0 毫秒，留空表示不限制");
+    }
+    Ok(())
+}
+
 pub fn validate_card(c: &Card) -> Result<()> {
     validate_name(&c.id)?;
     if c.kind == CardKind::Official {
@@ -728,6 +783,12 @@ pub fn validate_card(c: &Card) -> Result<()> {
         if c.model_list[..i].iter().any(|x| x.id == m.id) {
             bail!("模型 {} 重复了", m.id);
         }
+        if let Some(rl) = &m.rate_limit {
+            validate_rate_limit(rl, &format!("模型 {} 的", m.id))?;
+        }
+    }
+    if let Some(rl) = &c.rate_limit {
+        validate_rate_limit(rl, "")?;
     }
     Ok(())
 }
@@ -2843,9 +2904,9 @@ pub fn command(name: &str, cwd: &Path, extra: &[String]) -> Result<Command> {
                         crate::gateway::RouteAuth::Antigravity(std::sync::Arc::new(tokio::sync::Mutex::new(creds)))
                     }
                     CardKind::AiStudio => {
-                        let creds = crate::aistudio::load_creds(&c.id)?
-                            .with_context(|| format!("AI Studio 卡 {} 还没有导入 Cookie", c.id))?;
-                        crate::gateway::RouteAuth::AiStudio(crate::aistudio::AiStudioRoute::new(c.id.clone(), creds, store.global.clone()))
+                        let creds = crate::aistudio::load_creds(&c.id)?.unwrap_or_default();
+                        crate::aistudio::start_bridge_background();
+                        crate::gateway::RouteAuth::AiStudio(crate::aistudio::AiStudioRoute::new(c.id.clone(), creds))
                     }
                     _ => {
                         let key = get_key(&c.id)?.with_context(|| format!("模型卡 {} 还没有 API key", c.id))?;
@@ -3327,7 +3388,7 @@ CALL :find_dp0
         let card = Card {
             id: "ai".into(),
             kind: CardKind::AiStudio,
-            model_list: vec![CardModel { id: "m".into(), context: 200_000 }],
+            model_list: vec![CardModel { id: "m".into(), context: 200_000, rate_limit: None }],
             ..Default::default()
         };
         let store = Store { version: STORE_VERSION, global: Global::default(), cards: vec![card], profiles: vec![] };
@@ -3348,11 +3409,12 @@ CALL :find_dp0
             protocol: ApiFormat::Anthropic,
             base_url: "https://a.example".into(),
             auth: Auth::Bearer,
-            model_list: vec![CardModel { id: "m1".into(), context: 200_000 }],
+            model_list: vec![CardModel { id: "m1".into(), context: 200_000, rate_limit: None }],
             strip_system_prompt: None,
             system_prompt_policy: None,
             preserve_memory_prompt: None,
             system_reminder_policy: None,
+            rate_limit: None,
         };
         let card_b = Card {
             id: "b".into(),
@@ -3361,11 +3423,12 @@ CALL :find_dp0
             protocol: ApiFormat::Anthropic,
             base_url: String::new(),
             auth: Auth::Bearer,
-            model_list: vec![CardModel { id: "search-m".into(), context: 200_000 }],
+            model_list: vec![CardModel { id: "search-m".into(), context: 200_000, rate_limit: None }],
             strip_system_prompt: None,
             system_prompt_policy: None,
             preserve_memory_prompt: None,
             system_reminder_policy: None,
+            rate_limit: None,
         };
         let store = Store {
             version: STORE_VERSION,
@@ -3431,6 +3494,61 @@ CALL :find_dp0
         }
         p.compact_model = Pick { card: "b".into(), id: "missing".into() };
         assert!(resolve(&store, &p).is_err());
+    }
+
+    #[test]
+    fn rate_limit_validate_and_serialize() {
+        let mut c = Card {
+            id: "rl".into(),
+            kind: CardKind::Api,
+            base_url: "https://example.com".into(),
+            rate_limit: Some(RateLimit {
+                rpm: Some(10),
+                tpm: Some(50_000),
+                max_concurrency: Some(2),
+                min_interval_ms: Some(500),
+            }),
+            ..Default::default()
+        };
+        assert!(validate_card(&c).is_ok());
+
+        let json = serde_json::to_string(&c).unwrap();
+        assert!(json.contains("\"rateLimit\""));
+        assert!(json.contains("\"maxConcurrency\":2"));
+        assert!(json.contains("\"minIntervalMs\":500"));
+        let decoded: Card = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded.rate_limit, c.rate_limit);
+
+        // 任一维度为 0 时拒绝
+        c.rate_limit = Some(RateLimit { rpm: Some(0), ..Default::default() });
+        assert!(validate_card(&c).is_err());
+        c.rate_limit = Some(RateLimit { tpm: Some(0), ..Default::default() });
+        assert!(validate_card(&c).is_err());
+        c.rate_limit = Some(RateLimit { max_concurrency: Some(0), ..Default::default() });
+        assert!(validate_card(&c).is_err());
+        c.rate_limit = Some(RateLimit { min_interval_ms: Some(0), ..Default::default() });
+        assert!(validate_card(&c).is_err());
+
+        // 模型级 rate_limit 同样拒绝 0 值
+        c.rate_limit = None;
+        c.model_list = vec![CardModel {
+            id: "pro".into(),
+            context: 200_000,
+            rate_limit: Some(RateLimit { tpm: Some(0), ..Default::default() }),
+        }];
+        let err = validate_card(&c).unwrap_err().to_string();
+        assert!(err.contains("pro"), "{err}");
+
+        // 模型级合法 rate_limit 序列化/反序列化
+        c.model_list[0].rate_limit = Some(RateLimit { tpm: Some(250_000), ..Default::default() });
+        assert!(validate_card(&c).is_ok());
+        let json2 = serde_json::to_string(&c).unwrap();
+        assert!(json2.contains("\"tpm\":250000"), "{json2}");
+        let decoded2: Card = serde_json::from_str(&json2).unwrap();
+        assert_eq!(decoded2.model_list[0].rate_limit, c.model_list[0].rate_limit);
+
+        // 全空归一化为 None
+        assert!(RateLimit::default().normalized().is_none());
     }
 }
 

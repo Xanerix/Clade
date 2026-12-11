@@ -329,7 +329,7 @@ fn card(id: &str, port: u16, auth: Auth, models: &[(&str, u64)]) -> Card {
         protocol: ApiFormat::Anthropic,
         base_url: format!("http://127.0.0.1:{port}/api/"),
         auth,
-        model_list: models.iter().map(|(m, c)| CardModel { id: (*m).into(), context: *c }).collect(),
+        model_list: models.iter().map(|(m, c)| CardModel { id: (*m).into(), context: *c, rate_limit: None }).collect(),
         strip_system_prompt: None,
         ..Default::default()
     }
@@ -343,7 +343,7 @@ fn openai_card(id: &str, base_url: String, models: &[(&str, u64)]) -> Card {
         protocol: ApiFormat::OpenAiChat,
         base_url,
         auth: Auth::XApiKey, // OpenAI 卡应忽略此项，固定用 Bearer
-        model_list: models.iter().map(|(m, c)| CardModel { id: (*m).into(), context: *c }).collect(),
+        model_list: models.iter().map(|(m, c)| CardModel { id: (*m).into(), context: *c, rate_limit: None }).collect(),
         strip_system_prompt: None,
         ..Default::default()
     }
@@ -351,9 +351,9 @@ fn openai_card(id: &str, base_url: String, models: &[(&str, u64)]) -> Card {
 
 #[test]
 fn model_ids() {
-    assert_eq!(gateway::model_id("op", &CardModel { id: "glm-5".into(), context: 200_000 }), "cl-claude-op--glm-5");
-    assert_eq!(gateway::model_id("op", &CardModel { id: "k2".into(), context: 1_000_000 }), "cl-claude-op--k2[1m]");
-    assert_eq!(gateway::model_id("op", &CardModel { id: "k3".into(), context: 400_000 }), "cl-claude-op--k3", "只有 1M 及以上才加 [1m]");
+    assert_eq!(gateway::model_id("op", &CardModel { id: "glm-5".into(), context: 200_000, rate_limit: None }), "cl-claude-op--glm-5");
+    assert_eq!(gateway::model_id("op", &CardModel { id: "k2".into(), context: 1_000_000, rate_limit: None }), "cl-claude-op--k2[1m]");
+    assert_eq!(gateway::model_id("op", &CardModel { id: "k3".into(), context: 400_000, rate_limit: None }), "cl-claude-op--k3", "只有 1M 及以上才加 [1m]");
 }
 
 #[test]
@@ -914,7 +914,7 @@ fn openai_oauth_card_forwards_codex_responses() {
         protocol: ApiFormat::OpenAiResponses,
         base_url: format!("http://127.0.0.1:{up}/openai-resp/v1/responses"),
         auth: Auth::Bearer,
-        model_list: vec![CardModel { id: "gpt-5.4".into(), context: 200_000 }],
+        model_list: vec![CardModel { id: "gpt-5.4".into(), context: 200_000, rate_limit: None }],
         strip_system_prompt: None,
         ..Default::default()
     };
@@ -1019,8 +1019,8 @@ fn antigravity_card_forwards_code_assist() {
         base_url: format!("http://127.0.0.1:{up}/codeassist"),
         auth: Auth::Bearer,
         model_list: vec![
-            CardModel { id: "gemini-2.5-pro".into(), context: 1_000_000 },
-            CardModel { id: "gemini-4-neon-high".into(), context: 1_000_000 },
+            CardModel { id: "gemini-2.5-pro".into(), context: 1_000_000, rate_limit: None },
+            CardModel { id: "gemini-4-neon-high".into(), context: 1_000_000, rate_limit: None },
         ],
         strip_system_prompt: None,
         ..Default::default()
@@ -1173,7 +1173,7 @@ fn antigravity_maps_tools_and_history() {
         protocol: ApiFormat::GeminiNative,
         base_url: format!("http://127.0.0.1:{up}/codeassist"),
         auth: Auth::Bearer,
-        model_list: vec![CardModel { id: "agy-tool".into(), context: 1_000_000 }],
+        model_list: vec![CardModel { id: "agy-tool".into(), context: 1_000_000, rate_limit: None }],
         strip_system_prompt: None,
         ..Default::default()
     };
@@ -1270,8 +1270,8 @@ fn antigravity_slow_stream_opens_early_thinking() {
         base_url: format!("http://127.0.0.1:{up}/codeassist"),
         auth: Auth::Bearer,
         model_list: vec![
-            CardModel { id: "slow-think".into(), context: 1_000_000 },
-            CardModel { id: "slow-err".into(), context: 1_000_000 },
+            CardModel { id: "slow-think".into(), context: 1_000_000, rate_limit: None },
+            CardModel { id: "slow-err".into(), context: 1_000_000, rate_limit: None },
         ],
         strip_system_prompt: None,
         ..Default::default()
@@ -1656,7 +1656,7 @@ fn web_search_e2e_antigravity_and_codex_oauth() {
         protocol: ApiFormat::Anthropic,
         base_url: format!("http://127.0.0.1:{up}/codeassist"),
         auth: Auth::Bearer,
-        model_list: vec![CardModel { id: "ws-search".into(), context: 1_000_000 }],
+        model_list: vec![CardModel { id: "ws-search".into(), context: 1_000_000, rate_limit: None }],
         ..Default::default()
     };
     let agy_creds = AntigravityCreds {
@@ -1676,7 +1676,7 @@ fn web_search_e2e_antigravity_and_codex_oauth() {
         protocol: ApiFormat::Anthropic,
         base_url: format!("http://127.0.0.1:{up}/openai-resp/v1/responses"),
         auth: Auth::Bearer,
-        model_list: vec![CardModel { id: "ws-resp".into(), context: 200_000 }],
+        model_list: vec![CardModel { id: "ws-resp".into(), context: 200_000, rate_limit: None }],
         ..Default::default()
     };
     let oa_creds = OpenAiOAuthCreds {
@@ -1801,7 +1801,7 @@ fn antigravity_parallel_search_web_merges_turn_and_sets_part_signature() {
         protocol: ApiFormat::GeminiNative,
         base_url: format!("http://127.0.0.1:{up}/codeassist"),
         auth: Auth::Bearer,
-        model_list: vec![CardModel { id: "gemini-4-ws-parallel".into(), context: 1_000_000 }],
+        model_list: vec![CardModel { id: "gemini-4-ws-parallel".into(), context: 1_000_000, rate_limit: None }],
         ..Default::default()
     };
     let agy_creds = AntigravityCreds {
@@ -1889,8 +1889,8 @@ fn antigravity_search_web_mixed_round_and_non_stream() {
         base_url: format!("http://127.0.0.1:{up}/codeassist"),
         auth: Auth::Bearer,
         model_list: vec![
-            CardModel { id: "ws-mixed".into(), context: 200_000 },
-            CardModel { id: "ws-search".into(), context: 200_000 },
+            CardModel { id: "ws-mixed".into(), context: 200_000, rate_limit: None },
+            CardModel { id: "ws-search".into(), context: 200_000, rate_limit: None },
         ],
         ..Default::default()
     };
@@ -2045,9 +2045,9 @@ fn antigravity_search_web_multi_round_and_graceful_limit() {
         base_url: format!("http://127.0.0.1:{up}/codeassist"),
         auth: Auth::Bearer,
         model_list: vec![
-            CardModel { id: "ws-4-rounds".into(), context: 200_000 },
-            CardModel { id: "ws-limit-graceful".into(), context: 200_000 },
-            CardModel { id: "ws-limit-stubborn".into(), context: 200_000 },
+            CardModel { id: "ws-4-rounds".into(), context: 200_000, rate_limit: None },
+            CardModel { id: "ws-limit-graceful".into(), context: 200_000, rate_limit: None },
+            CardModel { id: "ws-limit-stubborn".into(), context: 200_000, rate_limit: None },
         ],
         ..Default::default()
     };
@@ -2240,7 +2240,7 @@ fn live_openai_oauth_e2e() {
     let creds = clade_lib::openai_oauth::load_creds(&card.id).unwrap().unwrap();
     let mut test_card = card.clone();
     if test_card.model_list.is_empty() {
-        test_card.model_list.push(CardModel { id: model.clone(), context: 200_000 });
+        test_card.model_list.push(CardModel { id: model.clone(), context: 200_000, rate_limit: None });
     }
     let published = gateway::model_id(&test_card.id, &test_card.model_list[0]);
     let port = gateway::start(Config {
@@ -2354,11 +2354,12 @@ fn gateway_records_realtime_usage_to_sqlite() {
         protocol: ApiFormat::OpenAiChat,
         base_url: format!("http://127.0.0.1:{up_port}/openai"),
         auth: Auth::Bearer,
-        model_list: vec![CardModel { id: "gpt-4o".into(), context: 128_000 }],
+        model_list: vec![CardModel { id: "gpt-4o".into(), context: 128_000, rate_limit: None }],
         strip_system_prompt: None,
         system_prompt_policy: None,
         preserve_memory_prompt: None,
         system_reminder_policy: None,
+        rate_limit: None,
     };
     let pub_model = gateway::model_id("oa1", &card.model_list[0]);
     let port = gateway::start(Config {
@@ -2452,11 +2453,12 @@ fn gateway_monitor_stream_captures_dual_side_and_redacts_secrets() {
         protocol: ApiFormat::OpenAiChat,
         base_url: format!("http://127.0.0.1:{up}/openai"),
         auth: Auth::Bearer,
-        model_list: vec![CardModel { id: "gpt-4o".into(), context: 200_000 }],
+        model_list: vec![CardModel { id: "gpt-4o".into(), context: 200_000, rate_limit: None }],
         strip_system_prompt: None,
         system_prompt_policy: None,
         preserve_memory_prompt: None,
         system_reminder_policy: None,
+        rate_limit: None,
     };
     let pub_model = gateway::model_id(&oa_card.id, &oa_card.model_list[0]);
     let (port, mon_token) = gateway::start_with_monitor_token(
@@ -2604,11 +2606,12 @@ fn hosted_web_search_reroutes_and_exempts_system_prompt_policy() {
         protocol: ApiFormat::OpenAiResponses,
         base_url: format!("http://127.0.0.1:{up}/openai-resp"),
         auth: Auth::Bearer,
-        model_list: vec![CardModel { id: "ws-resp".into(), context: 200_000 }],
+        model_list: vec![CardModel { id: "ws-resp".into(), context: 200_000, rate_limit: None }],
         strip_system_prompt: None,
         system_prompt_policy: custom_policy,
         preserve_memory_prompt: None,
         system_reminder_policy: None,
+        rate_limit: None,
     };
 
     let main_pub = gateway::model_id(&main_card.id, &main_card.model_list[0]);
@@ -2763,11 +2766,12 @@ fn compact_request_routes_to_compact_model_and_exempts_custom_system() {
         protocol: ApiFormat::Anthropic,
         base_url: format!("http://127.0.0.1:{up}/api"),
         auth: Auth::Bearer,
-        model_list: vec![CardModel { id: "main-m".into(), context: 200_000 }],
+        model_list: vec![CardModel { id: "main-m".into(), context: 200_000, rate_limit: None }],
         strip_system_prompt: None,
         system_prompt_policy: Some(clade_lib::core::PromptPolicy::Custom { text: "MAIN CUSTOM SYSTEM".into() }),
         preserve_memory_prompt: Some(false),
         system_reminder_policy: None,
+        rate_limit: None,
     };
     let compact_card = Card {
         id: "compact-card".into(),
@@ -2776,11 +2780,12 @@ fn compact_request_routes_to_compact_model_and_exempts_custom_system() {
         protocol: ApiFormat::Anthropic,
         base_url: format!("http://127.0.0.1:{up}/api"),
         auth: Auth::Bearer,
-        model_list: vec![CardModel { id: "fast-summarizer".into(), context: 200_000 }],
+        model_list: vec![CardModel { id: "fast-summarizer".into(), context: 200_000, rate_limit: None }],
         strip_system_prompt: None,
         system_prompt_policy: Some(clade_lib::core::PromptPolicy::Custom { text: "SHOULD NOT OVERRIDE COMPACT".into() }),
         preserve_memory_prompt: Some(false),
         system_reminder_policy: None,
+        rate_limit: None,
     };
     let main_pub = gateway::model_id(&main_card.id, &main_card.model_list[0]);
 
@@ -2889,7 +2894,7 @@ fn antigravity_sanitizes_compact_and_continuation_requests() {
         protocol: ApiFormat::GeminiNative,
         base_url: format!("http://127.0.0.1:{up}/codeassist"),
         auth: Auth::Bearer,
-        model_list: vec![CardModel { id: "gemini-4-neon-xhigh".into(), context: 1_000_000 }],
+        model_list: vec![CardModel { id: "gemini-4-neon-xhigh".into(), context: 1_000_000, rate_limit: None }],
         strip_system_prompt: None,
         ..Default::default()
     };
@@ -3008,5 +3013,415 @@ fn antigravity_sanitizes_compact_and_continuation_requests() {
     assert!(!cont_text.contains("Pick up the last task"), "{cont_text}");
     assert!(!cont_text.contains("PostCompact"), "{cont_text}");
 }
+
+#[test]
+fn ai_studio_bridge_e2e_stream_and_non_stream() {
+    use clade_lib::aistudio::{AiStudioCreds, AiStudioRoute};
+
+    // 分配临时空闲端口，避免干扰本机正在运行的 clade Bridge
+    let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let bridge_port = probe.local_addr().unwrap().port();
+    drop(probe);
+
+    let bridge_token = format!("e2e-tok-{}", uuid::Uuid::new_v4().simple());
+    unsafe {
+        std::env::set_var("CLADE_AISTUDIO_BRIDGE_PORT", bridge_port.to_string());
+        std::env::set_var("CLADE_AISTUDIO_BRIDGE_TOKEN", &bridge_token);
+    }
+    clade_lib::aistudio::ensure_bridge_running().unwrap();
+
+    let http = reqwest::blocking::Client::builder().no_proxy().build().unwrap();
+    let bridge_base = format!("http://127.0.0.1:{bridge_port}");
+
+    // 注册假油猴标签页
+    let reg = http
+        .post(format!("{bridge_base}/bridge/register"))
+        .header("X-Clade-Token", &bridge_token)
+        .json(&json!({
+            "clientId": "e2e-tab-1",
+            "email": "e2e@gmail.com",
+            "authUser": 0,
+            "tier": "Pro",
+            "hasApiKey": true,
+            "hasWaa": true,
+            "ready": true,
+            "pageUrl": "https://aistudio.google.com/prompts/new_chat"
+        }))
+        .send()
+        .unwrap();
+    assert_eq!(reg.status(), 200);
+
+    // 后台假油猴线程处理 3 个任务：1=流式(thinking+text+tool_use), 2=非流式, 3=429错误
+    let worker_base = bridge_base.clone();
+    let worker_tok = bridge_token.clone();
+    let worker = std::thread::spawn(move || {
+        let client = reqwest::blocking::Client::builder().no_proxy().build().unwrap();
+        for idx in 0..3 {
+            let task: Value = loop {
+                let r = client
+                    .get(format!("{worker_base}/bridge/poll?client_id=e2e-tab-1"))
+                    .header("X-Clade-Token", &worker_tok)
+                    .send()
+                    .unwrap();
+                if r.status() == 200 {
+                    break r.json().unwrap();
+                }
+            };
+            let task_id = task["taskId"].as_str().unwrap().to_string();
+            assert_eq!(task["kind"], "generate");
+            assert_eq!(task["g1TierHeader"], "TIER1");
+            assert!(!task["digest"].as_str().unwrap().is_empty());
+
+            let post_ev = |ev: Value| {
+                let r = client
+                    .post(format!("{worker_base}/bridge/task/{task_id}/event"))
+                    .header("X-Clade-Token", &worker_tok)
+                    .json(&ev)
+                    .send()
+                    .unwrap();
+                assert_eq!(r.status(), 200);
+            };
+
+            match idx {
+                0 => {
+                    // 流式：分两块推送 thinking + text + functionCall + usage
+                    let fc_args = clade_lib::aistudio_wire::encode_wire_struct(&json!({ "path": "README.md" }));
+                    let fc_part = json!([
+                        null, null, null, null, null, null, null, null, null, null,
+                        ["Read", fc_args, "call_42"], null, null, null, "sig_xyz"
+                    ]);
+                    let f0 = r#"[[[[[[,"plan first",,,,,,,,,,,1]],"model"]]]]"#;
+                    let f1 = format!(
+                        r#"[[[[[[,"reading file"],{fc_part}],"model"],1]],,[50,12,65,5,,,,,,3]]"#
+                    );
+                    post_ev(json!({ "seq": 0, "kind": "head", "status": 200 }));
+                    post_ev(json!({ "seq": 1, "kind": "chunk", "text": format!("[[{f0},") }));
+                    post_ev(json!({ "seq": 2, "kind": "chunk", "text": format!("{f1}]]") }));
+                    post_ev(json!({ "seq": 3, "kind": "done", "status": 200 }));
+                }
+                1 => {
+                    // 非流式
+                    let f = r#"[[[[[[,"pong"]],"model"],1]],,[10,4,14]]"#;
+                    post_ev(json!({ "seq": 0, "kind": "head", "status": 200 }));
+                    post_ev(json!({ "seq": 1, "kind": "chunk", "text": format!("[[{f}]]") }));
+                    post_ev(json!({ "seq": 2, "kind": "done", "status": 200 }));
+                }
+                _ => {
+                    // 429 限流错误
+                    post_ev(json!({ "seq": 0, "kind": "head", "status": 429 }));
+                    post_ev(json!({ "seq": 1, "kind": "chunk", "text": r#"[8,"Resource has been exhausted"]"# }));
+                    post_ev(json!({ "seq": 2, "kind": "done", "status": 429 }));
+                }
+            }
+        }
+    });
+
+    let ai_card = Card {
+        id: "ai-e2e".into(),
+        name: "AI Studio".into(),
+        kind: CardKind::AiStudio,
+        protocol: ApiFormat::Anthropic,
+        base_url: String::new(),
+        auth: Auth::Bearer,
+        model_list: vec![CardModel { id: "gemini-2.5-pro".into(), context: 1_048_576, rate_limit: None }],
+        ..Default::default()
+    };
+    let pub_model = gateway::model_id(&ai_card.id, &ai_card.model_list[0]);
+    let gw_port = gateway::start(Config {
+        routes: vec![Route {
+            card: ai_card,
+            auth: RouteAuth::AiStudio(AiStudioRoute::new(
+                "ai-e2e".into(),
+                AiStudioCreds { email: "e2e@gmail.com".into(), auth_user: 0, tier: "Pro".into() },
+            )),
+            protocol: ApiFormat::Anthropic,
+        }],
+        token: "tok-ai-e2e".into(),
+        log: None,
+        proxy: Proxy::Env,
+        classifier_prompt: None,
+        web_search_model: None,
+        compact_model: None,
+        usage: None,
+        agy_sidecar: false,
+    })
+    .unwrap();
+
+    // 1. 流式请求
+    let r1 = http
+        .post(format!("http://127.0.0.1:{gw_port}/v1/messages"))
+        .bearer_auth("tok-ai-e2e")
+        .json(&json!({
+            "model": pub_model,
+            "max_tokens": 1024,
+            "stream": true,
+            "thinking": { "type": "enabled", "budget_tokens": 2048 },
+            "tools": [{ "name": "Read", "input_schema": { "type": "object", "properties": { "path": { "type": "string" } } } }],
+            "messages": [{ "role": "user", "content": "read README" }]
+        }))
+        .send()
+        .unwrap();
+    assert_eq!(r1.status(), 200);
+    let sse = r1.text().unwrap();
+    assert!(sse.contains("thinking_delta"), "{sse}");
+    assert!(sse.contains("plan first"), "{sse}");
+    assert!(sse.contains("reading file"), "{sse}");
+    assert!(sse.contains("\"name\":\"Read\""), "{sse}");
+    assert!(sse.contains("README.md"), "{sse}");
+    assert!(sse.contains("message_stop"), "{sse}");
+
+    // 2. 非流式请求
+    let r2 = http
+        .post(format!("http://127.0.0.1:{gw_port}/v1/messages"))
+        .bearer_auth("tok-ai-e2e")
+        .json(&json!({
+            "model": pub_model,
+            "max_tokens": 64,
+            "messages": [{ "role": "user", "content": "ping" }]
+        }))
+        .send()
+        .unwrap();
+    assert_eq!(r2.status(), 200);
+    let body2: Value = r2.json().unwrap();
+    assert_eq!(body2["content"][0]["text"], "pong");
+
+    // 3. 429 错误透传为 Anthropic rate_limit_error
+    let r3 = http
+        .post(format!("http://127.0.0.1:{gw_port}/v1/messages"))
+        .bearer_auth("tok-ai-e2e")
+        .json(&json!({
+            "model": pub_model,
+            "max_tokens": 64,
+            "messages": [{ "role": "user", "content": "hi" }]
+        }))
+        .send()
+        .unwrap();
+    assert_eq!(r3.status(), 429);
+    let body3: Value = r3.json().unwrap();
+    assert_eq!(body3["error"]["type"], "rate_limit_error");
+    assert!(body3["error"]["message"].as_str().unwrap().contains("exhausted"));
+
+    worker.join().unwrap();
+}
+
+#[test]
+fn card_rate_limit_concurrency_interval_log_and_monitor() {
+    use clade_lib::core::RateLimit;
+    use clade_lib::monitor::{MonitorEvent, MonitorStore, MONITOR_TOKEN_HEADER};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+
+    // 慢速 SSE 假上游：记录同时在途的最大并发数，每段 SSE 耗时约 120ms
+    let inflight = Arc::new(AtomicUsize::new(0));
+    let max_inflight = Arc::new(AtomicUsize::new(0));
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let up_port = listener.local_addr().unwrap().port();
+    let inf_c = Arc::clone(&inflight);
+    let max_c = Arc::clone(&max_inflight);
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    std::thread::spawn(move || {
+        rt.block_on(async move {
+            let app = Router::new().route(
+                "/api/v1/messages",
+                post(move || {
+                    let inf = Arc::clone(&inf_c);
+                    let max_s = Arc::clone(&max_c);
+                    async move {
+                        let cur = inf.fetch_add(1, Ordering::SeqCst) + 1;
+                        max_s.fetch_max(cur, Ordering::SeqCst);
+                        let stream = async_stream::stream! {
+                            yield Ok::<Bytes, std::io::Error>(Bytes::from_static(
+                                b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_rl\",\"usage\":{\"input_tokens\":12,\"output_tokens\":0}}}\n\n",
+                            ));
+                            tokio::time::sleep(Duration::from_millis(120)).await;
+                            yield Ok(Bytes::from_static(
+                                b"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"ok\"}}\n\n",
+                            ));
+                            yield Ok(Bytes::from_static(
+                                b"event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":5}}\n\n",
+                            ));
+                            yield Ok(Bytes::from_static(b"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"));
+                            inf.fetch_sub(1, Ordering::SeqCst);
+                        };
+                        (
+                            StatusCode::OK,
+                            [("content-type", "text/event-stream")],
+                            axum::body::Body::from_stream(stream),
+                        )
+                    }
+                }),
+            );
+            let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+            axum::serve(listener, app).await.unwrap();
+        });
+    });
+
+    let log_path = std::env::temp_dir().join(format!("clade-rl-test-{}.log", uuid::Uuid::new_v4().simple()));
+    let mut c = card("rlcard", up_port, Auth::Bearer, &[("m1", 200_000)]);
+    c.rate_limit = Some(RateLimit {
+        max_concurrency: Some(1),
+        min_interval_ms: Some(150),
+        rpm: Some(60),
+        tpm: Some(100_000),
+    });
+    let pub_model = gateway::model_id(&c.id, &c.model_list[0]);
+
+    let (gw_port, monitor_token) = gateway::start_with_monitor_token(
+        Config {
+            routes: vec![Route { card: c, auth: RouteAuth::ApiKey("k".into()), protocol: ApiFormat::Anthropic }],
+            token: "tok-rl".into(),
+            log: Some(log_path.clone()),
+            proxy: Proxy::Off,
+            classifier_prompt: None,
+            web_search_model: None,
+            compact_model: None,
+            usage: None,
+            agy_sidecar: false,
+        },
+        false,
+    )
+    .unwrap();
+
+    // 开启监控 SSE 订阅线程，收集 RateLimitWait 事件
+    let store = Arc::new(Mutex::new(MonitorStore::new(50)));
+    let store_bg = Arc::clone(&store);
+    let mon_url = format!("http://127.0.0.1:{gw_port}/_clade/monitor/stream");
+    let mon_tok = monitor_token.clone();
+    std::thread::spawn(move || {
+        use std::io::{BufRead, BufReader};
+        let cli = reqwest::blocking::Client::builder().no_proxy().build().unwrap();
+        let resp = cli.get(&mon_url).header(MONITOR_TOKEN_HEADER, &mon_tok).send().unwrap();
+        let reader = BufReader::new(resp);
+        for line in reader.lines().map_while(Result::ok) {
+            if let Some(data) = line.strip_prefix("data: ")
+                && let Ok(ev) = serde_json::from_str::<MonitorEvent>(data)
+            {
+                store_bg.lock().unwrap().apply_event(ev);
+            }
+        }
+    });
+    std::thread::sleep(Duration::from_millis(80));
+
+    // 同时发起 3 个流式请求：max_concurrency=1 + min_interval_ms=150，
+    // 整个 SSE 期间都必须占位，所以峰值并发严格为 1，总耗时至少 >= 300ms
+    let t0 = Instant::now();
+    let mut threads = Vec::new();
+    for _ in 0..3 {
+        let url = format!("http://127.0.0.1:{gw_port}/v1/messages");
+        let m = pub_model.clone();
+        threads.push(std::thread::spawn(move || {
+            let cli = reqwest::blocking::Client::builder().no_proxy().build().unwrap();
+            let resp = cli
+                .post(&url)
+                .bearer_auth("tok-rl")
+                .json(&json!({
+                    "model": m,
+                    "max_tokens": 32,
+                    "stream": true,
+                    "messages": [{"role": "user", "content": "hi"}]
+                }))
+                .send()
+                .unwrap();
+            assert_eq!(resp.status(), 200);
+            let txt = resp.text().unwrap();
+            assert!(txt.contains("message_stop"), "{txt}");
+        }));
+    }
+    for h in threads {
+        h.join().unwrap();
+    }
+    let total = t0.elapsed();
+
+    assert_eq!(max_inflight.load(Ordering::SeqCst), 1, "SSE 期间并发峰值应严格限制为 1");
+    assert_eq!(inflight.load(Ordering::SeqCst), 0);
+    assert!(total >= Duration::from_millis(300), "预期 3 个串行限速请求总耗时 >= 300ms，实际 {total:?}");
+
+    // 验证网关日志包含 rate_limit 等待记录
+    let log_text = std::fs::read_to_string(&log_path).unwrap_or_default();
+    let _ = std::fs::remove_file(&log_path);
+    assert!(log_text.contains("rate_limit waited="), "日志未记录限速等待：{log_text}");
+
+    // 验证监控收到 RateLimitWait 且合并进 MonitorTrace.rate_limit_wait_ms
+    std::thread::sleep(Duration::from_millis(80));
+    let traces = store.lock().unwrap().traces_vec();
+    let waited_count = traces.iter().filter(|t| t.rate_limit_wait_ms > 0).count();
+    assert!(waited_count >= 2, "预期至少 2 条监控记录带有 rate_limit_wait_ms > 0，实际 {waited_count}");
+}
+
+#[test]
+fn per_model_rate_limit_isolates_models_on_same_card() {
+    use clade_lib::core::RateLimit;
+    use std::time::{Duration, Instant};
+
+    let seen: Seen = Default::default();
+    let up_port = fake_upstream(seen);
+
+    // 同张卡：卡级设最小间隔 250ms；fast-m 覆写为 1ms（放宽）；slow-m 沿用卡级 250ms
+    let mut c = card("multi", up_port, Auth::Bearer, &[("slow-m", 200_000), ("fast-m", 200_000)]);
+    c.rate_limit = Some(RateLimit {
+        min_interval_ms: Some(250),
+        ..Default::default()
+    });
+    c.model_list[1].rate_limit = Some(RateLimit {
+        min_interval_ms: Some(1),
+        ..Default::default()
+    });
+    let slow_pub = gateway::model_id(&c.id, &c.model_list[0]);
+    let fast_pub = gateway::model_id(&c.id, &c.model_list[1]);
+
+    let gw_port = gateway::start(Config {
+        routes: vec![Route { card: c, auth: RouteAuth::ApiKey("k".into()), protocol: ApiFormat::Anthropic }],
+        token: "tok-pm".into(),
+        log: None,
+        proxy: Proxy::Off,
+        classifier_prompt: None,
+        web_search_model: None,
+        compact_model: None,
+        usage: None,
+        agy_sidecar: false,
+    })
+    .unwrap();
+
+    let cli = reqwest::blocking::Client::builder().no_proxy().build().unwrap();
+    let url = format!("http://127.0.0.1:{gw_port}/v1/messages");
+
+    // 1. fast-m 连续 2 次：覆写了 min_interval_ms=1，不应被卡级 250ms 拖慢
+    let t_fast = Instant::now();
+    for _ in 0..2 {
+        let r = cli
+            .post(&url)
+            .bearer_auth("tok-pm")
+            .json(&json!({"model": fast_pub, "max_tokens": 16, "messages": [{"role": "user", "content": "hi"}]}))
+            .send()
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        let _ = r.text();
+    }
+    assert!(
+        t_fast.elapsed() < Duration::from_millis(180),
+        "fast-m 覆写间隔后不应受卡级 250ms 限制，实际 {:?}",
+        t_fast.elapsed()
+    );
+
+    // 2. slow-m 连续 2 次：未覆写，沿用卡级 250ms 最小间隔
+    let t_slow = Instant::now();
+    for _ in 0..2 {
+        let r = cli
+            .post(&url)
+            .bearer_auth("tok-pm")
+            .json(&json!({"model": slow_pub, "max_tokens": 16, "messages": [{"role": "user", "content": "hi"}]}))
+            .send()
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        let _ = r.text();
+    }
+    assert!(
+        t_slow.elapsed() >= Duration::from_millis(220),
+        "slow-m 应受卡级 250ms 间隔限制，实际 {:?}",
+        t_slow.elapsed()
+    );
+}
+
 
 
