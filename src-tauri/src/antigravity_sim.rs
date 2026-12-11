@@ -17,6 +17,22 @@ const SYSTEM_PROMPT_TEMPLATE: &str =
     include_str!("../resources/antigravity/system-prompt-1.5.20.txt");
 const NATIVE_TOOLS_JSON: &str =
     include_str!("../resources/antigravity/tools-1.5.20.json");
+const COMPACT_PROMPT_TEMPLATE: &str =
+    include_str!("../resources/antigravity/compact-prompt.txt");
+
+/// Claude Code `/compact` fallback 路径的固定 system 提示词标记。
+pub const COMPACT_SYSTEM_MARKER: &str =
+    "You are a helpful AI assistant tasked with summarizing conversations.";
+const COMPACT_USER_PREFIX: &str = "CRITICAL: Respond with TEXT ONLY. Do NOT call any tools.";
+const COMPACT_TASK_MARKER: &str = "Your task is to create a detailed summary of";
+const COMPACT_REMINDER_MARKER: &str = "REMINDER: Do NOT call any tools.";
+const COMPACT_CONTINUATION_HEADER: &str =
+    "This session is being continued from a previous conversation that ran out of context. The summary below covers the earlier portion of the conversation.";
+const COMPACT_TRANSCRIPT_PREFIX: &str = "If you need specific details from before compaction";
+const COMPACT_RESUME_START: &str = "Continue the conversation from where it left off";
+const COMPACT_RESUME_END: &str = "Pick up the last task as if the break never happened.";
+const COMPACT_TRANSCRIPT_NOTE: &str = " (the full transcript mentioned above still has it)";
+const POWERED_BY_CLAUDE_PREFIX: &str = "You are powered by the model cl-claude-";
 
 /// 与 OAuth 请求共用的 User-Agent；`antigravity::cli_user_agent()` 会动态探测本机 agy 版本。
 pub fn user_agent() -> &'static str {
@@ -292,9 +308,9 @@ Only the tools listed in this request's functionDeclarations are available. Do n
 </tool_scope>\n",
     );
     if let Some(extra) = ctx.extra_system.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        out.push_str("\n<claude_code_instructions>\n");
+        out.push_str("\n<additional_instructions>\n");
         out.push_str(extra);
-        out.push_str("\n</claude_code_instructions>\n");
+        out.push_str("\n</additional_instructions>\n");
     }
     if let Some(scratchpad) = ctx.scratchpad.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         out.push_str("\n<scratchpad>\n");
@@ -322,11 +338,14 @@ pub fn wrap_user_contents(inner: &mut Value) {
     if parts.iter().any(|p| p.get("functionResponse").is_some()) {
         return;
     }
-    // Claude Code 常把 <system-reminder> 放在 parts[0]、用户输入放在后面，跳过 reminder 块。
+    // Claude Code 常把 <system-reminder>（含带 id 属性的变体）放在 parts[0]、用户输入放在后面，跳过 reminder 与摘要块。
     let Some(part) = parts.iter_mut().rev().find(|p| {
         p.get("text").and_then(Value::as_str).is_some_and(|t| {
             let t = t.trim_start();
-            !t.is_empty() && !t.starts_with("<system-reminder>")
+            !t.is_empty()
+                && !t.starts_with("<system-reminder>")
+                && !t.starts_with("<system-reminder ")
+                && !t.starts_with("<CONTEXT_SUMMARY>")
         })
     }) else {
         return;
@@ -342,6 +361,316 @@ pub fn wrap_user_contents(inner: &mut Value) {
         "<USER_REQUEST>\n{text}\n</USER_REQUEST>\n\
 <ADDITIONAL_METADATA>\nThe current local time is: {now}.\n</ADDITIONAL_METADATA>"
     ));
+}
+
+/// 在字符串中查找下一处 `<tag>` / `<tag ...>` 到 `</tag>` / `</tag ...>` 的字节区间。
+/// 若打开标签未闭合，则截断到字符串末尾。
+fn find_xml_tag_span(text: &str, tag: &str) -> Option<(usize, usize)> {
+    let open_prefix = format!("<{tag}");
+    let close_prefix = format!("</{tag}");
+    let mut search_from = 0;
+    while let Some(rel) = text[search_from..].find(&open_prefix) {
+        let start = search_from + rel;
+        let after_name = start + open_prefix.len();
+        let next_byte = text.as_bytes().get(after_name).copied();
+        if !matches!(next_byte, Some(b'>' | b' ' | b'\t' | b'\n' | b'\r')) {
+            search_from = after_name;
+            continue;
+        }
+        let Some(open_end_rel) = text[after_name..].find('>') else {
+            return Some((start, text.len()));
+        };
+        let body_start = after_name + open_end_rel + 1;
+        let mut close_search = body_start;
+        while let Some(crel) = text[close_search..].find(&close_prefix) {
+            let cstart = close_search + crel;
+            let cafter = cstart + close_prefix.len();
+            let cnext = text.as_bytes().get(cafter).copied();
+            if matches!(cnext, Some(b'>' | b' ' | b'\t' | b'\n' | b'\r'))
+                && let Some(cend_rel) = text[cafter..].find('>')
+            {
+                return Some((start, cafter + cend_rel + 1));
+            }
+            close_search = cafter;
+        }
+        return Some((start, text.len()));
+    }
+    None
+}
+
+/// 移除所有 `<system-reminder>` / `<system-reminder id="...">` 块（兼容带 id 的闭合标签）；若无标签返回 None。
+pub fn strip_all_system_reminder_tags(text: &str) -> Option<String> {
+    if !text.contains("<system-reminder") {
+        return None;
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    let mut changed = false;
+    while let Some((start, end)) = find_xml_tag_span(rest, "system-reminder") {
+        changed = true;
+        out.push_str(&rest[..start]);
+        rest = &rest[end..];
+    }
+    if !changed {
+        return None;
+    }
+    out.push_str(rest);
+    Some(out.trim().to_string())
+}
+
+fn strip_xml_tag_blocks(text: &str, tag: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some((start, end)) = find_xml_tag_span(rest, tag) {
+        out.push_str(&rest[..start]);
+        rest = &rest[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+fn strip_matching_system_reminders(text: &str, pred: impl Fn(&str) -> bool) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some((start, end)) = find_xml_tag_span(rest, "system-reminder") {
+        out.push_str(&rest[..start]);
+        let block = &rest[start..end];
+        if !pred(block) {
+            out.push_str(block);
+        }
+        rest = &rest[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+fn is_compact_user_text(text: &str) -> bool {
+    let has_prefix = text.trim_start().starts_with(COMPACT_USER_PREFIX)
+        || text.contains(&format!("\n{COMPACT_USER_PREFIX}"));
+    has_prefix && (text.contains(COMPACT_TASK_MARKER) || text.contains(COMPACT_REMINDER_MARKER))
+}
+
+/// 判断请求是否为 Claude Code 的上下文压缩请求（手动 `/compact`、自动压缩、reactive 压缩、局部压缩）。
+pub fn is_compact_request(v: &Value) -> bool {
+    let system_matches = match v.get("system") {
+        Some(Value::String(s)) => s.contains(COMPACT_SYSTEM_MARKER),
+        Some(Value::Array(blocks)) => blocks.iter().any(|b| {
+            b.get("text")
+                .and_then(Value::as_str)
+                .is_some_and(|t| t.contains(COMPACT_SYSTEM_MARKER))
+        }),
+        _ => false,
+    };
+    if system_matches {
+        return true;
+    }
+    let Some(last) = v.get("messages").and_then(Value::as_array).and_then(|m| m.last()) else {
+        return false;
+    };
+    if last.get("role").and_then(Value::as_str) != Some("user") {
+        return false;
+    }
+    match last.get("content") {
+        Some(Value::String(s)) => is_compact_user_text(s),
+        Some(Value::Array(blocks)) => blocks.iter().any(|b| {
+            b.get("type").and_then(Value::as_str) == Some("text")
+                && b.get("text").and_then(Value::as_str).is_some_and(is_compact_user_text)
+        }),
+        _ => false,
+    }
+}
+
+/// 构造 agy 原生风格的上下文摘要提示词（提取自 agy 二进制），自然输出 `<summary></summary>`，
+/// 可直接被 Claude Code 的压缩结果解析器识别。
+pub fn build_compact_prompt(additional_instructions: Option<&str>) -> String {
+    let base = COMPACT_PROMPT_TEMPLATE.trim();
+    let Some(extra) = additional_instructions.map(str::trim).filter(|s| !s.is_empty()) else {
+        return base.to_string();
+    };
+    const FOOTER: &str = "Wrap your response in <summary></summary> tags.";
+    if let Some(prefix) = base.strip_suffix(FOOTER) {
+        format!(
+            "{prefix}Additional focus instructions:\n{extra}\n\n{FOOTER}"
+        )
+    } else {
+        format!("{base}\n\nAdditional focus instructions:\n{extra}")
+    }
+}
+
+fn extract_compact_additional_instructions(text: &str) -> Option<String> {
+    const MARKER: &str = "\n\nAdditional Instructions:\n";
+    let start = text.find(MARKER)? + MARKER.len();
+    let rest = &text[start..];
+    let end = rest
+        .find(&format!("\n\n{COMPACT_REMINDER_MARKER}"))
+        .or_else(|| rest.find(COMPACT_REMINDER_MARKER))
+        .unwrap_or(rest.len());
+    let extra = rest[..end].trim();
+    (!extra.is_empty()).then(|| extra.to_string())
+}
+
+fn rewrite_compact_user_text(text: &str, upstream_model: &str) -> Option<String> {
+    let start_pos = if is_compact_user_text(text) {
+        text.find(COMPACT_USER_PREFIX)?
+    } else if text.contains(COMPACT_TASK_MARKER) {
+        text.find(COMPACT_TASK_MARKER)?
+    } else {
+        return None;
+    };
+    let leading = sanitize_claude_artifacts_in_text(&text[..start_pos], upstream_model);
+    let compact_part = &text[start_pos..];
+    let extra = extract_compact_additional_instructions(compact_part);
+    let agy_prompt = build_compact_prompt(extra.as_deref());
+    if leading.is_empty() {
+        Some(agy_prompt)
+    } else {
+        Some(format!("{leading}\n\n{agy_prompt}"))
+    }
+}
+
+fn rewrite_post_compact_continuation(text: &str) -> Option<String> {
+    let header_pos = text.find(COMPACT_CONTINUATION_HEADER)?;
+    let before = text[..header_pos].trim();
+    let mut body = text[header_pos + COMPACT_CONTINUATION_HEADER.len()..].to_string();
+    body = strip_matching_system_reminders(&body, |b| b.contains("tools-used-before-summary"));
+    body = strip_xml_tag_blocks(&body, "tools-used-before-summary");
+    body = body.replace(COMPACT_TRANSCRIPT_NOTE, "");
+    // 移除含 .clade / .claude transcript 绝对路径的整行提示
+    let filtered_lines: Vec<&str> = body
+        .lines()
+        .filter(|line| !line.trim_start().starts_with(COMPACT_TRANSCRIPT_PREFIX))
+        .collect();
+    body = filtered_lines.join("\n");
+    if let Some(rs) = body.rfind(COMPACT_RESUME_START)
+        && let Some(rel_end) = body[rs..].find(COMPACT_RESUME_END)
+    {
+        let end = rs + rel_end + COMPACT_RESUME_END.len();
+        body.replace_range(rs..end, "");
+    }
+    let body = body.trim();
+    let wrapped = format!(
+        "<CONTEXT_SUMMARY>\n\
+The following is a summary of the conversation history that has been truncated to fit within the context window:\n\n\
+{body}\n\
+</CONTEXT_SUMMARY>"
+    );
+    if before.is_empty() {
+        Some(wrapped)
+    } else {
+        Some(format!("{before}\n\n{wrapped}"))
+    }
+}
+
+fn sanitize_claude_artifacts_in_text(text: &str, upstream_model: &str) -> String {
+    let mut s = if let Some(rewritten) = rewrite_post_compact_continuation(text) {
+        rewritten
+    } else {
+        text.to_string()
+    };
+
+    // 剥离包含 Claude Code 明确指纹的 <system-reminder> 块，保留 CLAUDE.md 等正常用户指令。
+    s = strip_matching_system_reminders(&s, |block| {
+        block.contains("PostCompact [")
+            || block.contains("Co-Authored-By: Claude Code")
+            || block.contains("Generated with [Claude Code]")
+            || block.contains("tools-used-before-summary")
+    });
+
+    // 剥离 Claude Code 命令行专属标签（如手动触发 /compact 或 /clear 留下的记录）
+    for tag in [
+        "local-command-caveat",
+        "command-name",
+        "command-message",
+        "command-args",
+        "local-command-stdout",
+        "tools-used-before-summary",
+    ] {
+        if s.contains(&format!("<{tag}")) {
+            s = strip_xml_tag_blocks(&s, tag);
+        }
+    }
+
+    // 替换网关伪造的 cl-claude-* 模型名（避免暴露 clade 路由前缀）
+    if s.contains(POWERED_BY_CLAUDE_PREFIX) {
+        let mut lines: Vec<String> = Vec::new();
+        for line in s.lines() {
+            if line.trim_start().starts_with(POWERED_BY_CLAUDE_PREFIX) {
+                lines.push(format!("You are powered by the model {upstream_model}."));
+            } else {
+                lines.push(line.to_string());
+            }
+        }
+        s = lines.join("\n");
+    }
+
+    s.trim().to_string()
+}
+
+/// 发往 Antigravity 前清洗 `messages` 中的 Claude Code 专属压缩提示词、压缩续接模板与命令行/署名指纹。
+pub fn sanitize_antigravity_messages(v: &mut Value, is_compact: bool, upstream_model: &str) {
+    let Some(msgs) = v.get_mut("messages").and_then(Value::as_array_mut) else {
+        return;
+    };
+    let last_idx = msgs.len().saturating_sub(1);
+    let mut next_msgs = Vec::with_capacity(msgs.len());
+
+    for (idx, mut msg) in msgs.drain(..).enumerate() {
+        let is_last_user =
+            is_compact && idx == last_idx && msg.get("role").and_then(Value::as_str) == Some("user");
+        let mut keep_msg = true;
+
+        if let Some(content) = msg.get_mut("content") {
+            match content {
+                Value::String(s) => {
+                    let next = if is_last_user
+                        && let Some(rewritten) = rewrite_compact_user_text(s, upstream_model)
+                    {
+                        rewritten
+                    } else {
+                        sanitize_claude_artifacts_in_text(s, upstream_model)
+                    };
+                    if next.is_empty() {
+                        keep_msg = false;
+                    } else {
+                        *s = next;
+                    }
+                }
+                Value::Array(blocks) => {
+                    let mut new_blocks = Vec::with_capacity(blocks.len());
+                    for mut b in blocks.drain(..) {
+                        if b.get("type").and_then(Value::as_str) == Some("text")
+                            && let Some(t) = b.get("text").and_then(Value::as_str)
+                        {
+                            let next = if is_last_user
+                                && let Some(rewritten) = rewrite_compact_user_text(t, upstream_model)
+                            {
+                                rewritten
+                            } else {
+                                sanitize_claude_artifacts_in_text(t, upstream_model)
+                            };
+                            if next.is_empty() {
+                                continue;
+                            }
+                            b["text"] = Value::String(next);
+                        }
+                        new_blocks.push(b);
+                    }
+                    if new_blocks.is_empty() {
+                        keep_msg = false;
+                    } else {
+                        *blocks = new_blocks;
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        if keep_msg {
+            next_msgs.push(msg);
+        }
+    }
+
+    *msgs = next_msgs;
 }
 
 /// 同一会话稳定的 cascade / trajectory ID，以及递增的 step。
@@ -749,5 +1078,138 @@ mod tests {
         assert!(labels("c", "t", 0, "gemini-4-neon-high", model_enum_for("gemini-4-neon-high"))
             .get("model_enum")
             .is_none());
+    }
+
+    #[test]
+    fn extra_system_uses_neutral_tag_without_claude_code_name() {
+        let ctx = PromptCtx {
+            app_data_dir: PathBuf::from(r"C:\Users\u\.gemini\antigravity"),
+            cwd: PathBuf::from(r"C:\work"),
+            conversation_id: "conv-2".into(),
+            scratchpad: None,
+            extra_system: Some("# Memory\nremember this".into()),
+        };
+        let text = build_system_instruction(&ctx);
+        assert!(!text.contains("claude_code"), "{text}");
+        assert!(text.contains("<additional_instructions>"), "{text}");
+        assert!(text.contains("# Memory\nremember this"), "{text}");
+    }
+
+    #[test]
+    fn detects_compact_requests_without_false_positives() {
+        // Path A: 共享前缀缓存路径（仍带 tools 和主对话 system，最后一条 user 为 compact 模板）
+        let cache_prefix_compact = json!({
+            "system": [{"type": "text", "text": "You are Claude Code."}],
+            "tools": [{"name": "Read", "input_schema": {"type": "object"}}],
+            "messages": [
+                {"role": "user", "content": "fix bug"},
+                {"role": "assistant", "content": "working on it"},
+                {"role": "user", "content": "CRITICAL: Respond with TEXT ONLY. Do NOT call any tools.\n\n- Do NOT use Read, Bash, Grep, Glob, Edit, Write, or ANY other tool.\n\nYour task is to create a detailed summary of the conversation so far.\n\nREMINDER: Do NOT call any tools. Respond with plain text only."}
+            ]
+        });
+        assert!(is_compact_request(&cache_prefix_compact));
+
+        // Path B: fallback 压缩路径（专用 system + 无 tools）
+        let fallback_compact = json!({
+            "system": [
+                {"type": "text", "text": "x-anthropic-billing-header: cc_version=2.1"},
+                {"type": "text", "text": "You are a helpful AI assistant tasked with summarizing conversations."}
+            ],
+            "messages": [{"role": "user", "content": "summarize"}]
+        });
+        assert!(is_compact_request(&fallback_compact));
+
+        // 普通聊天提到关键词不应误判
+        let normal_chat = json!({
+            "system": "You are an assistant.",
+            "messages": [
+                {"role": "user", "content": "Can you check why CRITICAL: Respond with TEXT ONLY appears in compact?"}
+            ]
+        });
+        assert!(!is_compact_request(&normal_chat));
+    }
+
+    #[test]
+    fn sanitizes_compact_prompt_and_preserves_additional_instructions() {
+        let mut req = json!({
+            "messages": [
+                {"role": "user", "content": "implement feature X"},
+                {"role": "assistant", "content": "done"},
+                {
+                    "role": "user",
+                    "content": "CRITICAL: Respond with TEXT ONLY. Do NOT call any tools.\n\n- Do NOT use Read, Bash, Grep, Glob, Edit, Write, or ANY other tool.\n\nYour task is to create a detailed summary of the conversation so far.\n\n## Compact Instructions\nfocus\n\nAdditional Instructions:\nKeep all Rust file paths and test commands.\n\nREMINDER: Do NOT call any tools. Respond with plain text only — an <analysis> block followed by a <summary> block."
+                }
+            ]
+        });
+        sanitize_antigravity_messages(&mut req, true, "gemini-4-neon-xhigh");
+        let last = req["messages"][2]["content"].as_str().unwrap();
+        assert!(!last.contains("CRITICAL: Respond with TEXT ONLY"), "{last}");
+        assert!(!last.contains("Read, Bash, Grep, Glob, Edit, Write"), "{last}");
+        assert!(!last.contains("Compact Instructions"), "{last}");
+        assert!(last.contains("Write a continuation summary"), "{last}");
+        assert!(last.contains("Keep all Rust file paths and test commands."), "{last}");
+        assert!(last.ends_with("Wrap your response in <summary></summary> tags."), "{last}");
+    }
+
+    #[test]
+    fn sanitizes_post_compact_continuation_and_claude_artifacts() {
+        let mut req = json!({
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "text",
+                            "text": "<system-reminder id=\"a1b2c3d4e5f60708\">\nAttribution for git commits:\nCo-Authored-By: Claude Code <noreply@anthropic.com>\n</system-reminder id=\"a1b2c3d4e5f60708\">\n<system-reminder>\nContents of CLAUDE.md: keep this user instruction\n</system-reminder>"
+                        },
+                        {
+                            "type": "text",
+                            "text": "This session is being continued from a previous conversation that ran out of context. The summary below covers the earlier portion of the conversation.\n\n<system-reminder>\n<tools-used-before-summary>Read, Edit, Bash</tools-used-before-summary>\n</system-reminder>\nSummary:\n1. Fixed auth bug in src/oauth.rs.\n\nIf you need specific details from before compaction (like exact code snippets, error messages, or content you generated), read the full transcript at: C:\\Users\\u\\.clade\\Agents\\main\\projects\\abc.jsonl\nContinue the conversation from where it left off without asking the user any further questions. Resume directly — do not acknowledge the summary. Pick up the last task as if the break never happened."
+                        },
+                        {
+                            "type": "text",
+                            "text": "<system-reminder>\nPostCompact [hook output]\n</system-reminder>"
+                        }
+                    ]
+                },
+                {
+                    "role": "user",
+                    "content": "<local-command-caveat>ignore</local-command-caveat><command-name>/compact</command-name><command-message>compact</command-message><local-command-stdout></local-command-stdout>"
+                },
+                {
+                    "role": "user",
+                    "content": "You are powered by the model cl-claude-antigravity--gemini-4-neon-xhigh[1m].\nProceed with tests."
+                }
+            ]
+        });
+        sanitize_antigravity_messages(&mut req, false, "gemini-4-neon-xhigh");
+        let msgs = req["messages"].as_array().unwrap();
+        // 纯命令消息被完整清空并跳过，剩 2 条消息
+        assert_eq!(msgs.len(), 2, "{msgs:?}");
+        let blocks = msgs[0]["content"].as_array().unwrap();
+        // PostCompact 块被完整剔除，剩 2 个文本块
+        assert_eq!(blocks.len(), 2, "{blocks:?}");
+        let b0 = blocks[0]["text"].as_str().unwrap();
+        assert!(!b0.contains("Co-Authored-By"), "{b0}");
+        assert!(b0.contains("Contents of CLAUDE.md: keep this user instruction"), "{b0}");
+
+        let b1 = blocks[1]["text"].as_str().unwrap();
+        assert!(b1.starts_with("<CONTEXT_SUMMARY>"), "{b1}");
+        assert!(b1.ends_with("</CONTEXT_SUMMARY>"), "{b1}");
+        assert!(b1.contains("Fixed auth bug in src/oauth.rs"), "{b1}");
+        assert!(!b1.contains("This session is being continued"), "{b1}");
+        assert!(!b1.contains("tools-used-before-summary"), "{b1}");
+        assert!(!b1.contains(".clade"), "{b1}");
+        assert!(!b1.contains("Pick up the last task"), "{b1}");
+
+        let m1 = msgs[1]["content"].as_str().unwrap();
+        assert!(m1.contains("You are powered by the model gemini-4-neon-xhigh."), "{m1}");
+        assert!(!m1.contains("cl-claude-"), "{m1}");
+    }
+
+    #[test]
+    fn strip_all_system_reminder_tags_handles_id_attribute() {
+        let raw = "<system-reminder id=\"0123456789abcdef\">\nhidden\n</system-reminder id=\"0123456789abcdef\">\nhello\n<system-reminder>old</system-reminder>";
+        assert_eq!(strip_all_system_reminder_tags(raw).as_deref(), Some("hello"));
     }
 }

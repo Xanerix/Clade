@@ -48,6 +48,7 @@ pub enum RouteAuth {
     ApiKey(String),
     OpenAiOAuth(Arc<tokio::sync::Mutex<OpenAiOAuthCreds>>),
     Antigravity(Arc<tokio::sync::Mutex<AntigravityCreds>>),
+    AiStudio(Arc<crate::aistudio::AiStudioRoute>),
 }
 
 pub struct Route {
@@ -60,7 +61,7 @@ impl Route {
     fn api_key(&self) -> &str {
         match &self.auth {
             RouteAuth::ApiKey(k) => k,
-            RouteAuth::OpenAiOAuth(_) | RouteAuth::Antigravity(_) => "",
+            RouteAuth::OpenAiOAuth(_) | RouteAuth::Antigravity(_) | RouteAuth::AiStudio(_) => "",
         }
     }
 }
@@ -77,6 +78,8 @@ pub struct Config {
     pub classifier_prompt: Option<String>,
     /// 可选的联网搜索改路由目标 `(card_id, model_id)`：命中纯托管 `web_search_*` 请求时改发到该卡与模型
     pub web_search_model: Option<(String, String)>,
+    /// 可选的上下文压缩改路由目标 `(card_id, model_id)`：命中 `/compact` 请求时改发到该卡与模型
+    pub compact_model: Option<(String, String)>,
     /// 实时用量采集上下文（None 时不写入 usage.db）
     pub usage: Option<UsageContext>,
     /// 是否启动 Go sidecar 转发 Antigravity 上游请求（TLS 指纹与请求头对齐真实 agy）
@@ -233,6 +236,8 @@ struct Gateway {
     classifier_prompt: Option<String>,
     /// 命中纯托管 `web_search_*` 请求时改路由的目标 `(第几张卡, 上游模型名)`
     web_search_route: Option<(usize, String)>,
+    /// 命中 `/compact` 上下文压缩请求时改路由的目标 `(第几张卡, 上游模型名)`
+    compact_route: Option<(usize, String)>,
     usage: Option<UsageContext>,
     log: Option<Mutex<File>>,
     monitor: Arc<MonitorHub>,
@@ -263,6 +268,18 @@ impl Gateway {
                 };
                 if !cfg.routes[idx].card.model_list.iter().any(|m| m.id == model) {
                     bail!("联网搜索模型 {model} 不在卡 {card_id} 的模型清单里");
+                }
+                Some((idx, model))
+            }
+            None => None,
+        };
+        let compact_route = match cfg.compact_model {
+            Some((card_id, model)) => {
+                let Some(idx) = cfg.routes.iter().position(|r| r.card.id == card_id) else {
+                    bail!("上下文压缩模型卡 {card_id} 不在网关路由里");
+                };
+                if !cfg.routes[idx].card.model_list.iter().any(|m| m.id == model) {
+                    bail!("上下文压缩模型 {model} 不在卡 {card_id} 的模型清单里");
                 }
                 Some((idx, model))
             }
@@ -317,6 +334,7 @@ impl Gateway {
             oauth_client,
             classifier_prompt,
             web_search_route,
+            compact_route,
             usage: cfg.usage,
             log,
             monitor,
@@ -828,13 +846,18 @@ async fn forward(gw: Arc<Gateway>, req: Request) -> Response {
         }
         return resp;
     };
-    // 先判定特殊子请求（分类器、纯托管 WebSearch），必须在主对话 system 改写之前
+    // 先判定特殊子请求（分类器、纯托管 WebSearch、上下文压缩 /compact），必须在主对话 system 改写之前
     let is_classifier = is_auto_mode_classifier_request(&v);
     let is_web_search_only = path == "/v1/messages" && is_hosted_web_search_only_request(&v);
+    let is_compact = path == "/v1/messages" && !is_classifier && antigravity_sim::is_compact_request(&v);
     let (route_idx, upstream_model_owned) = if is_web_search_only
         && let Some((ws_idx, ws_model)) = &gw.web_search_route
     {
         (*ws_idx, ws_model.clone())
+    } else if is_compact
+        && let Some((cp_idx, cp_model)) = &gw.compact_route
+    {
+        (*cp_idx, cp_model.clone())
     } else {
         (*orig_i, orig_upstream_model.clone())
     };
@@ -848,6 +871,7 @@ async fn forward(gw: Arc<Gateway>, req: Request) -> Response {
     let proto_label = match route.card.kind {
         CardKind::OpenAiOAuth => "openai_oauth",
         CardKind::Antigravity => "antigravity",
+        CardKind::AiStudio => "ai_studio",
         _ => route.protocol.as_str(),
     };
     v["model"] = Value::String(upstream_model_owned.clone());
@@ -885,6 +909,14 @@ async fn forward(gw: Arc<Gateway>, req: Request) -> Response {
         if route.card.kind == CardKind::Antigravity {
             strip_system_prompt_keep_scratchpad(&mut v);
         }
+    } else if is_compact {
+        // 豁免主对话的 systemPromptPolicy / systemReminderPolicy，避免自定义系统提示词干扰压缩摘要；
+        // 转发给 Antigravity 时彻底移除原始 system，并在 forward_antigravity 内改写压缩提示词与消息指纹。
+        if route.card.kind == CardKind::Antigravity
+            && let Some(obj) = v.as_object_mut()
+        {
+            obj.remove("system");
+        }
     } else {
         let sys_policy = route.card.system_prompt_policy.clone().unwrap_or_else(|| {
             if route.card.should_strip_system_prompt() {
@@ -903,7 +935,9 @@ async fn forward(gw: Arc<Gateway>, req: Request) -> Response {
     let resp = if route.card.kind == CardKind::OpenAiOAuth {
         forward_openai_oauth(&gw, route, &parts, path, &upstream_model_owned, &v, start, trace.as_ref()).await
     } else if route.card.kind == CardKind::Antigravity {
-        forward_antigravity(gw.clone(), route_idx, &parts, path, &upstream_model_owned, &v, is_classifier, start, trace.clone()).await
+        forward_antigravity(gw.clone(), route_idx, &parts, path, &upstream_model_owned, &v, is_classifier, is_compact, start, trace.clone()).await
+    } else if route.card.kind == CardKind::AiStudio {
+        forward_ai_studio(&gw, route, &parts, path, &upstream_model_owned, &v, start, trace.as_ref()).await
     } else {
         match route.protocol {
             ApiFormat::Anthropic => forward_anthropic(&gw, route, &parts, path, &upstream_model_owned, &v, start, trace.as_ref()).await,
@@ -1156,6 +1190,38 @@ fn spawn_record_usage(db_path: Option<PathBuf>, rec: RecordInput) {
         };
         let _ = res;
     });
+}
+
+/// AI Studio 网页账户卡：懒启动 sidecar，再把 Anthropic 请求转给它。
+#[allow(clippy::too_many_arguments)]
+async fn forward_ai_studio(
+    gw: &Gateway,
+    route: &Route,
+    parts: &axum::http::request::Parts,
+    path: &str,
+    upstream_model: &str,
+    v: &Value,
+    start: Instant,
+    trace: Option<&TraceHandle>,
+) -> Response {
+    if path != "/v1/messages" {
+        return api_error(StatusCode::NOT_FOUND, "not_found_error", format!("AI Studio 卡不支持 {path}"));
+    }
+    let RouteAuth::AiStudio(state) = &route.auth else {
+        return api_error(StatusCode::INTERNAL_SERVER_ERROR, "api_error", "clade 网关：AI Studio 路由缺少凭据".into());
+    };
+    let sidecar = match state.ensure().await {
+        Ok(sidecar) => sidecar,
+        Err(e) => {
+            gw.log(&format!("POST {path} proto=ai_studio model={upstream_model} card={} 502 sidecar 启动失败：{e}", route.card.id));
+            return api_error(StatusCode::BAD_GATEWAY, "api_error", format!("clade 网关启动 AI Studio sidecar 失败：{e}"));
+        }
+    };
+    let mut local_card = route.card.clone();
+    local_card.base_url = format!("http://127.0.0.1:{}", sidecar.port());
+    local_card.auth = Auth::Bearer;
+    let local = Route { card: local_card, auth: RouteAuth::ApiKey(sidecar.key().to_string()), protocol: ApiFormat::Anthropic };
+    forward_anthropic(gw, &local, parts, path, upstream_model, v, start, trace).await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1891,6 +1957,7 @@ const ANTIGRAVITY_MAX_SEARCH_ROUNDS: usize = 10;
 const ANTIGRAVITY_SEARCH_WEB_LIMIT_NOTICE: &str = "Search limit reached for this response (maximum search rounds exceeded). Do not call search_web again. Answer the user now using the information already gathered above.";
 
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 async fn forward_antigravity(
     gw: Arc<Gateway>,
     route_idx: usize,
@@ -1899,6 +1966,7 @@ async fn forward_antigravity(
     upstream_model: &str,
     v: &Value,
     is_classifier: bool,
+    is_compact: bool,
     start: Instant,
     trace: Option<TraceHandle>,
 ) -> Response {
@@ -1930,15 +1998,24 @@ async fn forward_antigravity(
     let (url, sidecar_upstream) = gw.agy_endpoint(base, "/v1internal:streamGenerateContent?alt=sse");
     let tag = format!("POST {path} proto=antigravity upstream={up_path} model={effective_model} card={card_id}");
 
+    let cleaned_v = if is_classifier {
+        v.clone()
+    } else {
+        let mut cloned = v.clone();
+        antigravity_sim::sanitize_antigravity_messages(&mut cloned, is_compact, &effective_model);
+        cloned
+    };
+
     let tools_override = if is_classifier {
         None
     } else {
-        v.get("tools")
+        cleaned_v
+            .get("tools")
             .and_then(Value::as_array)
             .and_then(|tools| antigravity_sim::tools_for_request(tools))
     };
     let mut inner_req = match convert::anthropic_to_gemini_mapped(
-        v,
+        &cleaned_v,
         tools_override.as_ref(),
         if is_classifier {
             None
@@ -1956,7 +2033,7 @@ async fn forward_antigravity(
     let include_thoughts = !thinking_disabled;
     let session_key = stable_antigravity_session_id(&inner_req);
     let (cascade_id, trajectory_id, step) = gw.agy_sessions.next(&session_key);
-    let requested_max_tokens = v.get("max_tokens").and_then(Value::as_u64);
+    let requested_max_tokens = cleaned_v.get("max_tokens").and_then(Value::as_u64);
     let generation = antigravity_sim::generation_config(
         &effective_model,
         include_thoughts,
@@ -1971,27 +2048,32 @@ async fn forward_antigravity(
             .map(|u| std::path::PathBuf::from(&u.project))
             .filter(|p| p.is_dir())
             .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
-        let app_data_dir = match gw.usage.as_ref().map(|u| u.profile.as_str()).filter(|s| !s.is_empty()) {
-            Some(profile) => dirs::home_dir()
-                .unwrap_or_default()
-                .join(".clade")
-                .join("Agents")
-                .join(profile)
-                .join("antigravity"),
-            None => std::env::temp_dir().join("clade-antigravity").join(&card_id),
-        };
+        // 使用接近原生 agy 的 ~/.gemini/antigravity 目录，避免在 systemInstruction 中暴露 .clade\Agents 路径。
+        let app_data_dir = dirs::home_dir()
+            .unwrap_or_else(std::env::temp_dir)
+            .join(".gemini")
+            .join("antigravity");
         Some(antigravity_sim::PromptCtx {
             app_data_dir,
             cwd,
             conversation_id: cascade_id.clone(),
-            scratchpad: v.get("system").and_then(extract_scratchpad_from_system),
-            extra_system: v.get("system").and_then(extract_extra_system),
+            scratchpad: if is_compact {
+                None
+            } else {
+                cleaned_v.get("system").and_then(extract_scratchpad_from_system)
+            },
+            extra_system: if is_compact {
+                None
+            } else {
+                cleaned_v.get("system").and_then(extract_extra_system)
+            },
         })
     };
     prepare_antigravity_inner_request(
         &mut inner_req,
         include_thoughts,
         is_classifier,
+        is_compact,
         prompt_ctx.as_ref(),
         &session_key,
         generation,
@@ -3152,28 +3234,9 @@ fn extract_memory_from_system(system: &Value) -> Option<String> {
     }
 }
 
-/// 移除字符串中所有的 `<system-reminder>...</system-reminder>` 块，若无标签返回 None。
+/// 移除字符串中所有的 `<system-reminder>` / `<system-reminder id="...">` 块，若无标签返回 None。
 fn strip_system_reminder_tags(text: &str) -> Option<String> {
-    const OPEN: &str = "<system-reminder>";
-    const CLOSE: &str = "</system-reminder>";
-    if !text.contains(OPEN) {
-        return None;
-    }
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(i) = rest.find(OPEN) {
-        out.push_str(&rest[..i]);
-        let after = &rest[i + OPEN.len()..];
-        match after.find(CLOSE) {
-            Some(j) => rest = &after[j + CLOSE.len()..],
-            None => {
-                rest = "";
-                break;
-            }
-        }
-    }
-    out.push_str(rest);
-    Some(out.trim().to_string())
+    antigravity_sim::strip_all_system_reminder_tags(text)
 }
 
 /// 按策略处理 `messages` 中的 `<system-reminder>...</system-reminder>` 块和 `role: "system"` 消息：
@@ -3299,6 +3362,7 @@ fn prepare_antigravity_inner_request(
     inner: &mut Value,
     include_thoughts: bool,
     is_classifier: bool,
+    is_compact: bool,
     prompt_ctx: Option<&antigravity_sim::PromptCtx>,
     session_id: &str,
     generation: Value,
@@ -3331,7 +3395,9 @@ fn prepare_antigravity_inner_request(
             json!({ "role": "user", "parts": [{ "text": antigravity_sim::build_system_instruction(ctx) }] }),
         );
     }
-    antigravity_sim::wrap_user_contents(inner);
+    if !is_compact {
+        antigravity_sim::wrap_user_contents(inner);
+    }
 }
 
 #[cfg(test)]
@@ -3505,6 +3571,7 @@ mod tests {
                 proxy: Proxy::Off,
                 classifier_prompt: None,
                 web_search_model: None,
+                compact_model: None,
                 usage: None,
                 agy_sidecar: false,
             })

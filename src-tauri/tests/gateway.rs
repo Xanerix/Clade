@@ -373,6 +373,7 @@ fn forward() {
         proxy: Proxy::Env,
         classifier_prompt: None,
         web_search_model: None,
+        compact_model: None,
         usage: None,
         agy_sidecar: false,
     })
@@ -454,6 +455,7 @@ fn forward() {
         proxy: Proxy::Env,
         classifier_prompt: None,
         web_search_model: None,
+        compact_model: None,
         usage: None,
         agy_sidecar: false,
     })
@@ -494,6 +496,7 @@ fn openai_chat_forward() {
         proxy: Proxy::Env,
         classifier_prompt: None,
         web_search_model: None,
+        compact_model: None,
         usage: None,
         agy_sidecar: false,
     })
@@ -624,6 +627,7 @@ fn openai_responses_forward() {
         proxy: Proxy::Env,
         classifier_prompt: None,
         web_search_model: None,
+        compact_model: None,
         usage: None,
         agy_sidecar: false,
     })
@@ -712,6 +716,7 @@ fn gemini_native_vertex_global_forward() {
         proxy: Proxy::Off,
         classifier_prompt: None,
         web_search_model: None,
+        compact_model: None,
         usage: None,
         agy_sidecar: false,
     })
@@ -772,6 +777,7 @@ fn gemini_native_forward() {
         proxy: Proxy::Env,
         classifier_prompt: None,
         web_search_model: None,
+        compact_model: None,
         usage: None,
         agy_sidecar: false,
     })
@@ -860,6 +866,7 @@ fn log_in_use() {
         proxy: Proxy::Env,
         classifier_prompt: None,
         web_search_model: None,
+        compact_model: None,
         usage: None,
         agy_sidecar: false,
     };
@@ -888,6 +895,7 @@ fn id_collision() {
         proxy: Proxy::Env,
         classifier_prompt: None,
         web_search_model: None,
+        compact_model: None,
         usage: None,
         agy_sidecar: false,
     });
@@ -930,6 +938,7 @@ fn openai_oauth_card_forwards_codex_responses() {
         proxy: Proxy::Env,
         classifier_prompt: None,
         web_search_model: None,
+        compact_model: None,
         usage: None,
         agy_sidecar: false,
     })
@@ -1036,6 +1045,7 @@ fn antigravity_card_forwards_code_assist() {
         proxy: Proxy::Env,
         classifier_prompt: None,
         web_search_model: None,
+        compact_model: None,
         usage: None,
         agy_sidecar: false,
     })
@@ -1187,6 +1197,7 @@ fn antigravity_maps_tools_and_history() {
         proxy: Proxy::Env,
         classifier_prompt: None,
         web_search_model: None,
+        compact_model: None,
         usage: None,
         agy_sidecar: false,
     })
@@ -1285,6 +1296,7 @@ fn antigravity_slow_stream_opens_early_thinking() {
         proxy: Proxy::Env,
         classifier_prompt: None,
         web_search_model: None,
+        compact_model: None,
         usage: None,
         agy_sidecar: false,
     })
@@ -1436,6 +1448,7 @@ fn classifier_prompt_rewrite_unit_and_e2e() {
         proxy: Proxy::Env,
         classifier_prompt: Some("CUSTOM MINI CLASSIFIER".into()),
         web_search_model: None,
+        compact_model: None,
         usage: None,
         agy_sidecar: false,
     })
@@ -1581,6 +1594,7 @@ fn system_prompt_and_reminder_policies() {
         proxy: Proxy::Env,
         classifier_prompt: None,
         web_search_model: None,
+        compact_model: None,
         usage: None,
         agy_sidecar: false,
     })
@@ -1693,6 +1707,7 @@ fn web_search_e2e_antigravity_and_codex_oauth() {
         proxy: Proxy::Env,
         classifier_prompt: None,
         web_search_model: None,
+        compact_model: None,
         usage: None,
         agy_sidecar: false,
     })
@@ -1809,6 +1824,7 @@ fn antigravity_parallel_search_web_merges_turn_and_sets_part_signature() {
         proxy: Proxy::Env,
         classifier_prompt: None,
         web_search_model: None,
+        compact_model: None,
         usage: None,
         agy_sidecar: false,
     })
@@ -1899,6 +1915,7 @@ fn antigravity_search_web_mixed_round_and_non_stream() {
         proxy: Proxy::Env,
         classifier_prompt: None,
         web_search_model: None,
+        compact_model: None,
         usage: None,
         agy_sidecar: false,
     })
@@ -2054,6 +2071,7 @@ fn antigravity_search_web_multi_round_and_graceful_limit() {
         proxy: Proxy::Env,
         classifier_prompt: None,
         web_search_model: None,
+        compact_model: None,
         usage: None,
         agy_sidecar: false,
     })
@@ -2236,6 +2254,7 @@ fn live_openai_oauth_e2e() {
         proxy: Proxy::Env,
         classifier_prompt: None,
         web_search_model: None,
+        compact_model: None,
         usage: None,
         agy_sidecar: false,
     })
@@ -2353,6 +2372,7 @@ fn gateway_records_realtime_usage_to_sqlite() {
         proxy: Proxy::Env,
         classifier_prompt: None,
         web_search_model: None,
+        compact_model: None,
         usage: Some(gateway::UsageContext {
             profile: "dev".into(),
             project: "C:\\repo\\demo".into(),
@@ -2451,6 +2471,7 @@ fn gateway_monitor_stream_captures_dual_side_and_redacts_secrets() {
             proxy: Proxy::Env,
             classifier_prompt: None,
         web_search_model: None,
+        compact_model: None,
             usage: Some(gateway::UsageContext {
                 profile: "mon-dev".into(),
                 project: "C:\\proj".into(),
@@ -2604,6 +2625,7 @@ fn hosted_web_search_reroutes_and_exempts_system_prompt_policy() {
         proxy: Proxy::Env,
         classifier_prompt: None,
         web_search_model: Some(("missing-card".into(), "ws-resp".into())),
+        compact_model: None,
         usage: None,
         agy_sidecar: false,
     });
@@ -2627,6 +2649,7 @@ fn hosted_web_search_reroutes_and_exempts_system_prompt_policy() {
         proxy: Proxy::Env,
         classifier_prompt: None,
         web_search_model: Some(("search-resp".into(), "ws-resp".into())),
+        compact_model: None,
         usage: None,
         agy_sidecar: false,
     })
@@ -2703,6 +2726,7 @@ fn hosted_web_search_reroutes_and_exempts_system_prompt_policy() {
         proxy: Proxy::Env,
         classifier_prompt: None,
         web_search_model: None,
+        compact_model: None,
         usage: None,
         agy_sidecar: false,
     })
@@ -2725,6 +2749,264 @@ fn hosted_web_search_reroutes_and_exempts_system_prompt_policy() {
     assert_eq!(rec2.len(), 1);
     assert_eq!(rec2[0].0, "/api/v1/messages");
     assert_eq!(rec2[0].2["system"][0]["text"], "You run a web search for another Claude model.");
+}
+
+#[test]
+fn compact_request_routes_to_compact_model_and_exempts_custom_system() {
+    let seen: Seen = Arc::new(Mutex::new(Vec::new()));
+    let up = fake_upstream(seen.clone());
+
+    let main_card = Card {
+        id: "main-card".into(),
+        name: "Main".into(),
+        kind: CardKind::Api,
+        protocol: ApiFormat::Anthropic,
+        base_url: format!("http://127.0.0.1:{up}/api"),
+        auth: Auth::Bearer,
+        model_list: vec![CardModel { id: "main-m".into(), context: 200_000 }],
+        strip_system_prompt: None,
+        system_prompt_policy: Some(clade_lib::core::PromptPolicy::Custom { text: "MAIN CUSTOM SYSTEM".into() }),
+        preserve_memory_prompt: Some(false),
+        system_reminder_policy: None,
+    };
+    let compact_card = Card {
+        id: "compact-card".into(),
+        name: "Compact".into(),
+        kind: CardKind::Api,
+        protocol: ApiFormat::Anthropic,
+        base_url: format!("http://127.0.0.1:{up}/api"),
+        auth: Auth::Bearer,
+        model_list: vec![CardModel { id: "fast-summarizer".into(), context: 200_000 }],
+        strip_system_prompt: None,
+        system_prompt_policy: Some(clade_lib::core::PromptPolicy::Custom { text: "SHOULD NOT OVERRIDE COMPACT".into() }),
+        preserve_memory_prompt: Some(false),
+        system_reminder_policy: None,
+    };
+    let main_pub = gateway::model_id(&main_card.id, &main_card.model_list[0]);
+
+    // 无效 compact_model 启动时应报错
+    let bad = gateway::start(Config {
+        routes: vec![Route {
+            card: main_card.clone(),
+            auth: RouteAuth::ApiKey("k-main".into()),
+            protocol: ApiFormat::Anthropic,
+        }],
+        token: "tok-bad-cp".into(),
+        log: None,
+        proxy: Proxy::Env,
+        classifier_prompt: None,
+        web_search_model: None,
+        compact_model: Some(("missing-card".into(), "fast-summarizer".into())),
+        usage: None,
+        agy_sidecar: false,
+    });
+    assert!(bad.is_err());
+
+    let port = gateway::start(Config {
+        routes: vec![
+            Route {
+                card: main_card,
+                auth: RouteAuth::ApiKey("k-main".into()),
+                protocol: ApiFormat::Anthropic,
+            },
+            Route {
+                card: compact_card,
+                auth: RouteAuth::ApiKey("k-compact".into()),
+                protocol: ApiFormat::Anthropic,
+            },
+        ],
+        token: "tok-cp".into(),
+        log: None,
+        proxy: Proxy::Env,
+        classifier_prompt: None,
+        web_search_model: None,
+        compact_model: Some(("compact-card".into(), "fast-summarizer".into())),
+        usage: None,
+        agy_sidecar: false,
+    })
+    .unwrap();
+
+    let http = reqwest::blocking::Client::builder().no_proxy().build().unwrap();
+
+    // 1. 普通请求走主卡并应用 Custom system
+    let r1 = http
+        .post(format!("http://127.0.0.1:{port}/v1/messages"))
+        .bearer_auth("tok-cp")
+        .json(&json!({
+            "model": main_pub,
+            "max_tokens": 64,
+            "system": [{"type": "text", "text": "ORIGINAL"}],
+            "messages": [{"role": "user", "content": "hello"}]
+        }))
+        .send()
+        .unwrap();
+    assert_eq!(r1.status(), 200);
+    let _ = r1.text().unwrap();
+
+    // 2. /compact 请求改路由到 compact-card，且豁免主对话 Custom system 覆写
+    let r2 = http
+        .post(format!("http://127.0.0.1:{port}/v1/messages"))
+        .bearer_auth("tok-cp")
+        .json(&json!({
+            "model": main_pub,
+            "max_tokens": 2048,
+            "system": [{"type": "text", "text": "You are a helpful AI assistant tasked with summarizing conversations."}],
+            "messages": [
+                {"role": "user", "content": "fix bug"},
+                {"role": "assistant", "content": "done"},
+                {"role": "user", "content": "CRITICAL: Respond with TEXT ONLY. Do NOT call any tools.\n\n- Do NOT use Read, Bash, Grep, Glob, Edit, Write, or ANY other tool.\n\nYour task is to create a detailed summary of the conversation so far.\n\nREMINDER: Do NOT call any tools. Respond with plain text only."}
+            ]
+        }))
+        .send()
+        .unwrap();
+    assert_eq!(r2.status(), 200);
+    let _ = r2.text().unwrap();
+
+    let rec = seen.lock().unwrap();
+    assert_eq!(rec.len(), 2);
+    assert_eq!(rec[0].0, "/api/v1/messages");
+    assert_eq!(rec[0].1.get("authorization").unwrap(), "Bearer k-main");
+    assert_eq!(rec[0].2["model"], "main-m");
+    assert_eq!(rec[0].2["system"], "MAIN CUSTOM SYSTEM");
+
+    assert_eq!(rec[1].0, "/api/v1/messages");
+    assert_eq!(rec[1].1.get("authorization").unwrap(), "Bearer k-compact");
+    assert_eq!(rec[1].2["model"], "fast-summarizer");
+    assert_eq!(
+        rec[1].2["system"][0]["text"],
+        "You are a helpful AI assistant tasked with summarizing conversations."
+    );
+}
+
+#[test]
+fn antigravity_sanitizes_compact_and_continuation_requests() {
+    let seen: Seen = Default::default();
+    let up = fake_upstream(seen.clone());
+    let acard = Card {
+        id: "agy-compact".into(),
+        name: "Antigravity".into(),
+        kind: CardKind::Antigravity,
+        protocol: ApiFormat::GeminiNative,
+        base_url: format!("http://127.0.0.1:{up}/codeassist"),
+        auth: Auth::Bearer,
+        model_list: vec![CardModel { id: "gemini-4-neon-xhigh".into(), context: 1_000_000 }],
+        strip_system_prompt: None,
+        ..Default::default()
+    };
+    let creds = AntigravityCreds {
+        access_token: "agy-tok".into(),
+        refresh_token: "agy-ref".into(),
+        email: "dev@gmail.com".into(),
+        project_id: "proj-1".into(),
+        plan: "AI Pro".into(),
+        expires_at_ms: chrono::Utc::now().timestamp_millis() + 3_600_000,
+        updated_at_ms: chrono::Utc::now().timestamp_millis(),
+    };
+    let port = gateway::start(Config {
+        routes: vec![Route {
+            card: acard,
+            auth: RouteAuth::Antigravity(Arc::new(tokio::sync::Mutex::new(creds))),
+            protocol: ApiFormat::GeminiNative,
+        }],
+        token: "tok-agy-cp".into(),
+        log: None,
+        proxy: Proxy::Env,
+        classifier_prompt: None,
+        web_search_model: None,
+        compact_model: None,
+        usage: None,
+        agy_sidecar: false,
+    })
+    .unwrap();
+
+    let http = reqwest::blocking::Client::builder().no_proxy().build().unwrap();
+
+    // 1. 直接落到 Antigravity 的 /compact 请求：彻底清洗 Claude Code 压缩提示词与指纹
+    let r1 = http
+        .post(format!("http://127.0.0.1:{port}/v1/messages"))
+        .bearer_auth("tok-agy-cp")
+        .json(&json!({
+            "model": "cl-claude-agy-compact--gemini-4-neon-xhigh[1m]",
+            "max_tokens": 4096,
+            "stream": true,
+            "system": [
+                {"type": "text", "text": "You are a helpful AI assistant tasked with summarizing conversations."}
+            ],
+            "messages": [
+                {"role": "user", "content": "You are powered by the model cl-claude-agy-compact--gemini-4-neon-xhigh[1m].\nFix gateway."},
+                {"role": "assistant", "content": "Done."},
+                {"role": "user", "content": "CRITICAL: Respond with TEXT ONLY. Do NOT call any tools.\n\n- Do NOT use Read, Bash, Grep, Glob, Edit, Write, or ANY other tool.\n\nYour task is to create a detailed summary of the conversation so far.\n\nAdditional Instructions:\nKeep exact file paths.\n\nREMINDER: Do NOT call any tools. Respond with plain text only — an <analysis> block followed by a <summary> block."}
+            ]
+        }))
+        .send()
+        .unwrap();
+    assert_eq!(r1.status(), 200);
+    let _ = r1.text().unwrap();
+
+    // 2. /compact 之后的续接对话：续接模板转为 <CONTEXT_SUMMARY>，剥离 .clade 路径和工具指纹
+    let r2 = http
+        .post(format!("http://127.0.0.1:{port}/v1/messages"))
+        .bearer_auth("tok-agy-cp")
+        .json(&json!({
+            "model": "cl-claude-agy-compact--gemini-4-neon-xhigh[1m]",
+            "max_tokens": 4096,
+            "stream": true,
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "text",
+                            "text": "This session is being continued from a previous conversation that ran out of context. The summary below covers the earlier portion of the conversation.\n\n<system-reminder>\n<tools-used-before-summary>Read, Edit, Bash</tools-used-before-summary>\n</system-reminder>\nSummary:\nGateway fixed.\n\nIf you need specific details from before compaction (like exact code snippets, error messages, or content you generated), read the full transcript at: C:\\Users\\u\\.clade\\Agents\\antigravity\\projects\\s.jsonl\nContinue the conversation from where it left off without asking the user any further questions. Pick up the last task as if the break never happened."
+                        },
+                        {
+                            "type": "text",
+                            "text": "<system-reminder>\nPostCompact [ok]\n</system-reminder>"
+                        }
+                    ]
+                }
+            ]
+        }))
+        .send()
+        .unwrap();
+    assert_eq!(r2.status(), 200);
+    let _ = r2.text().unwrap();
+
+    let rec = seen.lock().unwrap();
+    assert_eq!(rec.len(), 2);
+
+    // 验证第 1 条（/compact 压缩请求）上游报文
+    let up1 = &rec[0].2["request"];
+    let sys1 = up1["systemInstruction"]["parts"][0]["text"].as_str().unwrap();
+    assert!(!sys1.contains("claude_code_instructions"), "{sys1}");
+    assert!(!sys1.contains(".clade"), "{sys1}");
+    assert!(!sys1.contains("summarizing conversations"), "{sys1}");
+
+    let contents1 = up1["contents"].as_array().unwrap();
+    let first_user = contents1[0]["parts"][0]["text"].as_str().unwrap();
+    assert!(!first_user.contains("cl-claude-"), "{first_user}");
+    assert!(first_user.contains("gemini-4-neon-xhigh"), "{first_user}");
+
+    let compact_msg = contents1.last().unwrap()["parts"][0]["text"].as_str().unwrap();
+    assert!(!compact_msg.contains("CRITICAL: Respond with TEXT ONLY"), "{compact_msg}");
+    assert!(!compact_msg.contains("Read, Bash, Grep, Glob, Edit, Write"), "{compact_msg}");
+    assert!(!compact_msg.starts_with("<USER_REQUEST>"), "compact 提示不应套 <USER_REQUEST>：{compact_msg}");
+    assert!(compact_msg.contains("Write a continuation summary"), "{compact_msg}");
+    assert!(compact_msg.contains("Keep exact file paths."), "{compact_msg}");
+    assert!(compact_msg.contains("<summary></summary>"), "{compact_msg}");
+
+    // 验证第 2 条（/compact 后续接请求）上游报文
+    let up2 = &rec[1].2["request"];
+    let parts2 = up2["contents"][0]["parts"].as_array().unwrap();
+    assert_eq!(parts2.len(), 1, "{parts2:?}");
+    let cont_text = parts2[0]["text"].as_str().unwrap();
+    assert!(cont_text.starts_with("<CONTEXT_SUMMARY>"), "{cont_text}");
+    assert!(cont_text.contains("Gateway fixed."), "{cont_text}");
+    assert!(!cont_text.contains("This session is being continued"), "{cont_text}");
+    assert!(!cont_text.contains("tools-used-before-summary"), "{cont_text}");
+    assert!(!cont_text.contains(".clade"), "{cont_text}");
+    assert!(!cont_text.contains("Pick up the last task"), "{cont_text}");
+    assert!(!cont_text.contains("PostCompact"), "{cont_text}");
 }
 
 

@@ -14,10 +14,11 @@ Windows 专用的 [Claude Code](https://docs.anthropic.com/en/docs/claude-code) 
   - **Claude 官方卡**：每个官方卡对应独立凭据目录（`~/.clade/Cards/<id>`），一次 `claude auth login --claudeai` 即可供多个环境共用，也支持不选卡直接沿用全局 `~/.claude` 登录。
   - **OpenAI 登录卡（Codex OAuth）**：ChatGPT Plus/Pro 订阅账号，支持浏览器 PKCE 登录与设备码登录、模型拉取与额度查询。
   - **Antigravity 登录卡（Cloud Code Assist）**：Google Antigravity 账号，支持浏览器 PKCE 登录、模型拉取、额度查询与退出撤销；流式长思考期间支持抢先开启 `thinking` 块与 SSE `ping` 保活。
-  - **额度与过期提示**：官方账号与 OAuth 登录卡可在界面查看额度进度条与登录到期时间（到期前 7 天标红）。
+  - **AI Studio 网页账户卡**：Google AI Studio 网页账号，支持粘贴 Cookie / cURL / storage-state，或直接从本机 Chrome Profile 导入；由内置的 AIStudio2API sidecar 完成 WAA proof、网页协议与 Anthropic 适配。Chrome 导入会保存 OAuth 与 DBSC 续签材料，sidecar 运行时每 30 秒轮换 DBSC 会话、WAA 会话约 12 小时自动刷新，clade 每 30 秒把更新后的 storage-state 写回凭据管理器。支持多账号选择、模型拉取、套餐显示，只能用于聚合模式。需要本地构建 `aistudio2api.exe`（`bun run build:aistudio-sidecar`）。
+  - **额度与过期提示**：官方账号与 OAuth 登录卡可在界面查看额度进度条与登录到期时间（到期前 7 天标红）；AI Studio 没有额度查询接口，用尽时由上游返回 429。
 - **直连与本地聚合网关**
   - **直连模式**：绑定单张 Anthropic 协议第三方卡、官方卡或全局 `~/.claude` 登录。
-  - **聚合模式**：组合多张非官方卡（第三方 4 协议 / OpenAI OAuth / Antigravity OAuth），由 `clade.exe` 在本机随机端口启动临时 HTTP 网关（随会话退出自动关闭），实现跨卡分配 5 个模型位与 `/model` 实时切换；支持 OpenAI Responses / Codex OAuth 与 Gemini 协议的原生 Web Search 映射；Claude 进程只持有一次性随机 token，真实密钥与 OAuth 凭据均不出网关。
+  - **聚合模式**：组合多张非官方卡（第三方 4 协议 / OpenAI OAuth / Antigravity OAuth / AI Studio），由 `clade.exe` 在本机随机端口启动临时 HTTP 网关（随会话退出自动关闭），实现跨卡分配 5 个模型位与 `/model` 实时切换；支持 OpenAI Responses / Codex OAuth 与 Gemini 协议的原生 Web Search 映射；Claude 进程只持有一次性随机 token，真实密钥与 OAuth 凭据均不出网关。
   - **网关提示词改写**（聚合模式，优先级：`环境 > 模型卡 > 全局 > 卡类型默认`）：支持替换 auto 模式分类器提示词（附精简模板）、控制主对话顶层 `system`（保留 / 剥离 / 自定义，自动保留 scratchpad 并可选保留 `# Memory`）以及 `messages` 中的 `<system-reminder>` / `role: "system"` 块。
 - **本地 Token 用量记录与统计分析**
   - **混合采集与去重**：聚合网关实时写入明细，同时支持增量扫描 `~/.claude/projects` 与各环境 `projects/` 下的 Claude Code 会话 JSONL 日志（补齐官方账号、第三方直连与历史记录）并自动去重；数据存放在 `~/.clade/usage.db`（SQLite WAL 模式，支持多会话并发写入）。
@@ -51,6 +52,12 @@ clade                            # 打开 GUI
 clade <profile> [claude 参数...]  # 在当前工作目录启动指定环境
 ```
 
+AI Studio 卡的 sidecar 不提交到仓库。首次使用前，把 AIStudio2API 源码放在同级目录（或设置 `AISTUDIO2API_PATH`），然后运行：
+
+```powershell
+bun run build:aistudio-sidecar   # 首次会下载 llvm-mingw、SpiderMonkey、libwebp 并构建管理端
+```
+
 ## 数据目录结构
 
 ```text
@@ -73,7 +80,7 @@ clade <profile> [claude 参数...]  # 在当前工作目录启动指定环境
 密钥与 OAuth 凭据全部存于 Windows 凭据管理器（服务名 `clade`）：
 
 - 第三方 API Key：`card:<卡 id>`
-- OpenAI / Antigravity OAuth 凭据：`oauth:<卡 id>`（超长自动分片为 `oauth:<卡 id>:<idx>`）
+- OpenAI / Antigravity OAuth 凭据与 AI Studio storage state：`oauth:<卡 id>`（超长自动分片为 `oauth:<卡 id>:<idx>`）
 
 ## 注意事项与免责声明
 

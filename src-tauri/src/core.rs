@@ -211,6 +211,9 @@ pub enum CardKind {
     /// Antigravity (Google Cloud Code Assist) OAuth 登录卡：凭据存在 Windows 凭据管理器，只能用于聚合模式
     #[serde(rename = "antigravity")]
     Antigravity,
+    /// Google AI Studio 网页账户卡：Cookie 存在 Windows 凭据管理器，生成交给 AIStudio2API sidecar，只能用于聚合模式
+    #[serde(rename = "ai_studio")]
+    AiStudio,
 }
 
 pub const DEFAULT_CONTEXT: u64 = 200_000;
@@ -313,6 +316,9 @@ pub struct Profile {
     /// 聚合模式本地网关处理 Claude Code 托管 WebSearch 专用请求时改路由到的模型，为空跟随请求模型
     #[serde(default)]
     pub web_search_model: Pick,
+    /// 聚合模式本地网关处理 Claude Code `/compact` 上下文压缩请求时改路由到的模型，为空跟随请求模型
+    #[serde(default)]
+    pub compact_model: Pick,
     /// 聚合模式本地网关替换 auto 模式分类器提示词的覆盖：None 跟随全局，Some("") 不替换，Some(非空) 用自定义内容
     pub classifier_prompt: Option<String>,
     /// 聚合模式本地网关对主对话顶层 system 的覆盖策略（优先级：Profile > 模型卡 > 全局 > 卡类型默认）
@@ -363,6 +369,7 @@ impl Default for Profile {
             models: Picks::default(),
             classifier_model: Pick::default(),
             web_search_model: Pick::default(),
+            compact_model: Pick::default(),
             classifier_prompt: None,
             system_prompt_policy: None,
             preserve_memory_prompt: None,
@@ -573,6 +580,8 @@ pub struct Slots<'a> {
     pub classifier: Option<ModelRef<'a>>,
     /// 仅聚合模式生效：托管 WebSearch 专用请求改路由的目标模型
     pub web_search: Option<ModelRef<'a>>,
+    /// 仅聚合模式生效：`/compact` 上下文压缩请求改路由的目标模型
+    pub compact: Option<ModelRef<'a>>,
 }
 
 /// profile 实际用哪种连接。
@@ -627,6 +636,11 @@ fn resolve_slots<'a>(p: &Profile, cards: &[&'a Card], direct: bool) -> Result<Sl
         } else {
             one("联网搜索模型", &p.web_search_model)?
         },
+        compact: if direct {
+            None
+        } else {
+            one("上下文压缩模型", &p.compact_model)?
+        },
     })
 }
 
@@ -644,6 +658,9 @@ pub fn resolve<'a>(store: &'a Store, p: &Profile) -> Result<Conn<'a>> {
             }
             if card.kind == CardKind::Antigravity {
                 bail!("Antigravity 登录卡只能用于聚合模式");
+            }
+            if card.kind == CardKind::AiStudio {
+                bail!("AI Studio 网页账户卡只能用于聚合模式");
             }
             if card.protocol != ApiFormat::Anthropic {
                 bail!("非 Anthropic 协议的卡只能用于聚合模式");
@@ -1800,6 +1817,9 @@ pub fn delete_card(store: &mut Store, id: &str) -> Result<()> {
         Some(CardKind::Antigravity) => {
             crate::antigravity::logout(id, &store.global)?;
         }
+        Some(CardKind::AiStudio) => {
+            crate::aistudio::logout(id)?;
+        }
         _ => {}
     }
     store.cards.retain(|c| c.id != id);
@@ -1848,6 +1868,7 @@ pub fn card_auth_status(id: &str) -> Result<AuthStatus> {
         match c.kind {
             CardKind::OpenAiOAuth => return crate::openai_oauth::auth_status(id),
             CardKind::Antigravity => return crate::antigravity::auth_status(id),
+            CardKind::AiStudio => return crate::aistudio::auth_status(id),
             CardKind::Api => bail!("第三方 API 卡 {id} 不支持查询登录状态"),
             CardKind::Official => {}
         }
@@ -1872,6 +1893,7 @@ pub fn card_logout(id: &str) -> Result<()> {
         match c.kind {
             CardKind::OpenAiOAuth => return crate::openai_oauth::logout(id),
             CardKind::Antigravity => return crate::antigravity::logout(id, &store.global),
+            CardKind::AiStudio => return crate::aistudio::logout(id),
             CardKind::Api => bail!("第三方 API 卡 {id} 不支持退出登录"),
             CardKind::Official => {}
         }
@@ -1917,6 +1939,10 @@ pub fn usage(card: &str) -> Result<Usage> {
             match c.kind {
                 CardKind::OpenAiOAuth => return crate::openai_oauth::fetch_usage_blocking(card, &store.global),
                 CardKind::Antigravity => return crate::antigravity::fetch_usage_blocking(card, &store.global),
+                CardKind::AiStudio => {
+                    // AI Studio 没有额度查询 RPC，429 由 sidecar 处理；这里只显示空窗口。
+                    return Ok(Usage { windows: vec![], fetched_at_ms: 0, credential_expires_at: String::new() });
+                }
                 _ => {}
             }
         }
@@ -2816,6 +2842,11 @@ pub fn command(name: &str, cwd: &Path, extra: &[String]) -> Result<Command> {
                             .with_context(|| format!("Antigravity 登录卡 {} 还没有登录", c.id))?;
                         crate::gateway::RouteAuth::Antigravity(std::sync::Arc::new(tokio::sync::Mutex::new(creds)))
                     }
+                    CardKind::AiStudio => {
+                        let creds = crate::aistudio::load_creds(&c.id)?
+                            .with_context(|| format!("AI Studio 卡 {} 还没有导入 Cookie", c.id))?;
+                        crate::gateway::RouteAuth::AiStudio(crate::aistudio::AiStudioRoute::new(c.id.clone(), creds, store.global.clone()))
+                    }
                     _ => {
                         let key = get_key(&c.id)?.with_context(|| format!("模型卡 {} 还没有 API key", c.id))?;
                         crate::gateway::RouteAuth::ApiKey(key)
@@ -2834,6 +2865,7 @@ pub fn command(name: &str, cwd: &Path, extra: &[String]) -> Result<Command> {
                 proxy,
                 classifier_prompt: effective_classifier_prompt(&store.global, p),
                 web_search_model: slots.web_search.map(|(c, m)| (c.id.clone(), m.id.clone())),
+                compact_model: slots.compact.map(|(c, m)| (c.id.clone(), m.id.clone())),
                 usage: Some(crate::gateway::UsageContext {
                     profile: p.name.clone(),
                     project: cwd.display().to_string(),
@@ -3291,6 +3323,23 @@ CALL :find_dp0
     }
 
     #[test]
+    fn resolve_rejects_ai_studio_in_direct_mode() {
+        let card = Card {
+            id: "ai".into(),
+            kind: CardKind::AiStudio,
+            model_list: vec![CardModel { id: "m".into(), context: 200_000 }],
+            ..Default::default()
+        };
+        let store = Store { version: STORE_VERSION, global: Global::default(), cards: vec![card], profiles: vec![] };
+        let p = Profile { name: "p".into(), mode: Mode::Direct, card: "ai".into(), ..Default::default() };
+        let err = match resolve(&store, &p) {
+            Err(e) => e.to_string(),
+            Ok(_) => panic!("AI Studio 卡不应允许直连"),
+        };
+        assert!(err.contains("AI Studio"), "{err}");
+    }
+
+    #[test]
     fn resolve_validates_web_search_model_in_aggregate_only() {
         let card_a = Card {
             id: "a".into(),
@@ -3355,13 +3404,33 @@ CALL :find_dp0
         p.web_search_model = Pick { card: "b".into(), id: "missing".into() };
         assert!(resolve(&store, &p).is_err());
 
-        // 直连模式：忽略残留的 web_search_model，不误报错
+        // 直连模式：忽略残留的 web_search_model 与 compact_model，不误报错
+        p.compact_model = Pick { card: "b".into(), id: "missing".into() };
         p.mode = Mode::Direct;
         p.card = "a".into();
         match resolve(&store, &p).unwrap() {
-            Conn::Direct(_, slots) => assert!(slots.web_search.is_none()),
+            Conn::Direct(_, slots) => {
+                assert!(slots.web_search.is_none());
+                assert!(slots.compact.is_none());
+            }
             _ => panic!("expected direct"),
         }
+
+        // 聚合模式：合法的跨卡上下文压缩模型位
+        p.mode = Mode::Aggregate;
+        p.cards = vec!["a".into(), "b".into()];
+        p.web_search_model = Pick::default();
+        p.compact_model = Pick { card: "b".into(), id: "search-m".into() };
+        match resolve(&store, &p).unwrap() {
+            Conn::Aggregate(_, slots) => {
+                let (c, m) = slots.compact.expect("应解析出上下文压缩模型位");
+                assert_eq!(c.id, "b");
+                assert_eq!(m.id, "search-m");
+            }
+            _ => panic!("expected aggregate"),
+        }
+        p.compact_model = Pick { card: "b".into(), id: "missing".into() };
+        assert!(resolve(&store, &p).is_err());
     }
 }
 

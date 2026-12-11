@@ -563,12 +563,14 @@ export default function App() {
               <div className="acct-line">
                 <span className="acct-email">
                   {auth?.loggedIn
-                    ? auth.email || auth.orgName || (c.kind === "antigravity" ? "Google 账号" : "已登录")
+                    ? auth.email || auth.orgName || (c.kind === "antigravity" ? "Google 账号" : c.kind === "ai_studio" ? "AI Studio 账户" : "已登录")
                     : c.kind === "official"
                       ? "Claude 官方"
                       : c.kind === "openai_oauth"
                         ? "OpenAI 登录"
-                        : "Antigravity"}
+                        : c.kind === "ai_studio"
+                          ? "AI Studio"
+                          : "Antigravity"}
                 </span>
               </div>
             ) : (

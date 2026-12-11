@@ -575,6 +575,7 @@ export function UsagePanel({
   const [error, setError] = useState("");
   const isOpenAi = kind === "openai_oauth";
   const isAntigravity = kind === "antigravity";
+  const isAiStudio = kind === "ai_studio";
 
   async function refresh() {
     setUsage("loading");
@@ -612,7 +613,9 @@ export function UsagePanel({
             ? "ChatGPT 没有返回额度信息（可能不是 Plus/Pro 订阅账号）"
             : isAntigravity
               ? "Antigravity 没有返回额度信息"
-              : "claude 没有返回额度（可能没登录，或者不是订阅账号）"}
+              : isAiStudio
+                ? "AI Studio 没有额度查询接口；用尽时上游会返回 429"
+                : "claude 没有返回额度（可能没登录，或者不是订阅账号）"}
         </span>
       ) : null}
 
@@ -633,7 +636,9 @@ export function UsagePanel({
               ? "ChatGPT 订阅接口，不花额度"
               : isAntigravity
                 ? "Antigravity 接口，不花额度"
-                : "claude -p /usage，不花 token"}
+                : isAiStudio
+                  ? "AI Studio 网页账户按模型每日限额"
+                  : "claude -p /usage，不花 token"}
           </span>
           <button type="button" className="btn btn-ghost btn-sm" disabled={usage === "loading"} onClick={refresh}>
             {usage === "loading" ? "查询中…" : "刷新"}

@@ -10,6 +10,8 @@ import {
   DEFAULT_CONTEXT,
   isLoginCardKind,
   usesCard,
+  type AiStudioChromeProfile,
+  type AiStudioCookieChoice,
   type ApiFormat,
   type AuthStatus,
   type Card,
@@ -79,6 +81,16 @@ export default function CardForm({
   const [browserWaiting, setBrowserWaiting] = useState(false);
   const [device, setDevice] = useState<DeviceFlowStart | null>(null);
   const [msg, setMsg] = useState<Msg>(null);
+  const [aiEmail, setAiEmail] = useState("");
+  const [aiSource, setAiSource] = useState("");
+  const [aiAuthUser, setAiAuthUser] = useState(0);
+  const [aiImporting, setAiImporting] = useState(false);
+  const [aiScanning, setAiScanning] = useState(false);
+  const [aiChoices, setAiChoices] = useState<AiStudioCookieChoice[]>([]);
+  const [aiChromeProfiles, setAiChromeProfiles] = useState<AiStudioChromeProfile[]>([]);
+  const [aiChromeLoading, setAiChromeLoading] = useState(false);
+  const [aiChromeImporting, setAiChromeImporting] = useState(false);
+  const [fetchedContext, setFetchedContext] = useState<Record<string, number>>({});
   const closingRef = useRef(false);
   const idInputRef = useRef<HTMLInputElement>(null);
   const baseUrlInputRef = useRef<HTMLInputElement>(null);
@@ -86,6 +98,7 @@ export default function CardForm({
   const official = form.kind === "official";
   const openaiOauth = form.kind === "openai_oauth";
   const antigravity = form.kind === "antigravity";
+  const aiStudio = form.kind === "ai_studio";
   const isApi = form.kind === "api";
   const isLoginCard = isLoginCardKind(form.kind);
   const isAnthropic = form.protocol === "anthropic";
@@ -116,7 +129,11 @@ export default function CardForm({
   const set = <K extends keyof Card>(k: K, v: Card[K]) => setForm((f) => ({ ...f, [k]: v }));
   const inList = (id: string) => form.modelList.some((m) => m.id === id);
   const addModel = (id: string) =>
-    setForm((f) => (f.modelList.some((m) => m.id === id) ? f : { ...f, modelList: [...f.modelList, { id, context: DEFAULT_CONTEXT }] }));
+    setForm((f) =>
+      f.modelList.some((m) => m.id === id)
+        ? f
+        : { ...f, modelList: [...f.modelList, { id, context: fetchedContext[id] ?? DEFAULT_CONTEXT }] },
+    );
   const removeModel = (id: string) => setForm((f) => ({ ...f, modelList: f.modelList.filter((m) => m.id !== id) }));
   const setContext = (id: string, context: number) =>
     setForm((f) => ({ ...f, modelList: f.modelList.map((m): CardModel => (m.id === id ? { ...m, context } : m)) }));
@@ -215,6 +232,13 @@ export default function CardForm({
   async function fetchModels() {
     setFetching(true);
     try {
+      if (aiStudio) {
+        const list = await invoke<CardModel[]>("aistudio_fetch_models", { id: form.id });
+        setFetchedContext(Object.fromEntries(list.map((m) => [m.id, m.context])));
+        setFetched(list.map((m) => m.id));
+        setMsg({ text: list.length ? `拉到 ${list.length} 个模型，点击勾选加入清单` : "AI Studio 没有返回可用模型" });
+        return;
+      }
       const list = await invoke<string[]>("fetch_models", {
         baseUrl: form.baseUrl,
         protocol: form.protocol,
@@ -228,6 +252,91 @@ export default function CardForm({
       fail(e);
     } finally {
       setFetching(false);
+    }
+  }
+
+  async function importAiCookies(authUser = aiAuthUser, email = aiEmail.trim()) {
+    if (!card) return;
+    setAiImporting(true);
+    try {
+      const st = await invoke<AuthStatus>("aistudio_import_cookies", {
+        id: card.id,
+        source: aiSource,
+        email: email || null,
+        authUser,
+      });
+      setAuth(st);
+      onAuthUpdated?.(card.id, st);
+      setAiSource("");
+      setAiChoices([]);
+      setAiEmail(email);
+      setAiAuthUser(authUser);
+      setMsg({ text: `已导入 ${st.email || "AI Studio 账户"}` });
+    } catch (e) {
+      fail(e);
+    } finally {
+      setAiImporting(false);
+    }
+  }
+
+  async function scanChromeProfiles() {
+    if (!card) return;
+    setAiChromeLoading(true);
+    setAiChromeProfiles([]);
+    try {
+      const list = await invoke<AiStudioChromeProfile[]>("aistudio_chrome_profiles");
+      setAiChromeProfiles(list);
+      setMsg({
+        text: list.length ? "选择要从 Chrome 导入的账户" : "本机 Chrome 没有可导入的 Google 账户",
+        bad: list.length === 0,
+      });
+    } catch (e) {
+      fail(e);
+    } finally {
+      setAiChromeLoading(false);
+    }
+  }
+
+  async function importChromeProfile(profile: AiStudioChromeProfile) {
+    if (!card) return;
+    setAiChromeImporting(true);
+    try {
+      const st = await invoke<AuthStatus>("aistudio_import_chrome", {
+        id: card.id,
+        profileId: profile.id,
+        email: profile.email,
+      });
+      setAuth(st);
+      onAuthUpdated?.(card.id, st);
+      setAiChromeProfiles([]);
+      setMsg({ text: `已从 Chrome 导入 ${st.email || profile.email}` });
+    } catch (e) {
+      fail(e);
+    } finally {
+      setAiChromeImporting(false);
+    }
+  }
+
+  async function scanAiCookies() {
+    if (!card) return;
+    setAiScanning(true);
+    setAiChoices([]);
+    try {
+      const list = await invoke<AiStudioCookieChoice[]>("aistudio_discover_cookies", { source: aiSource });
+      if (list.length === 0) {
+        setMsg({ text: "没有识别到 Google 账号，检查 Cookie 是否有效", bad: true });
+        return;
+      }
+      if (list.length === 1) {
+        await importAiCookies(list[0].authUser, list[0].email);
+        return;
+      }
+      setAiChoices(list);
+      setMsg({ text: "检测到包含多个账号，请选择要导入的账号" });
+    } catch (e) {
+      fail(e);
+    } finally {
+      setAiScanning(false);
     }
   }
 
@@ -316,7 +425,9 @@ export default function CardForm({
         ? "会退出登录并从 Windows 凭据管理器里删掉这张卡的 OpenAI 登录凭据。"
         : antigravity
           ? "会尝试撤销服务器端授权，并从 Windows 凭据管理器里删掉这张卡的 Antigravity 登录凭据。"
-          : "会同时从凭据管理器里删掉这张卡的 API key。";
+          : aiStudio
+            ? "会从 Windows 凭据管理器里删掉这张卡的 AI Studio Cookie。"
+            : "会同时从凭据管理器里删掉这张卡的 API key。";
     const ok = await ask(what, { title: `删除模型卡 ${card.id}？`, kind: "warning", okLabel: "删除", cancelLabel: "取消" });
     if (!ok) return;
     try {
@@ -397,6 +508,7 @@ export default function CardForm({
                       <option value="official">Claude 官方</option>
                       <option value="openai_oauth">OpenAI 登录</option>
                       <option value="antigravity">Antigravity 登录</option>
+                      <option value="ai_studio">AI Studio 网页账户</option>
                     </select>
                   </div>
                 ) : (
@@ -404,7 +516,7 @@ export default function CardForm({
                     <label>显示名</label>
                     <input
                       value={form.name}
-                      placeholder={official ? "Claude Max" : openaiOauth ? "ChatGPT Plus" : antigravity ? "Antigravity" : "DeepSeek"}
+                      placeholder={official ? "Claude Max" : openaiOauth ? "ChatGPT Plus" : antigravity ? "Antigravity" : aiStudio ? "AI Studio" : "DeepSeek"}
                       onChange={(e) => set("name", e.target.value)}
                     />
                   </div>
@@ -416,7 +528,7 @@ export default function CardForm({
                     className="mono"
                     value={form.id}
                     disabled={!isNew}
-                    placeholder={official ? "claude-max" : openaiOauth ? "chatgpt-pro" : antigravity ? "antigravity" : "deepseek"}
+                    placeholder={official ? "claude-max" : openaiOauth ? "chatgpt-pro" : antigravity ? "antigravity" : aiStudio ? "ai-studio" : "deepseek"}
                     onChange={(e) => set("id", e.target.value.toLowerCase())}
                   />
                 </div>
@@ -427,7 +539,7 @@ export default function CardForm({
                   <label>显示名</label>
                   <input
                     value={form.name}
-                    placeholder={official ? "例如 Claude 备用" : openaiOauth ? "例如 ChatGPT 主号" : antigravity ? "例如 Antigravity 主号" : "例如 DeepSeek"}
+                    placeholder={official ? "例如 Claude 备用" : openaiOauth ? "例如 ChatGPT 主号" : antigravity ? "例如 Antigravity 主号" : aiStudio ? "例如 AI Studio 主号" : "例如 DeepSeek"}
                     onChange={(e) => set("name", e.target.value)}
                   />
                 </motion.div>
@@ -520,7 +632,7 @@ export default function CardForm({
                 <motion.div className="set-card" variants={tabMotion.card}>
                   <div className="set-row">
                     {isNew ? (
-                      <span className="set-sub">请先保存这张卡，再进行账号登录。</span>
+                      <span className="set-sub">请先保存这张卡，{aiStudio ? "再导入 Cookie。" : "再进行账号登录。"}</span>
                     ) : (
                       <>
                         <div className="acct-line">
@@ -534,7 +646,7 @@ export default function CardForm({
                             </span>
                           ) : auth?.loggedIn ? (
                             <span className="acct-email" style={{ fontSize: 13, color: "var(--ink)" }}>
-                              {auth.email || auth.orgName || (antigravity ? "Google 账号" : "已登录")}
+                              {auth.email || auth.orgName || (antigravity ? "Google 账号" : aiStudio ? "AI Studio 账户" : "已登录")}
                             </span>
                           ) : (
                             <span className="set-sub">未登录</span>
@@ -605,6 +717,132 @@ export default function CardForm({
                       </>
                     )}
                   </div>
+
+                  {aiStudio && !isNew && (
+                    <div className="set-pad">
+                      <div className="set-title">导入 Cookie</div>
+                      <div className="field">
+                        <label>Google 邮箱（可选）</label>
+                        <input
+                          value={aiEmail}
+                          onChange={(e) => setAiEmail(e.target.value)}
+                          placeholder="留空时按 Cookie 自动识别"
+                          autoComplete="off"
+                        />
+                      </div>
+                      <div className="field">
+                        <label>Google 多账号序号</label>
+                        <input
+                          type="number"
+                          min={0}
+                          max={9}
+                          value={aiAuthUser}
+                          onChange={(e) => setAiAuthUser(Math.max(0, Math.min(9, Number(e.target.value) || 0)))}
+                        />
+                      </div>
+                      <div className="field">
+                        <label>Cookie 或文件路径</label>
+                        <textarea
+                          value={aiSource}
+                          onChange={(e) => setAiSource(e.target.value)}
+                          placeholder="粘贴 Cookie 请求头、Cookie-Editor JSON 或 Netscape cookies.txt；也可以填本机文件路径"
+                          rows={4}
+                          spellCheck={false}
+                          style={{
+                            width: "100%",
+                            resize: "vertical",
+                            fontFamily: "var(--mono, monospace)",
+                            fontSize: 12,
+                            padding: "8px 10px",
+                            borderRadius: 8,
+                            border: "1px solid var(--line)",
+                            background: "var(--bg)",
+                            color: "var(--ink)",
+                          }}
+                        />
+                      </div>
+                      <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
+                        <button
+                          type="button"
+                          className="btn btn-primary btn-sm"
+                          disabled={aiImporting || aiScanning || !aiSource.trim()}
+                          onClick={() => void scanAiCookies()}
+                        >
+                          {aiScanning ? "检测账号中…" : aiImporting ? "导入中…" : "导入 Cookie"}
+                        </button>
+                      </div>
+                      {aiChoices.length > 0 && (
+                        <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                          <span className="set-sub" style={{ color: "var(--ink)" }}>
+                            检测到包含多个账号，请选择要导入的账号
+                          </span>
+                          {aiChoices.map((c) => (
+                            <button
+                              key={`${c.email}-${c.authUser}`}
+                              type="button"
+                              className="choice-tile"
+                              disabled={!!c.restricted || aiImporting}
+                              style={{ height: "auto", minHeight: 40, justifyContent: "flex-start", padding: "8px 10px" }}
+                              onClick={() => void importAiCookies(c.authUser, c.email)}
+                            >
+                              <span style={{ display: "flex", flexDirection: "column", alignItems: "flex-start", gap: 2 }}>
+                                <span className="c-name">{c.email}</span>
+                                <span className="set-sub" style={{ fontSize: 11 }}>
+                                  /u/{c.authUser}
+                                  {c.benefitTier ? ` · ${c.benefitTier}` : ""}
+                                  {c.deviceBound ? " · 设备绑定会话" : ""}
+                                  {c.restricted ? ` · ${c.restricted}` : ""}
+                                </span>
+                              </span>
+                            </button>
+                          ))}
+                        </div>
+                      )}
+                      <span className="set-sub">
+                        在已登录 AI Studio 的浏览器里用 Cookie-Editor 导出，或从 DevTools 复制 cURL / Cookie 请求头。同时登录多个 Google 账号时用「多账号序号」选择：0 = 默认账号，1 = 第二个（对应网址里的 /u/0、/u/1）。Cookie 存在 Windows 凭据管理器。
+                      </span>
+                      <div style={{ display: "flex", gap: 8, justifyContent: "flex-end", marginTop: 4 }}>
+                        <button
+                          type="button"
+                          className="btn btn-sm"
+                          disabled={aiChromeLoading || aiChromeImporting}
+                          onClick={() => void scanChromeProfiles()}
+                        >
+                          {aiChromeLoading ? "读取 Chrome…" : aiChromeImporting ? "导入中…" : "从本机 Chrome 导入"}
+                        </button>
+                      </div>
+                      {aiChromeProfiles.length > 0 && (
+                        <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                          <span className="set-sub" style={{ color: "var(--ink)" }}>
+                            选择要导入的 Chrome 账户
+                          </span>
+                          {aiChromeProfiles.map((p) => (
+                            <button
+                              key={p.id}
+                              type="button"
+                              className="choice-tile"
+                              disabled={!!p.restricted || aiChromeImporting}
+                              style={{ height: "auto", minHeight: 40, justifyContent: "flex-start", padding: "8px 10px" }}
+                              onClick={() => void importChromeProfile(p)}
+                            >
+                              <span style={{ display: "flex", flexDirection: "column", alignItems: "flex-start", gap: 2 }}>
+                                <span className="c-name">{p.email || p.displayName || p.profile}</span>
+                                <span className="set-sub" style={{ fontSize: 11 }}>
+                                  {p.profile}
+                                  {p.benefitTier ? ` · ${p.benefitTier}` : ""}
+                                  {p.imported ? " · 已导入" : ""}
+                                  {p.restricted ? ` · ${p.restricted}` : ""}
+                                </span>
+                              </span>
+                            </button>
+                          ))}
+                        </div>
+                      )}
+                      <span className="set-sub">
+                        Chrome 导入会保存 OAuth 与 DBSC 续签材料；sidecar 运行时会自动轮换 DBSC 会话，WAA 会话约 12 小时自动刷新。
+                      </span>
+                    </div>
+                  )}
 
                   <CollapseBox open={!isNew && !!device}>
                     {!isNew && device && (

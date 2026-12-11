@@ -36,8 +36,27 @@ export type Global = {
 
 export type Auth = "bearer" | "x-api-key";
 export type ApiFormat = "anthropic" | "openai_chat" | "openai_responses" | "gemini_native";
-export type CardKind = "api" | "official" | "openai_oauth" | "antigravity";
+export type CardKind = "api" | "official" | "openai_oauth" | "antigravity" | "ai_studio";
 export type CardModel = { id: string; context: number };
+/** AI Studio Cookie 扫描出的一个 Google 账号 */
+export type AiStudioCookieChoice = {
+  email: string;
+  authUser: number;
+  benefitTier: string;
+  restricted: string;
+  deviceBound: boolean;
+};
+
+/** AI Studio 从本机 Chrome 读取到的 Google 账户 */
+export type AiStudioChromeProfile = {
+  id: string;
+  profile: string;
+  displayName: string;
+  email: string;
+  imported: boolean;
+  benefitTier: string;
+  restricted: string;
+};
 export type Card = {
   id: string;
   name: string;
@@ -65,6 +84,7 @@ export type Profile = {
   models: Record<SlotKey, Pick>;
   classifierModel: Pick;
   webSearchModel: Pick;
+  compactModel: Pick;
   classifierPrompt: string | null;
   systemPromptPolicy?: PromptPolicy | null;
   preserveMemoryPrompt?: boolean | null;
@@ -150,7 +170,7 @@ export const API_FORMAT_LABEL: Record<ApiFormat, string> = {
   gemini_native: "Gemini Native",
 };
 
-export const isLoginCardKind = (k: CardKind) => k === "official" || k === "openai_oauth" || k === "antigravity";
+export const isLoginCardKind = (k: CardKind) => k === "official" || k === "openai_oauth" || k === "antigravity" || k === "ai_studio";
 
 export const blankCard = (): Card => ({
   id: "",
@@ -177,6 +197,7 @@ export const blankProfile = (): Profile => ({
   models: Object.fromEntries(SLOT_KEYS.map((k) => [k, blankPick()])) as Record<SlotKey, Pick>,
   classifierModel: blankPick(),
   webSearchModel: blankPick(),
+  compactModel: blankPick(),
   classifierPrompt: null,
   systemPromptPolicy: null,
   preserveMemoryPrompt: null,

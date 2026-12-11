@@ -1,4 +1,5 @@
 pub mod agy_sidecar;
+pub mod aistudio;
 pub mod antigravity;
 pub mod antigravity_sim;
 pub mod cli;
@@ -148,6 +149,7 @@ async fn fetch_models(base_url: String, protocol: ApiFormat, auth: Auth, key: St
         match c.kind {
             CardKind::OpenAiOAuth => return openai_oauth::fetch_models(&card_id, &store.global).await.map_err(err),
             CardKind::Antigravity => return antigravity::fetch_models(&card_id, &store.global).await.map_err(err),
+            CardKind::AiStudio => return Err("AI Studio 卡请使用 aistudio_fetch_models".into()),
             _ => {}
         }
     }
@@ -158,6 +160,68 @@ async fn fetch_models(base_url: String, protocol: ApiFormat, auth: Auth, key: St
     };
     let global = store.global;
     tauri::async_runtime::spawn_blocking(move || core::fetch_models(&base_url, protocol, auth, &key, &global))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(err)
+}
+
+/// AI Studio 卡：扫描 Cookie 里同时登录的 Google 账号，供前端选择。
+#[tauri::command]
+async fn aistudio_discover_cookies(source: String) -> Res<Vec<crate::aistudio::CookieChoice>> {
+    let store = core::load().map_err(err)?;
+    let global = store.global;
+    tauri::async_runtime::spawn_blocking(move || crate::aistudio::discover_cookies(&source, &global))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(err)
+}
+
+/// AI Studio 卡：列出本机 Chrome Profile 中已登录的 Google 账户。
+#[tauri::command]
+async fn aistudio_chrome_profiles() -> Res<Vec<crate::aistudio::ChromeProfile>> {
+    let store = core::load().map_err(err)?;
+    let global = store.global;
+    tauri::async_runtime::spawn_blocking(move || crate::aistudio::chrome_profiles(&global))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(err)
+}
+
+/// AI Studio 卡：从本机 Chrome Profile 导入账户（带 OAuth 与 DBSC 续签材料）。
+#[tauri::command]
+async fn aistudio_import_chrome(id: String, profile_id: String, email: String) -> Res<AuthStatus> {
+    let store = core::load().map_err(err)?;
+    let global = store.global;
+    let creds = tauri::async_runtime::spawn_blocking(move || {
+        crate::aistudio::import_chrome(&id, &profile_id, &email, &global)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(err)?;
+    Ok(AuthStatus { logged_in: true, email: creds.email, org_name: String::new(), subscription_type: creds.tier })
+}
+
+/// AI Studio 卡：用 sidecar 的 setup 导入 Cookie，返回识别出的账户状态。
+#[tauri::command]
+async fn aistudio_import_cookies(id: String, source: String, email: Option<String>, auth_user: Option<u8>) -> Res<AuthStatus> {
+    let store = core::load().map_err(err)?;
+    let global = store.global;
+    let auth_user = auth_user.unwrap_or(0);
+    let creds = tauri::async_runtime::spawn_blocking(move || {
+        crate::aistudio::import_cookies(&id, &source, email.as_deref(), auth_user, &global)
+    })
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(err)?;
+    Ok(AuthStatus { logged_in: true, email: creds.email, org_name: String::new(), subscription_type: creds.tier })
+}
+
+/// AI Studio 卡：临时起 sidecar 拉模型目录，返回带上下文窗口的清单。
+#[tauri::command]
+async fn aistudio_fetch_models(id: String) -> Res<Vec<core::CardModel>> {
+    let store = core::load().map_err(err)?;
+    let global = store.global;
+    tauri::async_runtime::spawn_blocking(move || crate::aistudio::fetch_models(&id, &global))
         .await
         .map_err(|e| e.to_string())?
         .map_err(err)
@@ -593,6 +657,11 @@ pub fn run() {
             save_card,
             delete_card,
             fetch_models,
+            aistudio_discover_cookies,
+            aistudio_chrome_profiles,
+            aistudio_import_chrome,
+            aistudio_import_cookies,
+            aistudio_fetch_models,
             card_status,
             card_logout,
             card_login,
