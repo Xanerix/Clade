@@ -10,7 +10,7 @@ use axum::{
 use clade_lib::antigravity::AntigravityCreds;
 use clade_lib::core::{ApiFormat, Auth, Card, CardKind, CardModel};
 use clade_lib::gateway::{self, Config, Proxy, Route, RouteAuth};
-use clade_lib::openai_oauth::OpenAiOAuthCreds;
+use clade_lib::openai_oauth::{CLIENT_VERSION, OpenAiOAuthCreds};
 use serde_json::{json, Value};
 use std::sync::{Arc, Mutex};
 
@@ -903,6 +903,22 @@ fn id_collision() {
 }
 
 #[test]
+fn codex_fast_is_opt_in_and_scoped_to_the_oauth_card() {
+    let mut card: Card = serde_json::from_value(json!({
+        "id": "chatgpt", "kind": "openai_oauth", "modelList": [{"id":"gpt-6-luna", "context":1000000}]
+    })).unwrap();
+    assert!(!card.codex_fast("gpt-6-luna"));
+    assert!(serde_json::to_value(&card).unwrap().get("codexFastModels").is_none());
+    card.codex_fast_models.insert("gpt-6-luna".into());
+    let saved = serde_json::to_value(&card).unwrap();
+    assert_eq!(saved["codexFastModels"], json!(["gpt-6-luna"]));
+    let mut restored: Card = serde_json::from_value(saved).unwrap();
+    assert_eq!(gateway::model_description(&restored, &restored.model_list[0]), "chatgpt · 1M · Fast");
+    restored.kind = CardKind::Api;
+    assert_eq!(gateway::model_description(&restored, &restored.model_list[0]), "chatgpt · 1M");
+}
+
+#[test]
 fn openai_oauth_card_forwards_codex_responses() {
     let seen: Seen = Default::default();
     let up = fake_upstream(seen.clone());
@@ -914,7 +930,11 @@ fn openai_oauth_card_forwards_codex_responses() {
         protocol: ApiFormat::OpenAiResponses,
         base_url: format!("http://127.0.0.1:{up}/openai-resp/v1/responses"),
         auth: Auth::Bearer,
-        model_list: vec![CardModel { id: "gpt-5.4".into(), context: 200_000, rate_limit: None }],
+        model_list: vec![
+            CardModel { id: "gpt-5.4".into(), ..Default::default() },
+            CardModel { id: "gpt-6-luna".into(), context: 1_000_000, ..Default::default() },
+        ],
+        codex_fast_models: ["gpt-6-luna".to_string()].into(),
         strip_system_prompt: None,
         ..Default::default()
     };
@@ -951,8 +971,10 @@ fn openai_oauth_card_forwards_codex_responses() {
     let r = http
         .post(format!("{base}/v1/messages"))
         .bearer_auth("tok-oauth")
+        .header("x-codex-routing-hint", "model=other;tier=priority")
         .json(&json!({
             "model": "cl-claude-chatgpt--gpt-5.4",
+            "service_tier": "priority",
             "max_tokens": 128,
             "temperature": 0.5,
             "stream": true,
@@ -982,14 +1004,37 @@ fn openai_oauth_card_forwards_codex_responses() {
     assert_eq!(body["type"], "message");
     assert_eq!(body["role"], "assistant");
 
+    for stream in [true, false] {
+        let r = http.post(format!("{base}/v1/messages"))
+            .bearer_auth("tok-oauth")
+            .header("x-codex-routing-hint", "model=other")
+            .json(&json!({
+                "model": "cl-claude-chatgpt--gpt-6-luna[1m]",
+                "stream": stream, "max_tokens": 64,
+                "messages": [{"role": "user", "content": "hi fast"}]
+            }))
+            .send().unwrap();
+        assert_eq!(r.status(), 200);
+        assert!(!r.bytes().unwrap().is_empty());
+    }
     let calls = seen.lock().unwrap();
-    assert_eq!(calls.len(), 2);
-    for (path, headers, req_body) in calls.iter() {
+    assert_eq!(calls.len(), 4);
+    for (i, (path, headers, req_body)) in calls.iter().enumerate() {
         assert_eq!(path, "/openai-resp/v1/responses");
         assert_eq!(headers.get("authorization").unwrap(), "Bearer oa-access-secret");
+        if i < 2 {
+            assert!(req_body.get("service_tier").is_none());
+            assert!(!headers.contains_key("x-codex-routing-hint"));
+        } else {
+            assert_eq!(req_body["model"], "gpt-6-luna");
+            assert_eq!(req_body["service_tier"], "priority");
+            assert_eq!(headers["x-codex-routing-hint"], "model=gpt-6-luna;tier=priority");
+        }
         assert_eq!(headers.get("chatgpt-account-id").unwrap(), "acct_xyz");
         assert_eq!(headers.get("originator").unwrap(), "codex_cli_rs");
-        assert!(headers.get("version").is_some());
+        assert_eq!(headers["version"], CLIENT_VERSION);
+        let ua = headers["user-agent"].to_str().unwrap();
+        assert!(ua.starts_with(&format!("codex_cli_rs/{CLIENT_VERSION} ")), "{ua}");
         assert_eq!(req_body["store"], false);
         assert_eq!(req_body["stream"], true);
         assert!(req_body.get("max_output_tokens").is_none());
@@ -1002,6 +1047,7 @@ fn openai_oauth_card_forwards_codex_responses() {
 
     let text = std::fs::read_to_string(&log).unwrap();
     assert!(text.contains("proto=openai_oauth"), "{text}");
+    assert!(text.contains("requested_tier=priority"), "{text}");
     assert!(!text.contains("oa-access-secret") && !text.contains("tok-oauth"), "日志里不能有 token：{text}");
     let _ = std::fs::remove_file(&log);
 }
@@ -2360,6 +2406,7 @@ fn gateway_records_realtime_usage_to_sqlite() {
         preserve_memory_prompt: None,
         system_reminder_policy: None,
         rate_limit: None,
+        ..Default::default()
     };
     let pub_model = gateway::model_id("oa1", &card.model_list[0]);
     let port = gateway::start(Config {
@@ -2459,6 +2506,7 @@ fn gateway_monitor_stream_captures_dual_side_and_redacts_secrets() {
         preserve_memory_prompt: None,
         system_reminder_policy: None,
         rate_limit: None,
+        ..Default::default()
     };
     let pub_model = gateway::model_id(&oa_card.id, &oa_card.model_list[0]);
     let (port, mon_token) = gateway::start_with_monitor_token(
@@ -2612,6 +2660,7 @@ fn hosted_web_search_reroutes_and_exempts_system_prompt_policy() {
         preserve_memory_prompt: None,
         system_reminder_policy: None,
         rate_limit: None,
+        ..Default::default()
     };
 
     let main_pub = gateway::model_id(&main_card.id, &main_card.model_list[0]);
@@ -2772,6 +2821,7 @@ fn compact_request_routes_to_compact_model_and_exempts_custom_system() {
         preserve_memory_prompt: Some(false),
         system_reminder_policy: None,
         rate_limit: None,
+        ..Default::default()
     };
     let compact_card = Card {
         id: "compact-card".into(),
@@ -2786,6 +2836,7 @@ fn compact_request_routes_to_compact_model_and_exempts_custom_system() {
         preserve_memory_prompt: Some(false),
         system_reminder_policy: None,
         rate_limit: None,
+        ..Default::default()
     };
     let main_pub = gateway::model_id(&main_card.id, &main_card.model_list[0]);
 

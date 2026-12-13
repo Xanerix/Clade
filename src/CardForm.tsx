@@ -40,6 +40,23 @@ type Props = {
 type ModalTab = "base" | "models" | "rateLimit";
 const MODAL_TAB_INDEX: Record<ModalTab, number> = { base: 0, models: 1, rateLimit: 2 };
 
+type ModelCatalog = { models: string[]; fast: Record<string, string> };
+
+function fastLabel(description?: string) {
+  const multiplier = description?.match(/\b(\d+(?:\.\d+)?)\s*[x×]/i)?.[1];
+  return multiplier ? `Fast ${multiplier}×` : "Fast";
+}
+
+function withFastModel(card: Card, id: string, enabled: boolean) {
+  const models = new Set(card.codexFastModels);
+  if (enabled) models.add(id);
+  else models.delete(id);
+  const next = { ...card };
+  if (models.size) next.codexFastModels = [...models].sort();
+  else delete next.codexFastModels;
+  return next;
+}
+
 export default function CardForm({
   state,
   card,
@@ -78,6 +95,7 @@ export default function CardForm({
   };
   const [key, setKey] = useState("");
   const [fetched, setFetched] = useState<string[]>([]);
+  const [fastTiers, setFastTiers] = useState(new Map<string, string>());
   const [manual, setManual] = useState("");
   const [fetching, setFetching] = useState(false);
   const [auth, setAuth] = useState<AuthStatus | "loading" | null>(cachedAuth ?? null);
@@ -135,8 +153,26 @@ export default function CardForm({
         : { ...f, modelList: [...f.modelList, { id, context: fetchedContext[id] ?? DEFAULT_CONTEXT }] },
     );
   const removeModel = (id: string) => {
-    setForm((f) => ({ ...f, modelList: f.modelList.filter((m) => m.id !== id) }));
+    setForm((f) => ({ ...withFastModel(f, id, false), modelList: f.modelList.filter((m) => m.id !== id) }));
     setModelRlOpen((prev) => prev.filter((x) => x !== id));
+  };
+  const fastButton = (id: string) => {
+    const active = form.codexFastModels?.includes(id) ?? false;
+    const unsupported = fetched.includes(id) && !fastTiers.has(id);
+    return (
+      <button
+        type="button"
+        className={`ctx-btn fast-btn ${active ? "active" : ""}`}
+        aria-label={`${id} 的 Codex Fast 模式`}
+        aria-pressed={active}
+        disabled={unsupported && !active}
+        title={unsupported ? "上游未列出此模型的 Fast 档位" : active ? "关闭 Fast，恢复默认速度" : "启用 Fast，可能增加额度消耗"}
+        onClick={() => setForm((f) => withFastModel(f, id, !active))}
+      >
+        {active && <CheckIcon />}
+        {fastLabel(fastTiers.get(id))}
+      </button>
+    );
   };
   const setContext = (id: string, context: number) =>
     setForm((f) => ({ ...f, modelList: f.modelList.map((m): CardModel => (m.id === id ? { ...m, context } : m)) }));
@@ -368,13 +404,14 @@ export default function CardForm({
         setMsg({ text: list.length ? `拉到 ${list.length} 个模型，点击勾选加入清单` : "AI Studio 没有返回可用模型" });
         return;
       }
-      const list = await invoke<string[]>("fetch_models", {
+      const { models: list, fast } = await invoke<ModelCatalog>("fetch_models", {
         baseUrl: form.baseUrl,
         protocol: form.protocol,
         auth: isAnthropic ? form.auth : "bearer",
         key,
         cardId: form.id,
       });
+      setFastTiers(new Map(Object.entries(fast)));
       setFetched(list);
       setMsg({ text: list.length ? `拉到 ${list.length} 个模型，点击勾选加入清单` : "服务商没有返回任何模型" });
     } catch (e) {
@@ -976,10 +1013,11 @@ export default function CardForm({
                     </div>
                   ) : (
                     form.modelList.map((m) => (
-                      <div key={m.id} className="m-row">
+                      <div key={m.id} className={openaiOauth ? "m-row codex-row" : "m-row"}>
                         <span className="m-id" title={m.id}>
                           {m.id}
                         </span>
+                        {openaiOauth && fastButton(m.id)}
                         <input
                           type="number"
                           className="ctx-input"
@@ -1016,6 +1054,12 @@ export default function CardForm({
                   )}
                 </div>
               </motion.div>
+
+              {openaiOauth && (
+                <motion.div className="set-sub" variants={tabMotion.card}>
+                  点击模型旁的 Fast 开启加速，可能增加额度消耗。拉取后显示上游标注的倍率，保存后在新会话中生效。
+                </motion.div>
+              )}
 
               <motion.div style={{ display: "flex", gap: 8 }} variants={tabMotion.card}>
                 <input
@@ -1060,6 +1104,9 @@ export default function CardForm({
                           <CheckIcon />
                         </span>
                         <span className="c-name mono">{id}</span>
+                        {openaiOauth && fastTiers.has(id) && (
+                          <span className="fast-info">{fastLabel(fastTiers.get(id))}</span>
+                        )}
                       </button>
                     );
                   })}

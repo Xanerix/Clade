@@ -2,7 +2,7 @@
 //! 不依赖 tauri，GUI 与 clade 网关共用。
 //! 凭据存在 Windows 凭据管理器（service="clade", user="oauth:<id>"）。
 
-use crate::core::{AuthStatus, Global, Usage, UsageWindow};
+use crate::core::{AuthStatus, Global, ModelCatalog, Usage, UsageWindow};
 use crate::oauth::{
     self, base64url_decode, base64url_encode, build_http_client, percent_encode, truncate, CancelSlot,
     OAUTH_HTTP_TIMEOUT, TOKEN_REFRESH_BUFFER_MS,
@@ -30,8 +30,12 @@ pub const CODEX_USAGE_URL: &str = "https://chatgpt.com/backend-api/wham/usage";
 
 /// 出站身份三元组（originator / version / User-Agent 同源自洽，参考 cc-switch 与 sub2api）
 pub const ORIGINATOR: &str = "codex_cli_rs";
-pub const CLIENT_VERSION: &str = "0.169.0";
-pub const USER_AGENT: &str = "codex_cli_rs/0.169.0 (Windows 10.0; x86_64) xterm-256color";
+// 模型列表的 client_version 和所有 Codex 请求头使用同一版本。
+macro_rules! codex_version {
+    () => { "0.177.4" };
+}
+pub const CLIENT_VERSION: &str = codex_version!();
+pub const USER_AGENT: &str = concat!("codex_cli_rs/", codex_version!(), " (Windows 10.0; x86_64) xterm-256color");
 
 /// 持久化的 OpenAI OAuth 凭据（存在 Windows 凭据管理器）
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -359,6 +363,10 @@ pub async fn ensure_valid_creds(
 // ---------- 模型列表拉取 ----------
 
 pub async fn fetch_models(card_id: &str, global: &Global) -> Result<Vec<String>> {
+    Ok(fetch_model_catalog(card_id, global).await?.models)
+}
+
+pub async fn fetch_model_catalog(card_id: &str, global: &Global) -> Result<ModelCatalog> {
     let mut creds = load_creds(card_id)?
         .with_context(|| format!("OpenAI 登录卡 {card_id} 还没有登录"))?;
     let client = build_http_client(global, Duration::from_secs(15))?;
@@ -378,7 +386,7 @@ pub async fn fetch_models(card_id: &str, global: &Global) -> Result<Vec<String>>
         bail!("拉取 OpenAI 模型列表失败（HTTP {status}）：{}", truncate(&text, 300));
     }
     let v: Value = serde_json::from_str(&text).context("OpenAI 模型列表返回的不是 JSON")?;
-    Ok(parse_codex_models(&v))
+    Ok(parse_codex_catalog(&v))
 }
 
 async fn send_models_req(client: &reqwest::Client, creds: &OpenAiOAuthCreds) -> Result<reqwest::Response> {
@@ -397,7 +405,24 @@ async fn send_models_req(client: &reqwest::Client, creds: &OpenAiOAuthCreds) -> 
 
 /// 解析 chatgpt.com/backend-api/codex/models 返回的模型 ID 列表（兼容 models/data/items 数组或 map）。
 pub fn parse_codex_models(v: &Value) -> Vec<String> {
-    let mut ids = Vec::new();
+    parse_codex_catalog(v).models
+}
+
+fn parse_codex_catalog(v: &Value) -> ModelCatalog {
+    let mut catalog = ModelCatalog::default();
+    let mut add = |id: &str, item: &Value| {
+        catalog.models.push(id.to_owned());
+        let tier = item["service_tiers"].as_array().and_then(|tiers| {
+            tiers.iter().find(|t| matches!(t["id"].as_str(), Some("priority" | "fast")))
+        });
+        if let Some(tier) = tier {
+            let description = tier["description"].as_str().unwrap_or_default();
+            catalog.fast.insert(id.to_owned(), description.to_owned());
+        } else if item["additional_speed_tiers"].as_array().is_some_and(|tiers| tiers.iter().any(|t| t == "fast")) {
+            // 旧目录只标记是否支持 Fast，没有倍率。
+            catalog.fast.entry(id.to_owned()).or_default();
+        }
+    };
     let entries = v
         .get("models")
         .and_then(Value::as_array)
@@ -408,13 +433,13 @@ pub fn parse_codex_models(v: &Value) -> Vec<String> {
     if let Some(arr) = entries {
         for item in arr {
             if let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
-                ids.push(s.to_string());
+                add(s, item);
             } else if let Some(obj) = item.as_object() {
                 let id = ["slug", "id", "model", "name"]
                     .iter()
                     .find_map(|k| obj.get(*k).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()));
                 if let Some(id) = id {
-                    ids.push(id.to_string());
+                    add(id, item);
                 }
             }
         }
@@ -431,14 +456,14 @@ pub fn parse_codex_models(v: &Value) -> Vec<String> {
                 })
                 .unwrap_or(k.trim());
             if !id.is_empty() {
-                ids.push(id.to_string());
+                add(id, item);
             }
         }
     }
 
-    ids.sort();
-    ids.dedup();
-    ids
+    catalog.models.sort();
+    catalog.models.dedup();
+    catalog
 }
 
 // ---------- 额度查询（wham/usage） ----------
@@ -684,6 +709,24 @@ mod tests {
             ]
         });
         assert_eq!(parse_codex_models(&v), vec!["gpt-5.3-codex", "gpt-5.4"]);
+    }
+
+    #[test]
+    fn codex_catalog_keeps_fast_descriptions_without_enabling_fast() {
+        let catalog = parse_codex_catalog(&json!({"models": [
+            {"slug": "luna", "service_tiers": [{"id": "priority", "description": "1.5x speed"}]},
+            {"id": "astra", "service_tiers": [{"id": "flex"}, {"id": "priority", "description": "2x speed, increased usage"}]},
+            {"name": "legacy", "additional_speed_tiers": ["fast"]},
+            {"slug": "standard", "service_tiers": [{"id": "ultrafast"}]},
+            "luna"
+        ]}));
+        assert_eq!(catalog.models, ["astra", "legacy", "luna", "standard"]);
+        assert_eq!(catalog.fast["luna"], "1.5x speed");
+        assert_eq!(catalog.fast["astra"], "2x speed, increased usage");
+        assert_eq!(catalog.fast["legacy"], "");
+        assert!(!catalog.fast.contains_key("standard"));
+        let map = parse_codex_catalog(&json!({"models": {"m": {"service_tiers": [{"id": "fast"}]}}}));
+        assert!(map.fast.contains_key("m"));
     }
 
     #[test]

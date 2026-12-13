@@ -12,7 +12,7 @@ Windows 专用的 [Claude Code](https://docs.anthropic.com/en/docs/claude-code) 
 - **多类型模型卡（多环境共用）**
   - **第三方 API 卡**：支持 Anthropic、OpenAI Chat Completions、OpenAI Responses、Google Gemini Native 四种协议；支持按协议自动拉取模型清单或手填，按模型配置上下文窗口（默认 200K，≥ 1M 自动标记 `[1m]`）。
   - **Claude 官方卡**：每个官方卡对应独立凭据目录（`~/.clade/Cards/<id>`），一次 `claude auth login --claudeai` 即可供多个环境共用，也支持不选卡直接沿用全局 `~/.claude` 登录。
-  - **OpenAI 登录卡（Codex OAuth）**：ChatGPT Plus/Pro 订阅账号，支持浏览器 PKCE 登录与设备码登录、模型拉取与额度查询。
+  - **OpenAI 登录卡（Codex OAuth）**：支持浏览器 PKCE 登录与设备码登录、模型拉取与额度查询。在「模型」页点「从上游拉取」可查看 Fast 档位及上游标注的倍率（如 1.5×、2×）。点击清单中模型旁的 Fast 按钮，保存后重新启动会话即可启用，再次点击可关闭。默认不开启，所有使用该卡同一模型的配置共用此设置。Fast 可能消耗更多额度，实际速度由上游决定。实时监控的请求预览会分别显示 Fast 请求和上游返回的 `service_tier`。ChatGPT 登录时，单凭 `default` 无法判断是否提速。
   - **Antigravity 登录卡（Cloud Code Assist）**：Google Antigravity 账号，支持浏览器 PKCE 登录、模型拉取、额度查询与退出撤销；流式长思考期间支持抢先开启 `thinking` 块与 SSE `ping` 保活。
   - **AI Studio 网页账户卡**：Google AI Studio 网页账号，通过本机油猴脚本（Tampermonkey / Violentmonkey）桥接真实浏览器会话与官网 WAA，零第三方可执行文件、无需导入 Cookie。支持多账号绑定、模型拉取与套餐识别，只能用于聚合模式。
   - **额度与过期提示**：官方账号与 OAuth 登录卡可在界面查看额度进度条与登录到期时间（到期前 7 天标红）；AI Studio 没有额度查询接口，用尽时由上游返回 429。

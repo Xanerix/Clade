@@ -143,6 +143,26 @@ function parseSseFrames(raw: string): SseItem[] {
   return out;
 }
 
+// ChatGPT 登录时，完成事件中的 service_tier 不能单独证明是否提速。
+function reportedCodexTier(raw: string): string | null {
+  const json = tryParseJson(raw);
+  if (json.ok) {
+    const tier = (json.value as { service_tier?: unknown }).service_tier;
+    return typeof tier === "string" ? tier : null;
+  }
+  for (const frame of parseSseFrames(raw).reverse()) {
+    if (!frame.data.includes("service_tier")) continue;
+    const parsed = tryParseJson(frame.data);
+    if (!parsed.ok) continue;
+    const event = parsed.value as { type?: string; response?: { service_tier?: unknown } };
+    if (["response.completed", "response.done", "response.incomplete"].includes(event.type ?? frame.event)) {
+      const tier = event.response?.service_tier;
+      return typeof tier === "string" ? tier : null;
+    }
+  }
+  return null;
+}
+
 function summarizeSseFrame(parsed: { ok: true; value: unknown } | { ok: false }, rawData: string): string {
   if (!parsed.ok || !parsed.value || typeof parsed.value !== "object" || Array.isArray(parsed.value)) {
     return clipOneLine(rawData, 80);
@@ -975,12 +995,16 @@ function OverviewPane({
     () => trace.upstreamRounds.reduce((a, r) => a + r.responseBodyBytes, 0),
     [trace.upstreamRounds],
   );
-  const lastUpstreamStatus =
-    trace.upstreamRounds.length > 0
-      ? trace.upstreamRounds[trace.upstreamRounds.length - 1].responseStatus
-      : null;
-
+  const lastRound = trace.upstreamRounds[trace.upstreamRounds.length - 1];
+  const lastUpstreamStatus = lastRound?.responseStatus ?? null;
   const isLive = trace.status === "pending" || trace.status === "streaming";
+  const fastRequested = trace.protocol === "openai_oauth" && lastRound?.requestHeaders.some(
+    ([name, value]) => name.toLowerCase() === "x-codex-routing-hint" && value.endsWith(";tier=priority"),
+  );
+  const reportedTier = useMemo(
+    () => fastRequested && !isLive ? reportedCodexTier(lastRound.responseBody) : null,
+    [fastRequested, isLive, lastRound?.responseBody],
+  );
   const shownMsgs = reqSummary
     ? showAllMsgs
       ? reqSummary.lastMessages
@@ -1028,6 +1052,12 @@ function OverviewPane({
           )}
         </button>
       </div>
+
+      {fastRequested && (
+        <div className="set-sub" title="ChatGPT 登录时，单凭返回的 service_tier 无法确认实际提速幅度。">
+          已请求 Codex Fast · {isLive ? "等待上游返回" : `上游返回的 service_tier 为 ${reportedTier ?? "未知"}`}
+        </div>
+      )}
 
       {/* 响应主体（置顶） */}
       <div className="mon-pv-section">

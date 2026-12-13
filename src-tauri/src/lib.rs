@@ -113,6 +113,9 @@ fn save_global(mut global: Global) -> Res<()> {
 /// key: None 不改，Some("") 删除，其余为新值
 #[tauri::command]
 fn save_card(mut card: Card, key: Option<String>, is_new: bool) -> Res<()> {
+    card.codex_fast_models.retain(|id| {
+        card.kind == CardKind::OpenAiOAuth && card.model_list.iter().any(|m| &m.id == id)
+    });
     if card.kind == CardKind::Official {
         card.rate_limit = None;
         for m in &mut card.model_list {
@@ -156,12 +159,12 @@ async fn delete_card(id: String) -> Res<()> {
 
 /// key 为空时用 card_id 已保存的 key；OpenAI / Antigravity 登录卡走各自订阅模型接口。
 #[tauri::command]
-async fn fetch_models(base_url: String, protocol: ApiFormat, auth: Auth, key: String, card_id: String) -> Res<Vec<String>> {
+async fn fetch_models(base_url: String, protocol: ApiFormat, auth: Auth, key: String, card_id: String) -> Res<core::ModelCatalog> {
     let store = core::load().map_err(err)?;
     if let Some(c) = store.cards.iter().find(|c| c.id == card_id) {
         match c.kind {
-            CardKind::OpenAiOAuth => return openai_oauth::fetch_models(&card_id, &store.global).await.map_err(err),
-            CardKind::Antigravity => return antigravity::fetch_models(&card_id, &store.global).await.map_err(err),
+            CardKind::OpenAiOAuth => return openai_oauth::fetch_model_catalog(&card_id, &store.global).await.map_err(err),
+            CardKind::Antigravity => return antigravity::fetch_models(&card_id, &store.global).await.map(Into::into).map_err(err),
             CardKind::AiStudio => return Err("AI Studio 卡请使用 aistudio_fetch_models".into()),
             _ => {}
         }
@@ -175,6 +178,7 @@ async fn fetch_models(base_url: String, protocol: ApiFormat, auth: Auth, key: St
     tauri::async_runtime::spawn_blocking(move || core::fetch_models(&base_url, protocol, auth, &key, &global))
         .await
         .map_err(|e| e.to_string())?
+        .map(Into::into)
         .map_err(err)
 }
 

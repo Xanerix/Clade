@@ -191,6 +191,7 @@ export default function ProfileForm({
             <option key={m.id} value={JSON.stringify([c.id, m.id])}>
               {m.id}
               {m.context >= CONTEXT_1M ? " [1M]" : ""}
+              {c.kind === "openai_oauth" && c.codexFastModels?.includes(m.id) ? " · Fast" : ""}
             </option>
           ))}
         </optgroup>

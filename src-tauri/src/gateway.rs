@@ -105,10 +105,12 @@ pub fn model_id(card: &str, m: &CardModel) -> String {
     format!("cl-claude-{card}--{}{suffix}", m.id)
 }
 
-/// /model 里这个模型下面那行说明：卡名，1M 的加标记
+/// /model 里的卡名、窗口与所选服务档位。
 pub fn model_description(card: &Card, m: &CardModel) -> String {
     let name = if card.name.is_empty() { &card.id } else { &card.name };
-    if m.context >= CONTEXT_1M { format!("{name} · 1M") } else { name.clone() }
+    let context = if m.context >= CONTEXT_1M { " · 1M" } else { "" };
+    let speed = if card.codex_fast(&m.id) { " · Fast" } else { "" };
+    format!("{name}{context}{speed}")
 }
 
 /// claude 加 [1m] 时会带上这个 Anthropic 专用的 beta 头，转发前去掉
@@ -1998,14 +2000,23 @@ async fn forward_openai_oauth(
         openai_responses_url(&route.card.base_url)
     };
     let up_path = url_path(&url);
-    let tag = format!("POST {path} proto=openai_oauth upstream={up_path} model={upstream_model} card={}", route.card.id);
+    let fast = route.card.codex_fast(upstream_model);
+    let tier_tag = if fast { " requested_tier=priority" } else { "" };
+    let tag = format!("POST {path} proto=openai_oauth upstream={up_path} model={upstream_model} card={}{tier_tag}", route.card.id);
 
-    let resp_req = match convert::anthropic_to_codex_oauth_responses(v) {
+    let mut resp_req = match convert::anthropic_to_codex_oauth_responses(v) {
         Ok(b) => b,
         Err(e) => {
             gw.log(&format!("{tag} 400 {}ms 转换请求失败：{e}", start.elapsed().as_millis()));
             return api_error(StatusCode::BAD_REQUEST, "invalid_request_error", format!("clade 网关转换请求失败：{e}"));
         }
+    };
+    // Codex Fast 的请求值是 priority。只按最终路由的卡和模型设置，重试共用同一请求体。
+    let routing_hint = if fast {
+        resp_req["service_tier"] = json!("priority");
+        HeaderValue::from_str(&format!("model={upstream_model};tier=priority")).ok()
+    } else {
+        None
     };
     let body_bytes = serde_json::to_vec(&resp_req).unwrap();
     let want_stream = v.get("stream").and_then(Value::as_bool) == Some(true);
@@ -2026,7 +2037,7 @@ async fn forward_openai_oauth(
             let name = k.as_str();
             if SKIP_REQ.contains(&name)
                 || SKIP_OPENAI_REQ.contains(&name)
-                || matches!(name, "user-agent" | "originator" | "version" | "chatgpt-account-id" | "accept")
+                || matches!(name, "user-agent" | "originator" | "version" | "chatgpt-account-id" | "accept" | "x-codex-routing-hint")
             {
                 continue;
             }
@@ -2037,6 +2048,9 @@ async fn forward_openai_oauth(
         headers.insert(header::USER_AGENT, HeaderValue::from_static(openai_oauth::USER_AGENT));
         headers.insert(header::HeaderName::from_static("originator"), HeaderValue::from_static(openai_oauth::ORIGINATOR));
         headers.insert(header::HeaderName::from_static("version"), HeaderValue::from_static(openai_oauth::CLIENT_VERSION));
+        if let Some(hint) = &routing_hint {
+            headers.insert("x-codex-routing-hint", hint.clone());
+        }
         if !account_id.is_empty()
             && let Ok(hv) = HeaderValue::from_str(account_id)
         {

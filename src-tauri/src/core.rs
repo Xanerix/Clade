@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     env, fs,
     path::{Path, PathBuf},
     process::Command,
@@ -220,6 +220,19 @@ pub const DEFAULT_CONTEXT: u64 = 200_000;
 /// 窗口达到这个值的模型，聚合时在模型 ID 后面加 [1m]
 pub const CONTEXT_1M: u64 = 1_000_000;
 
+/// 拉取结果。Fast 描述只用于界面提示，不能代替用户选择。
+#[derive(Serialize, Default)]
+pub struct ModelCatalog {
+    pub models: Vec<String>,
+    pub fast: BTreeMap<String, String>,
+}
+
+impl From<Vec<String>> for ModelCatalog {
+    fn from(models: Vec<String>) -> Self {
+        Self { models, ..Default::default() }
+    }
+}
+
 /// 卡的模型清单里的一项
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(rename_all = "camelCase", default)]
@@ -287,6 +300,9 @@ pub struct Card {
     pub auth: Auth,
     /// 可用模型清单，profile 的模型位只能从这里选
     pub model_list: Vec<CardModel>,
+    /// 仅 OpenAI 登录卡使用，按上游模型 ID 选择 Codex Fast 档。
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub codex_fast_models: BTreeSet<String>,
     /// 旧字段兼容：是否剥离 Claude Code 自带系统提示词（仅在 system_prompt_policy 为 None 时兜底）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub strip_system_prompt: Option<bool>,
@@ -305,6 +321,10 @@ pub struct Card {
 }
 
 impl Card {
+    pub fn codex_fast(&self, model: &str) -> bool {
+        self.kind == CardKind::OpenAiOAuth && self.codex_fast_models.contains(model)
+    }
+
     pub fn should_strip_system_prompt(&self) -> bool {
         self.strip_system_prompt.unwrap_or(self.kind == CardKind::Antigravity)
     }
@@ -3415,6 +3435,7 @@ CALL :find_dp0
             preserve_memory_prompt: None,
             system_reminder_policy: None,
             rate_limit: None,
+            ..Default::default()
         };
         let card_b = Card {
             id: "b".into(),
@@ -3429,6 +3450,7 @@ CALL :find_dp0
             preserve_memory_prompt: None,
             system_reminder_policy: None,
             rate_limit: None,
+            ..Default::default()
         };
         let store = Store {
             version: STORE_VERSION,

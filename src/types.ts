@@ -109,6 +109,7 @@ export type Card = {
   baseUrl: string;
   auth: Auth;
   modelList: CardModel[];
+  codexFastModels?: string[];
   stripSystemPrompt?: boolean | null;
   systemPromptPolicy?: PromptPolicy | null;
   preserveMemoryPrompt?: boolean | null;
