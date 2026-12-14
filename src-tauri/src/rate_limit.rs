@@ -69,6 +69,71 @@ struct WindowState {
     token_entries: VecDeque<TpmEntry>,
     last_dispatch: Option<Instant>,
     next_entry_id: u64,
+    next_waiter_id: u64,
+    /// 等待 pacing 窗口的 FIFO 队列；仅队首允许争抢窗口，避免惊群和后到小请求插队饿死大请求。
+    waiters: VecDeque<(u64, Arc<Notify>)>,
+}
+
+impl WindowState {
+    fn enqueue_waiter(&mut self, notify: Arc<Notify>) -> u64 {
+        let id = self.next_waiter_id;
+        self.next_waiter_id = self.next_waiter_id.wrapping_add(1);
+        self.waiters.push_back((id, notify));
+        id
+    }
+
+    fn is_front(&self, ticket: u64) -> bool {
+        self.waiters.front().is_some_and(|(id, _)| *id == ticket)
+    }
+
+    /// 移除指定 ticket；若原本在队首且队列仍有后续等待者，返回新队首的通知器。
+    fn remove_waiter(&mut self, ticket: u64) -> Option<Arc<Notify>> {
+        let pos = self.waiters.iter().position(|(id, _)| *id == ticket)?;
+        self.waiters.remove(pos);
+        if pos == 0 {
+            self.waiters.front().map(|(_, n)| Arc::clone(n))
+        } else {
+            None
+        }
+    }
+
+    fn front_notify(&self) -> Option<Arc<Notify>> {
+        self.waiters.front().map(|(_, n)| Arc::clone(n))
+    }
+}
+
+/// 取消安全的 FIFO 队列守卫：放行时在锁内显式出队；future 被取消 drop 时自动出队并唤醒新队首。
+struct WaiterGuard {
+    limiter: Arc<CardRateLimiter>,
+    ticket: Option<u64>,
+}
+
+impl WaiterGuard {
+    fn new(limiter: Arc<CardRateLimiter>, ticket: u64) -> Self {
+        Self {
+            limiter,
+            ticket: Some(ticket),
+        }
+    }
+
+    fn leave_locked(&mut self, state: &mut WindowState) -> Option<Arc<Notify>> {
+        self.ticket.take().and_then(|id| state.remove_waiter(id))
+    }
+}
+
+impl Drop for WaiterGuard {
+    fn drop(&mut self) {
+        let Some(id) = self.ticket.take() else {
+            return;
+        };
+        let next = {
+            let mut state = self.limiter.window.lock().unwrap_or_else(|e| e.into_inner());
+            state.remove_waiter(id)
+        };
+        if let Some(n) = next {
+            n.notify_one();
+        }
+    }
 }
 
 /// 单个限速桶（用于模型卡级或单个模型代号级）。
@@ -76,12 +141,7 @@ pub struct CardRateLimiter {
     cfg: RateLimit,
     window_dur: Duration,
     semaphore: Option<Arc<Semaphore>>,
-    /// 保证多个并发请求按 FIFO 依次等待下一个可用发送时间点，避免惊群与饥饿；
-    /// 客户端断连取消 future 时自动释放锁。
-    pacing_queue: tokio::sync::Mutex<()>,
     window: Mutex<WindowState>,
-    /// 当在途请求完成并下调实际 TPM 用量时，提前唤醒正在等待 TPM 窗口的队头请求。
-    notify: Notify,
 }
 
 /// 单个限速桶的放行许可；持有期间占用并发槽位，Drop 时自动归还。
@@ -99,27 +159,34 @@ impl RateLimitPermit {
     }
 
     /// 响应完成后用上游返回的真实 token 消耗校正滑动窗口中的估算值。
-    /// 若真实用量低于估算值，会立即唤醒正在等待 TPM 窗口的后续请求。
+    /// `actual_tokens == 0` 时直接删除该条目，避免 0-token 残留条目误阻塞超大请求。
+    /// 若真实用量低于估算值，会立即精准唤醒队首等待者（避免惊群）。
     pub fn settle_tokens(&mut self, actual_tokens: u64) {
         let Some(id) = self.tpm_entry_id.take() else {
             return;
         };
-        let reduced = {
-            let mut state = self.limiter.window.lock().unwrap();
-            if let Some(entry) = state.token_entries.iter_mut().find(|e| e.id == id) {
-                let prev = entry.tokens;
-                entry.tokens = actual_tokens;
-                actual_tokens < prev
+        let front_notify = {
+            let mut state = self.limiter.window.lock().unwrap_or_else(|e| e.into_inner());
+            let reduced = if let Some(pos) = state.token_entries.iter().position(|e| e.id == id) {
+                let prev = state.token_entries[pos].tokens;
+                if actual_tokens == 0 {
+                    state.token_entries.remove(pos);
+                    prev > 0
+                } else {
+                    state.token_entries[pos].tokens = actual_tokens;
+                    actual_tokens < prev
+                }
             } else {
                 false
-            }
+            };
+            if reduced { state.front_notify() } else { None }
         };
-        if reduced {
-            self.limiter.notify.notify_waiters();
+        if let Some(n) = front_notify {
+            n.notify_one();
         }
     }
 
-    /// 请求在发往上游前失败（或连不上上游）时，释放本次预估的 TPM 占用并唤醒等待者。
+    /// 请求在发往上游前失败（或连不上上游）时，释放本次预估的 TPM 占用并唤醒队首等待者。
     pub fn cancel_tpm(&mut self) {
         self.settle_tokens(0);
     }
@@ -143,9 +210,7 @@ impl CardRateLimiter {
             cfg,
             window_dur,
             semaphore,
-            pacing_queue: tokio::sync::Mutex::new(()),
             window: Mutex::new(WindowState::default()),
-            notify: Notify::new(),
         }))
     }
 
@@ -155,8 +220,135 @@ impl CardRateLimiter {
         self.acquire_masked(estimated_tokens, mask).await
     }
 
-    /// 仅按 `mask` 中启用的维度排队等待并返回放行许可。
-    /// 本方法取消安全：客户端断连 drop future 时，并发许可与排队锁会自动释放，且不会提前消耗 RPM/TPM 配额。
+    fn effective_pacing(&self, mask: LimitMask) -> (Option<Duration>, Option<u32>, Option<u64>) {
+        let min_interval = if mask.min_interval_ms {
+            self.cfg.min_interval_ms.filter(|&n| n > 0).map(Duration::from_millis)
+        } else {
+            None
+        };
+        let rpm_limit = if mask.rpm {
+            self.cfg.rpm.filter(|&n| n > 0)
+        } else {
+            None
+        };
+        let tpm_limit = if mask.tpm {
+            self.cfg.tpm.filter(|&n| n > 0)
+        } else {
+            None
+        };
+        (min_interval, rpm_limit, tpm_limit)
+    }
+
+    /// 在已持有 `window` 锁的前提下，计算当前请求需等待的时长（只读不记账）。
+    fn compute_wait_locked(
+        &self,
+        state: &mut WindowState,
+        now: Instant,
+        estimated_tokens: u64,
+        mask: LimitMask,
+    ) -> Duration {
+        self.prune_locked(state, now);
+        let (min_interval, rpm_limit, tpm_limit) = self.effective_pacing(mask);
+        let mut wait = Duration::ZERO;
+
+        if let (Some(min_iv), Some(last)) = (min_interval, state.last_dispatch) {
+            let elapsed = now.saturating_duration_since(last);
+            if elapsed < min_iv {
+                wait = wait.max(min_iv - elapsed);
+            }
+        }
+
+        if let Some(rpm) = rpm_limit
+            && state.req_times.len() >= rpm as usize
+            && let Some(&oldest) = state.req_times.front()
+        {
+            let elapsed = now.saturating_duration_since(oldest);
+            if elapsed < self.window_dur {
+                wait = wait.max(self.window_dur - elapsed);
+            }
+        }
+
+        if let Some(tpm) = tpm_limit {
+            let used: u64 = state
+                .token_entries
+                .iter()
+                .fold(0u64, |acc, e| acc.saturating_add(e.tokens));
+            // 空窗口（used == 0）时单次超大请求直接放行，避免永久死锁或被已取消的 0-token 条目阻塞。
+            if used > 0 && used.saturating_add(estimated_tokens) > tpm {
+                let need_free = used.saturating_add(estimated_tokens) - tpm;
+                let mut freed = 0u64;
+                let mut target_at = state.token_entries.back().unwrap().at;
+                for entry in &state.token_entries {
+                    freed = freed.saturating_add(entry.tokens);
+                    target_at = entry.at;
+                    if freed >= need_free {
+                        break;
+                    }
+                }
+                let elapsed = now.saturating_duration_since(target_at);
+                if elapsed < self.window_dur {
+                    wait = wait.max(self.window_dur - elapsed);
+                }
+            }
+        }
+
+        wait
+    }
+
+    /// 在已持有 `window` 锁且确认可立即放行后，原子写入 RPM/TPM/min_interval 记账。
+    fn commit_window_locked(
+        &self,
+        state: &mut WindowState,
+        now: Instant,
+        estimated_tokens: u64,
+        mask: LimitMask,
+    ) -> Option<u64> {
+        let (min_interval, rpm_limit, tpm_limit) = self.effective_pacing(mask);
+        if min_interval.is_some() {
+            state.last_dispatch = Some(now);
+        }
+        if rpm_limit.is_some() {
+            state.req_times.push_back(now);
+        }
+        if tpm_limit.is_some() {
+            let id = state.next_entry_id;
+            state.next_entry_id = state.next_entry_id.wrapping_add(1);
+            state.token_entries.push_back(TpmEntry {
+                id,
+                at: now,
+                tokens: estimated_tokens,
+            });
+            Some(id)
+        } else {
+            None
+        }
+    }
+
+    async fn acquire_concurrency_permit(
+        &self,
+        mask: LimitMask,
+        had_wait: &mut bool,
+    ) -> Option<OwnedSemaphorePermit> {
+        if !mask.max_concurrency {
+            return None;
+        }
+        let sem = self.semaphore.as_ref()?;
+        match sem.clone().try_acquire_owned() {
+            Ok(p) => Some(p),
+            Err(_) => {
+                *had_wait = true;
+                Some(
+                    sem.clone()
+                        .acquire_owned()
+                        .await
+                        .expect("rate limiter semaphore closed"),
+                )
+            }
+        }
+    }
+
+    /// 仅按 `mask` 中启用的维度按 FIFO 顺序排队等待并返回放行许可。
+    /// 取消安全且无空占：等待 pacing 窗口期间不霸占并发槽位，且只在真正放行瞬间提交窗口记账。
     pub async fn acquire_masked(
         self: &Arc<Self>,
         estimated_tokens: u64,
@@ -164,154 +356,108 @@ impl CardRateLimiter {
     ) -> RateLimitPermit {
         let start = Instant::now();
         let mut had_wait = false;
-
-        // 1. 先排队获取并发槽位（FIFO，取消安全）
-        let concurrency_permit = if mask.max_concurrency {
-            match &self.semaphore {
-                Some(sem) => {
-                    let permit = match sem.clone().try_acquire_owned() {
-                        Ok(p) => p,
-                        Err(_) => {
-                            had_wait = true;
-                            sem.clone()
-                                .acquire_owned()
-                                .await
-                                .expect("rate limiter semaphore closed")
-                        }
-                    };
-                    Some(permit)
-                }
-                None => None,
-            }
-        } else {
-            None
-        };
-
         let needs_pacing = mask.rpm || mask.tpm || mask.min_interval_ms;
 
-        let mut tpm_entry_id = None;
-        if needs_pacing {
-            // 2. 按 FIFO 顺序逐个等待并抢占下一个放行时间点
-            let _queue_guard = match self.pacing_queue.try_lock() {
-                Ok(g) => g,
-                Err(_) => {
-                    had_wait = true;
-                    self.pacing_queue.lock().await
-                }
+        if !needs_pacing {
+            let concurrency_permit = self.acquire_concurrency_permit(mask, &mut had_wait).await;
+            return RateLimitPermit {
+                limiter: Arc::clone(self),
+                _concurrency_permit: concurrency_permit,
+                tpm_entry_id: None,
+                waited_ms: if had_wait { start.elapsed().as_millis() as u64 } else { 0 },
             };
-            let min_interval = if mask.min_interval_ms {
-                self.cfg.min_interval_ms.filter(|&n| n > 0).map(Duration::from_millis)
-            } else {
-                None
-            };
-            let rpm_limit = if mask.rpm {
-                self.cfg.rpm.filter(|&n| n > 0)
-            } else {
-                None
-            };
-            let tpm_limit = if mask.tpm {
-                self.cfg.tpm.filter(|&n| n > 0)
-            } else {
-                None
-            };
-
-            loop {
-                let notified = self.notify.notified();
-                tokio::pin!(notified);
-
-                let wait = {
-                    let mut state = self.window.lock().unwrap();
-                    let now = Instant::now();
-                    self.prune_locked(&mut state, now);
-
-                    let mut wait = Duration::ZERO;
-
-                    if let (Some(min_iv), Some(last)) = (min_interval, state.last_dispatch) {
-                        let elapsed = now.saturating_duration_since(last);
-                        if elapsed < min_iv {
-                            wait = wait.max(min_iv - elapsed);
-                        }
-                    }
-
-                    if let Some(rpm) = rpm_limit
-                        && state.req_times.len() >= rpm as usize
-                        && let Some(&oldest) = state.req_times.front()
-                    {
-                        let elapsed = now.saturating_duration_since(oldest);
-                        if elapsed < self.window_dur {
-                            wait = wait.max(self.window_dur - elapsed);
-                        }
-                    }
-
-                    if let Some(tpm) = tpm_limit
-                        && !state.token_entries.is_empty()
-                    {
-                        let used: u64 = state
-                            .token_entries
-                            .iter()
-                            .fold(0u64, |acc, e| acc.saturating_add(e.tokens));
-                        if used.saturating_add(estimated_tokens) > tpm {
-                            // 需要释放的 token 量；如果单次请求本身就大于整分钟上限，
-                            // 则等到窗口内所有前置请求都过期后立刻放行，避免永久死锁。
-                            let need_free = used.saturating_add(estimated_tokens) - tpm;
-                            let mut freed = 0u64;
-                            let mut target_at = state.token_entries.back().unwrap().at;
-                            for entry in &state.token_entries {
-                                freed = freed.saturating_add(entry.tokens);
-                                target_at = entry.at;
-                                if freed >= need_free {
-                                    break;
-                                }
-                            }
-                            let elapsed = now.saturating_duration_since(target_at);
-                            if elapsed < self.window_dur {
-                                wait = wait.max(self.window_dur - elapsed);
-                            }
-                        }
-                    }
-
-                    if wait.is_zero() {
-                        if min_interval.is_some() {
-                            state.last_dispatch = Some(now);
-                        }
-                        if rpm_limit.is_some() {
-                            state.req_times.push_back(now);
-                        }
-                        if tpm_limit.is_some() {
-                            let id = state.next_entry_id;
-                            state.next_entry_id = state.next_entry_id.wrapping_add(1);
-                            state.token_entries.push_back(TpmEntry {
-                                id,
-                                at: now,
-                                tokens: estimated_tokens,
-                            });
-                            tpm_entry_id = Some(id);
-                        }
-                        Duration::ZERO
-                    } else {
-                        had_wait = true;
-                        // 在释放 window 锁前注册通知器，杜绝释放锁后错过 settle_tokens 的唤醒
-                        notified.as_mut().enable();
-                        wait
-                    }
-                };
-
-                if wait.is_zero() {
-                    break;
-                }
-
-                tokio::select! {
-                    _ = tokio::time::sleep(wait) => {}
-                    _ = &mut notified => {}
-                }
-            }
         }
 
-        RateLimitPermit {
-            limiter: Arc::clone(self),
-            _concurrency_permit: concurrency_permit,
-            tpm_entry_id,
-            waited_ms: if had_wait { start.elapsed().as_millis() as u64 } else { 0 },
+        enum Step {
+            Ready(RateLimitPermit, Option<Arc<Notify>>),
+            NeedConcurrency,
+            WaitTurn(Arc<Notify>),
+            SleepWindow(Duration, Arc<Notify>),
+        }
+
+        let mut held_concurrency: Option<OwnedSemaphorePermit> = None;
+        let mut my_notify: Option<Arc<Notify>> = None;
+        let mut guard: Option<WaiterGuard> = None;
+
+        loop {
+            let step = {
+                let mut state = self.window.lock().unwrap_or_else(|e| e.into_inner());
+                let blocked_by_queue = match guard.as_ref().and_then(|g| g.ticket) {
+                    Some(t) => !state.is_front(t),
+                    None => !state.waiters.is_empty(),
+                };
+
+                if blocked_by_queue {
+                    had_wait = true;
+                    let notify = my_notify.get_or_insert_with(|| Arc::new(Notify::new()));
+                    if guard.is_none() {
+                        let ticket = state.enqueue_waiter(Arc::clone(notify));
+                        guard = Some(WaiterGuard::new(Arc::clone(self), ticket));
+                    }
+                    Step::WaitTurn(Arc::clone(notify))
+                } else {
+                    let now = Instant::now();
+                    let w = self.compute_wait_locked(&mut state, now, estimated_tokens, mask);
+                    if w.is_zero() {
+                        if held_concurrency.is_none()
+                            && mask.max_concurrency
+                            && let Some(sem) = &self.semaphore
+                            && let Ok(p) = sem.clone().try_acquire_owned()
+                        {
+                            held_concurrency = Some(p);
+                        }
+                        let has_conc =
+                            held_concurrency.is_some() || !mask.max_concurrency || self.semaphore.is_none();
+                        if has_conc {
+                            let tpm_id = self.commit_window_locked(&mut state, now, estimated_tokens, mask);
+                            let next_front = guard.as_mut().and_then(|g| g.leave_locked(&mut state));
+                            let permit = RateLimitPermit {
+                                limiter: Arc::clone(self),
+                                _concurrency_permit: held_concurrency.take(),
+                                tpm_entry_id: tpm_id,
+                                waited_ms: if had_wait { start.elapsed().as_millis() as u64 } else { 0 },
+                            };
+                            Step::Ready(permit, next_front)
+                        } else {
+                            Step::NeedConcurrency
+                        }
+                    } else {
+                        had_wait = true;
+                        let notify = my_notify.get_or_insert_with(|| Arc::new(Notify::new()));
+                        if guard.is_none() {
+                            let ticket = state.enqueue_waiter(Arc::clone(notify));
+                            guard = Some(WaiterGuard::new(Arc::clone(self), ticket));
+                        }
+                        Step::SleepWindow(w, Arc::clone(notify))
+                    }
+                }
+            };
+
+            match step {
+                Step::Ready(permit, next_front) => {
+                    if let Some(n) = next_front {
+                        n.notify_one();
+                    }
+                    return permit;
+                }
+                Step::NeedConcurrency => {
+                    // 窗口已就绪但并发槽位满，异步等待并发槽位后再重检窗口（期间未提交任何配额）
+                    held_concurrency = self.acquire_concurrency_permit(mask, &mut had_wait).await;
+                }
+                Step::WaitTurn(notify) => {
+                    // 非队首时不空占并发槽位，静待前序等待者完成后精准唤醒
+                    held_concurrency = None;
+                    notify.notified().await;
+                }
+                Step::SleepWindow(wait, notify) => {
+                    // 等待窗口前释放并发槽位，避免等待期间空占并发
+                    held_concurrency = None;
+                    tokio::select! {
+                        _ = tokio::time::sleep(wait) => {}
+                        _ = notify.notified() => {}
+                    }
+                }
+            }
         }
     }
 
@@ -408,41 +554,224 @@ impl RouteRateLimiter {
         self.card.as_ref().is_some_and(|(_, c_mask)| c_mask.tpm)
     }
 
-    /// 按「模型级独立维度 -> 卡级未覆盖维度」顺序获取放行许可；若该模型无任何生效限制则返回 None。
+    /// 联合等待「模型级独立维度 + 卡级未覆盖维度」放行许可：
+    /// - 等待 pacing 窗口期间不占用并发槽位，且绝不提前向模型桶扣配额（彻底消除取消泄漏与窗口击穿）；
+    /// - 仅在两层窗口同时满足 `wait == 0` 且拿到所需并发槽位时，按固定锁序（先模型桶后卡级桶）原子记账。
     pub async fn acquire(&self, model: &str, estimated_tokens: u64) -> Option<CombinedPermit> {
-        if let Some((m_lim, m_mask)) = self.models.get(model) {
-            let m_permit = m_lim.acquire_masked(estimated_tokens, *m_mask).await;
-            let mut waited = m_permit.waited_ms();
-            let c_permit = if let Some((c_lim, c_mask)) = &self.card {
-                let rem = c_mask.without(*m_mask);
-                if !rem.is_empty() {
-                    let p = c_lim.acquire_masked(estimated_tokens, rem).await;
-                    waited = waited.saturating_add(p.waited_ms());
-                    Some(p)
-                } else {
-                    None
+        let model_entry = self.models.get(model);
+        match (model_entry, &self.card) {
+            (None, None) => None,
+            (None, Some((c_lim, c_mask))) => {
+                let c_permit = c_lim.acquire_masked(estimated_tokens, *c_mask).await;
+                let waited = c_permit.waited_ms();
+                Some(CombinedPermit {
+                    model: None,
+                    card: Some(c_permit),
+                    waited_ms: waited,
+                })
+            }
+            (Some((m_lim, m_mask)), None) => {
+                let m_permit = m_lim.acquire_masked(estimated_tokens, *m_mask).await;
+                let waited = m_permit.waited_ms();
+                Some(CombinedPermit {
+                    model: Some(m_permit),
+                    card: None,
+                    waited_ms: waited,
+                })
+            }
+            (Some((m_lim, m_mask)), Some((c_lim, c_mask))) => {
+                let rem_card = c_mask.without(*m_mask);
+                if rem_card.is_empty() {
+                    let m_permit = m_lim.acquire_masked(estimated_tokens, *m_mask).await;
+                    let waited = m_permit.waited_ms();
+                    return Some(CombinedPermit {
+                        model: Some(m_permit),
+                        card: None,
+                        waited_ms: waited,
+                    });
                 }
-            } else {
-                None
-            };
-            return Some(CombinedPermit {
-                model: Some(m_permit),
-                card: c_permit,
-                waited_ms: waited,
-            });
-        }
 
-        if let Some((c_lim, c_mask)) = &self.card {
-            let c_permit = c_lim.acquire_masked(estimated_tokens, *c_mask).await;
-            let waited = c_permit.waited_ms();
-            return Some(CombinedPermit {
-                model: None,
-                card: Some(c_permit),
-                waited_ms: waited,
-            });
-        }
+                let m_needs_pacing = m_mask.rpm || m_mask.tpm || m_mask.min_interval_ms;
+                let c_needs_pacing = rem_card.rpm || rem_card.tpm || rem_card.min_interval_ms;
+                let start = Instant::now();
+                let mut had_wait = false;
 
-        None
+                if !m_needs_pacing && !c_needs_pacing {
+                    let m_conc = m_lim.acquire_concurrency_permit(*m_mask, &mut had_wait).await;
+                    let c_conc = c_lim.acquire_concurrency_permit(rem_card, &mut had_wait).await;
+                    let waited_ms = if had_wait { start.elapsed().as_millis() as u64 } else { 0 };
+                    return Some(CombinedPermit {
+                        model: Some(RateLimitPermit {
+                            limiter: Arc::clone(m_lim),
+                            _concurrency_permit: m_conc,
+                            tpm_entry_id: None,
+                            waited_ms,
+                        }),
+                        card: Some(RateLimitPermit {
+                            limiter: Arc::clone(c_lim),
+                            _concurrency_permit: c_conc,
+                            tpm_entry_id: None,
+                            waited_ms,
+                        }),
+                        waited_ms,
+                    });
+                }
+
+                enum DualStep {
+                    Ready(CombinedPermit, Option<Arc<Notify>>, Option<Arc<Notify>>),
+                    NeedConcurrency,
+                    WaitTurn(Arc<Notify>),
+                    SleepWindow(Duration, Arc<Notify>),
+                }
+
+                let mut m_conc: Option<OwnedSemaphorePermit> = None;
+                let mut c_conc: Option<OwnedSemaphorePermit> = None;
+                let mut my_notify: Option<Arc<Notify>> = None;
+                let mut m_guard: Option<WaiterGuard> = None;
+                let mut c_guard: Option<WaiterGuard> = None;
+
+                loop {
+                    // 固定锁序：始终先锁模型桶、再锁卡级桶，两层入队顺序严格一致，数学上杜绝死锁。
+                    let step = {
+                        let mut m_state = m_lim.window.lock().unwrap_or_else(|e| e.into_inner());
+                        let mut c_state = c_lim.window.lock().unwrap_or_else(|e| e.into_inner());
+
+                        let m_blocked = m_needs_pacing
+                            && match m_guard.as_ref().and_then(|g| g.ticket) {
+                                Some(t) => !m_state.is_front(t),
+                                None => !m_state.waiters.is_empty(),
+                            };
+                        let c_blocked = c_needs_pacing
+                            && match c_guard.as_ref().and_then(|g| g.ticket) {
+                                Some(t) => !c_state.is_front(t),
+                                None => !c_state.waiters.is_empty(),
+                            };
+
+                        if m_blocked || c_blocked {
+                            had_wait = true;
+                            let notify = my_notify.get_or_insert_with(|| Arc::new(Notify::new()));
+                            if m_needs_pacing && m_guard.is_none() {
+                                let t = m_state.enqueue_waiter(Arc::clone(notify));
+                                m_guard = Some(WaiterGuard::new(Arc::clone(m_lim), t));
+                            }
+                            if c_needs_pacing && c_guard.is_none() {
+                                let t = c_state.enqueue_waiter(Arc::clone(notify));
+                                c_guard = Some(WaiterGuard::new(Arc::clone(c_lim), t));
+                            }
+                            DualStep::WaitTurn(Arc::clone(notify))
+                        } else {
+                            let now = Instant::now();
+                            let w_m = if m_needs_pacing {
+                                m_lim.compute_wait_locked(&mut m_state, now, estimated_tokens, *m_mask)
+                            } else {
+                                Duration::ZERO
+                            };
+                            let w_c = if c_needs_pacing {
+                                c_lim.compute_wait_locked(&mut c_state, now, estimated_tokens, rem_card)
+                            } else {
+                                Duration::ZERO
+                            };
+                            let max_w = w_m.max(w_c);
+                            if max_w.is_zero() {
+                                if m_conc.is_none()
+                                    && m_mask.max_concurrency
+                                    && let Some(sem) = &m_lim.semaphore
+                                    && let Ok(p) = sem.clone().try_acquire_owned()
+                                {
+                                    m_conc = Some(p);
+                                }
+                                if c_conc.is_none()
+                                    && rem_card.max_concurrency
+                                    && let Some(sem) = &c_lim.semaphore
+                                    && let Ok(p) = sem.clone().try_acquire_owned()
+                                {
+                                    c_conc = Some(p);
+                                }
+                                let has_m =
+                                    m_conc.is_some() || !m_mask.max_concurrency || m_lim.semaphore.is_none();
+                                let has_c =
+                                    c_conc.is_some() || !rem_card.max_concurrency || c_lim.semaphore.is_none();
+                                if has_m && has_c {
+                                    let m_tpm =
+                                        m_lim.commit_window_locked(&mut m_state, now, estimated_tokens, *m_mask);
+                                    let c_tpm =
+                                        c_lim.commit_window_locked(&mut c_state, now, estimated_tokens, rem_card);
+                                    let next_m = m_guard.as_mut().and_then(|g| g.leave_locked(&mut m_state));
+                                    let next_c = c_guard.as_mut().and_then(|g| g.leave_locked(&mut c_state));
+                                    let waited_ms = if had_wait { start.elapsed().as_millis() as u64 } else { 0 };
+                                    let permit = CombinedPermit {
+                                        model: Some(RateLimitPermit {
+                                            limiter: Arc::clone(m_lim),
+                                            _concurrency_permit: m_conc.take(),
+                                            tpm_entry_id: m_tpm,
+                                            waited_ms,
+                                        }),
+                                        card: Some(RateLimitPermit {
+                                            limiter: Arc::clone(c_lim),
+                                            _concurrency_permit: c_conc.take(),
+                                            tpm_entry_id: c_tpm,
+                                            waited_ms,
+                                        }),
+                                        waited_ms,
+                                    };
+                                    DualStep::Ready(permit, next_m, next_c)
+                                } else {
+                                    DualStep::NeedConcurrency
+                                }
+                            } else {
+                                had_wait = true;
+                                let notify = my_notify.get_or_insert_with(|| Arc::new(Notify::new()));
+                                if m_needs_pacing && m_guard.is_none() {
+                                    let t = m_state.enqueue_waiter(Arc::clone(notify));
+                                    m_guard = Some(WaiterGuard::new(Arc::clone(m_lim), t));
+                                }
+                                if c_needs_pacing && c_guard.is_none() {
+                                    let t = c_state.enqueue_waiter(Arc::clone(notify));
+                                    c_guard = Some(WaiterGuard::new(Arc::clone(c_lim), t));
+                                }
+                                DualStep::SleepWindow(max_w, Arc::clone(notify))
+                            }
+                        }
+                    };
+
+                    match step {
+                        DualStep::Ready(permit, next_m, next_c) => {
+                            if let Some(n) = next_m {
+                                n.notify_one();
+                            }
+                            if let Some(n) = next_c {
+                                n.notify_one();
+                            }
+                            return Some(permit);
+                        }
+                        DualStep::NeedConcurrency => {
+                            // 两层窗口都就绪，仅需等待未拿到的并发槽位（按先模型后卡级顺序）
+                            if m_conc.is_none() && m_mask.max_concurrency {
+                                m_conc = m_lim.acquire_concurrency_permit(*m_mask, &mut had_wait).await;
+                            }
+                            if c_conc.is_none() && rem_card.max_concurrency {
+                                c_conc = c_lim.acquire_concurrency_permit(rem_card, &mut had_wait).await;
+                            }
+                        }
+                        DualStep::WaitTurn(notify) => {
+                            // 非队首时释放并发槽位，静待前序请求完成精准唤醒
+                            c_conc = None;
+                            m_conc = None;
+                            notify.notified().await;
+                        }
+                        DualStep::SleepWindow(wait, notify) => {
+                            // 窗口未就绪时释放并发槽位，绝不空占
+                            c_conc = None;
+                            m_conc = None;
+                            tokio::select! {
+                                _ = tokio::time::sleep(wait) => {}
+                                _ = notify.notified() => {}
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -462,11 +791,16 @@ pub fn estimate_request_tokens(body: &Value) -> u64 {
             Value::Null | Value::Bool(_) => *ascii += 4,
             Value::Number(_) => *ascii += 6,
             Value::String(s) => {
-                for ch in s.chars() {
-                    if ch.is_ascii() {
-                        *ascii += 1;
-                    } else {
-                        *non_ascii += 1;
+                // 快路径：纯 ASCII 文本（代码/JSON/英文）直接 O(1) 计字节数，避免逐 UTF-8 字符解码
+                if s.is_ascii() {
+                    *ascii += s.len() as u64;
+                } else {
+                    for ch in s.chars() {
+                        if ch.is_ascii() {
+                            *ascii += 1;
+                        } else {
+                            *non_ascii += 1;
+                        }
                     }
                 }
             }
@@ -755,5 +1089,61 @@ mod tests {
         // 4. pro 的第 2 次请求最终在窗口过期后顺利放行
         let p_pro2 = pro_waiter.await.unwrap();
         assert!(p_pro2.waited_ms() >= 100, "pro2 waited={}", p_pro2.waited_ms());
+    }
+
+    #[tokio::test]
+    async fn cancel_tpm_removes_zero_entry_so_oversized_request_passes_immediately() {
+        let limiter = CardRateLimiter::with_window(
+            RateLimit {
+                tpm: Some(100),
+                ..Default::default()
+            },
+            Duration::from_secs(5),
+        )
+        .unwrap();
+
+        let mut p1 = limiter.acquire(80).await;
+        p1.cancel_tpm();
+        drop(p1);
+
+        // 窗口已无有效 token（used == 0），超大请求 500 必须立即放行，不能被 0-token 残留阻塞 5 秒
+        let p_big = tokio::time::timeout(Duration::from_millis(100), limiter.acquire(500))
+            .await
+            .expect("cancel_tpm 后窗口为空，超大请求应立即放行");
+        assert_eq!(p_big.waited_ms(), 0);
+    }
+
+    #[tokio::test]
+    async fn combined_route_cancel_does_not_leak_model_rpm() {
+        let card = Card {
+            id: "c1".into(),
+            rate_limit: Some(RateLimit {
+                max_concurrency: Some(1),
+                ..Default::default()
+            }),
+            model_list: vec![CardModel {
+                id: "m1".into(),
+                context: 200_000,
+                rate_limit: Some(RateLimit {
+                    rpm: Some(1),
+                    ..Default::default()
+                }),
+            }],
+            ..Default::default()
+        };
+        let route = Arc::new(RouteRateLimiter::with_window(&card, Duration::from_secs(5)).unwrap());
+        // 用卡级无覆盖的模型占住唯一卡级并发槽位
+        let holder = route.acquire("other", 10).await.unwrap();
+
+        // m1 请求因卡级并发满而阻塞，随后被取消：绝不能提前消耗 m1 的 RPM=1 配额
+        let cancelled = tokio::time::timeout(Duration::from_millis(30), route.acquire("m1", 10)).await;
+        assert!(cancelled.is_err());
+
+        drop(holder);
+        let p_m1 = tokio::time::timeout(Duration::from_millis(100), route.acquire("m1", 10))
+            .await
+            .expect("取消后的 m1 等待者不应泄漏模型级 RPM")
+            .unwrap();
+        assert_eq!(p_m1.waited_ms(), 0);
     }
 }

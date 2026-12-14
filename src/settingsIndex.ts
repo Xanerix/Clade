@@ -21,7 +21,7 @@ export const SETTINGS_GROUPS: { group: string; items: { id: SettingsSec; label: 
   {
     group: "工作区",
     items: [
-      { id: "general", label: "常规", keywords: "claude.md 全局指令" },
+      { id: "general", label: "常规", keywords: "claude.md 全局指令 webfetch 域名预检" },
       { id: "assets", label: "默认素材", keywords: "skills plugins mcp 插件 素材" },
       { id: "shared", label: "共享目录", keywords: "junction projects sessions file-history plugins mods" },
       { id: "prompts", label: "网关提示词", keywords: "system memory reminder 分类器 classifier prompt" },
@@ -58,6 +58,14 @@ export function buildSettingSearchItems(state: State): SettingSearchItem[] {
       secLabel: SETTINGS_SEC_LABEL.general,
       title: "启动时跳过权限确认",
       keywords: "跳过权限 dangerously-skip-permissions bypass 权限确认 启动参数",
+    },
+    {
+      id: "general:skip-web-fetch-preflight",
+      sec: "general",
+      secLabel: SETTINGS_SEC_LABEL.general,
+      title: "跳过 WebFetch 域名预检",
+      sub: "skipWebFetchPreflight",
+      keywords: "webfetch fetch preflight domain_info api.anthropic.com 域名预检 黑名单",
     },
     ...ASSET_KINDS.map((k) => {
       const names = [...new Set([...state.library[k], ...state.global.assets[k]])];

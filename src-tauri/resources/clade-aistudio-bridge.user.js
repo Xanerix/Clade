@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Clade AI Studio Bridge
 // @namespace    https://clade.local/
-// @version      0.1.0
+// @version      0.2.0
 // @description  通过本机 Clade 网关桥接 Google AI Studio Playground（零第三方二进制、使用真实浏览器会话与 WAA）
 // @match        https://aistudio.google.com/*
 // @run-at       document-start
@@ -27,45 +27,39 @@
   const BENEFIT_TIER_URL =
     "https://alkalimakersuite-pa.clients6.google.com/$rpc/google.internal.alkali.applications.makersuite.v1.MakerSuiteService/GetAiStudioBenefitTier";
 
-  function getOrCreateClientId() {
-    const key = "__clade_aistudio_client_id__";
-    try {
-      const existing = sessionStorage.getItem(key);
-      if (existing) return existing;
-    } catch {}
-    const fresh =
+  // 每次页面生命周期使用全新内存 clientId，避免复制标签页冲突及刷新时旧页 pagehide 误删新会话。
+  function createClientId() {
+    return (
       "tab-" +
       (typeof crypto !== "undefined" && crypto.randomUUID
         ? crypto.randomUUID()
-        : Math.random().toString(36).slice(2) + Date.now().toString(36));
-    try {
-      sessionStorage.setItem(key, fresh);
-    } catch {}
-    return fresh;
+        : Math.random().toString(36).slice(2) + Date.now().toString(36))
+    );
   }
 
-  const clientId = getOrCreateClientId();
+  const clientId = createClientId();
+
+  function detectAuthUserFromUrl() {
+    const m = location.pathname.match(/^\/u\/(\d+)\//);
+    return m ? Math.min(9, parseInt(m[1], 10) || 0) : null;
+  }
 
   const state = {
     connected: false,
-    busy: false,
+    busyCount: 0,
     lastError: "",
     waaService: null,
     snapshotFn: null,
     apiKey: "",
-    authUser: detectAuthUser(),
+    authUser: detectAuthUserFromUrl() ?? 0,
     visitId: "",
     loggingBin: "",
     g1TierHeader: "",
     email: "",
+    lastEmailAuthUser: -1,
     tier: "",
-    activeXhrs: new Map(),
+    activeAborts: new Map(),
   };
-
-  function detectAuthUser() {
-    const m = location.pathname.match(/^\/u\/(\d+)\//);
-    return m ? Math.min(9, parseInt(m[1], 10) || 0) : 0;
-  }
 
   // ---------- 1. document-start 捕获官方 WAA service 与 snapshot ----------
 
@@ -184,10 +178,21 @@
   function extractApiKeyFromDOM() {
     if (state.apiKey) return state.apiKey;
     try {
-      const html = document.documentElement ? document.documentElement.innerHTML : "";
-      const m = html.match(/"WIu0Nc"\s*:\s*"([^"]+)"/);
-      if (m && m[1]) {
-        state.apiKey = m[1];
+      const wiz = PAGE.WIZ_global_data;
+      if (wiz && typeof wiz.WIu0Nc === "string" && wiz.WIu0Nc) {
+        state.apiKey = wiz.WIu0Nc;
+        return state.apiKey;
+      }
+      // 仅扫描 <script> 内容，避免序列化整棵 documentElement.innerHTML 引发大开销
+      const scripts = document.scripts || [];
+      for (let i = 0; i < scripts.length; i++) {
+        const txt = scripts[i].textContent;
+        if (!txt || !txt.includes("WIu0Nc")) continue;
+        const m = txt.match(/"WIu0Nc"\s*:\s*"([^"]+)"/);
+        if (m && m[1]) {
+          state.apiKey = m[1];
+          break;
+        }
       }
     } catch {}
     return state.apiKey;
@@ -247,19 +252,20 @@
   }
 
   function detectEmailFromDOM() {
-    if (state.email) return state.email;
+    if (state.email && state.lastEmailAuthUser === state.authUser) return state.email;
     try {
-      const texts = [];
-      for (const el of document.querySelectorAll("[aria-label]")) {
-        const v = el.getAttribute("aria-label");
-        if (v && v.includes("@")) texts.push(v);
-      }
-      if (document.body && document.body.innerText) {
-        texts.push(document.body.innerText.slice(0, 8000));
-      }
-      const m = texts.join("\n").match(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/i);
-      if (m && m[0]) {
-        state.email = m[0];
+      // 仅从 Google 账号头像/导航按钮的 aria-label 提取邮箱，避免读取 document.body.innerText 触发重排或误抓聊天正文里的邮箱
+      const candidates = document.querySelectorAll(
+        'a[aria-label*="@"], button[aria-label*="@"], [data-email*="@"], [aria-label*="Google"][aria-label*="@"]'
+      );
+      for (const el of candidates) {
+        const raw = el.getAttribute("data-email") || el.getAttribute("aria-label") || "";
+        const m = raw.match(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/i);
+        if (m && m[0]) {
+          state.email = m[0];
+          state.lastEmailAuthUser = state.authUser;
+          return state.email;
+        }
       }
     } catch {}
     return state.email;
@@ -301,7 +307,7 @@
   }
 
   async function computeWaaProof(promptText, digest) {
-    if (!state.snapshotFn && PAGE.default_MakerSuite) {
+    if ((!state.snapshotFn || !state.waaService) && PAGE.default_MakerSuite) {
       scanMakerSuiteNamespace(PAGE.default_MakerSuite);
     }
     if (!state.waaService || !state.snapshotFn) {
@@ -342,6 +348,7 @@
         return;
       }
       let settled = false;
+      let handle = null;
       const done = (fn, val) => {
         if (settled) return;
         settled = true;
@@ -349,10 +356,14 @@
         fn(val);
       };
       const guardTimer = setTimeout(() => {
+        // 超时时必须显式 abort 底层 GM_xmlhttpRequest，防止孤儿 poll 偷领任务或乱序 POST
+        try {
+          if (handle && typeof handle.abort === "function") handle.abort();
+        } catch {}
         done(reject, new Error("连接本机 Clade Bridge 超时"));
       }, timeoutMs + 3000);
       try {
-        GM_xmlhttpRequest({
+        handle = GM_xmlhttpRequest({
           method,
           url: BRIDGE_URL + path,
           anonymous: true,
@@ -397,10 +408,14 @@
   }
 
   function currentRegPayload() {
-    state.authUser = detectAuthUser();
+    // 仅当 URL 明确包含 /u/N/ 时才更新 authUser，不覆盖从真实请求嗅探到的 x-goog-authuser
+    const urlUser = detectAuthUserFromUrl();
+    if (urlUser !== null) {
+      state.authUser = urlUser;
+    }
     detectEmailFromDOM();
     extractApiKeyFromDOM();
-    if (!state.snapshotFn && PAGE.default_MakerSuite) {
+    if ((!state.snapshotFn || !state.waaService) && PAGE.default_MakerSuite) {
       scanMakerSuiteNamespace(PAGE.default_MakerSuite);
     }
     return {
@@ -450,59 +465,140 @@
       });
   }
 
-  // 严格按序发送 task 事件，收到 cancel=true 立即中止 XHR
+  // 单在途合并推送器（single-in-flight coalescer）：
+  // 严格保序发送事件，并在有 POST 在途时自动合并后续 chunk，将数百次扩展 IPC 往返压减一个数量级；
+  // 瞬时失败按同 seq 有限重试（服务端按 seq 幂等去重），收到 cancel=true 立即中止上游请求。
   function createTaskPusher(taskId) {
     let seq = 0;
-    let chain = Promise.resolve();
     let cancelled = false;
+    let pumping = false;
+    let pendingText = "";
+    const queue = [];
+    const idleWaiters = [];
 
-    const push = (event) => {
-      if (cancelled && event.kind !== "done" && event.kind !== "error") {
-        return chain;
+    const triggerAbort = () => {
+      const abortFn = state.activeAborts.get(taskId);
+      if (abortFn) {
+        try {
+          abortFn();
+        } catch {}
       }
-      const mySeq = seq++;
-      chain = chain
-        .then(async () => {
+    };
+
+    const sendWithRetry = async (payload) => {
+      let lastErr = null;
+      for (let attempt = 0; attempt < 3; attempt++) {
+        try {
           const resp = await bridgeRequest(
             "POST",
             `/bridge/task/${encodeURIComponent(taskId)}/event`,
-            { seq: mySeq, ...event },
+            payload,
             15000
           );
-          if (resp.status === 200 && resp.responseText) {
-            try {
-              const data = JSON.parse(resp.responseText);
-              if (data && data.cancel) {
-                cancelled = true;
-                const xhr = state.activeXhrs.get(taskId);
-                if (xhr) xhr.abort();
-              }
-            } catch {}
+          if (resp.status === 200) {
+            if (resp.responseText) {
+              try {
+                const data = JSON.parse(resp.responseText);
+                if (data && data.cancel) {
+                  cancelled = true;
+                  triggerAbort();
+                }
+              } catch {}
+            }
+            return true;
           }
-        })
-        .catch(() => {});
-      return chain;
+          lastErr = new Error(`Bridge POST 返回 HTTP ${resp.status}`);
+        } catch (e) {
+          lastErr = e;
+        }
+        if (attempt < 2) {
+          await sleep(150 * (attempt + 1));
+        }
+      }
+      cancelled = true;
+      triggerAbort();
+      state.lastError = String(lastErr && lastErr.message ? lastErr.message : lastErr);
+      return false;
+    };
+
+    const pump = async () => {
+      if (pumping) return;
+      pumping = true;
+      try {
+        while (pendingText.length > 0 || queue.length > 0) {
+          let ev = null;
+          // 优先发 head（必须在 chunk 之前），其次一次性合并发出全部 pendingText，再发其余控制事件
+          if (queue.length > 0 && queue[0].kind === "head") {
+            ev = queue.shift();
+          } else if (pendingText.length > 0) {
+            const text = pendingText;
+            pendingText = "";
+            if (cancelled) continue;
+            ev = { kind: "chunk", text };
+          } else {
+            ev = queue.shift();
+          }
+          if (!ev) continue;
+          if (cancelled && ev.kind !== "done" && ev.kind !== "error") continue;
+          const mySeq = seq++;
+          await sendWithRetry({ seq: mySeq, ...ev });
+        }
+      } finally {
+        pumping = false;
+        while (idleWaiters.length > 0) {
+          const resolve = idleWaiters.shift();
+          resolve();
+        }
+      }
+    };
+
+    const push = (event) => {
+      if (cancelled && event.kind !== "done" && event.kind !== "error") {
+        return;
+      }
+      if (event.kind === "chunk") {
+        if (event.text) {
+          pendingText += event.text;
+        }
+      } else {
+        // 如果之前有已累积的文本，在 done/error 之前先排入（pump 中会优先吐出 pendingText）
+        queue.push(event);
+      }
+      void pump();
+    };
+
+    const flush = () => {
+      if (!pumping && pendingText.length === 0 && queue.length === 0) {
+        return Promise.resolve();
+      }
+      return new Promise((resolve) => {
+        idleWaiters.push(resolve);
+        void pump();
+      });
     };
 
     return {
       push,
-      flush: () => chain,
+      flush,
       isCancelled: () => cancelled,
     };
   }
 
   // ---------- 6. 执行任务：list_models / generate ----------
 
-  function pageRpcPost(url, headers, body) {
+  function pageRpcPost(url, headers, body, timeoutMs = 30000) {
     return new Promise((resolve, reject) => {
       const xhr = new NativeXHR();
       origOpen.call(xhr, "POST", url, true);
       xhr.withCredentials = true;
+      xhr.timeout = timeoutMs;
       for (const [k, v] of headers) {
         origSetHeader.call(xhr, k, v);
       }
       xhr.onload = () => resolve({ status: xhr.status, text: xhr.responseText || "" });
       xhr.onerror = () => reject(new Error("浏览器网络请求失败"));
+      xhr.ontimeout = () => reject(new Error(`浏览器 RPC 请求超时（${Math.round(timeoutMs / 1000)} 秒）`));
+      xhr.onabort = () => reject(new Error("浏览器 RPC 请求被中止"));
       xhr.send(body);
     });
   }
@@ -524,7 +620,7 @@
         else if (code === 2) state.g1TierHeader = "TIER2";
         else state.g1TierHeader = "";
       }
-      await pusher.push({
+      pusher.push({
         kind: "done",
         status: modelsResp.status,
         text: JSON.stringify({
@@ -535,7 +631,7 @@
         }),
       });
     } catch (e) {
-      await pusher.push({ kind: "error", error: String(e && e.message ? e.message : e) });
+      pusher.push({ kind: "error", error: String(e && e.message ? e.message : e) });
     } finally {
       await pusher.flush();
     }
@@ -543,66 +639,154 @@
 
   async function handleGenerate(task) {
     const pusher = createTaskPusher(task.taskId);
-    state.busy = true;
+    state.busyCount++;
     updateBadge();
     try {
       const proof = await computeWaaProof(task.prompt || "", task.digest || "");
       const body = String(task.bodyPrefix || "") + JSON.stringify(proof) + String(task.bodySuffix || "");
       const headers = await buildRpcHeaders(task.g1TierHeader || "");
 
-      await new Promise((resolve) => {
-        const xhr = new NativeXHR();
-        state.activeXhrs.set(task.taskId, xhr);
-        let headSent = false;
-        let sentLen = 0;
-        let finished = false;
+      const pageFetch = typeof PAGE.fetch === "function" ? PAGE.fetch.bind(PAGE) : null;
+      const canStreamFetch =
+        pageFetch && typeof AbortController !== "undefined" && typeof TextDecoder !== "undefined";
 
-        const finish = (finalEvent) => {
-          if (finished) return;
-          finished = true;
-          state.activeXhrs.delete(task.taskId);
-          pusher.push(finalEvent);
-          pusher.flush().finally(resolve);
+      if (canStreamFetch) {
+        // 优先使用 fetch + ReadableStream + TextDecoder({stream:true})：零历史响应滞留、真 AbortController 取消、无 status=0 误判
+        const controller = new AbortController();
+        state.activeAborts.set(task.taskId, () => controller.abort());
+        const IDLE_MS = 180000;
+        let idleTimer = setTimeout(() => controller.abort(), IDLE_MS);
+        const resetIdle = () => {
+          clearTimeout(idleTimer);
+          idleTimer = setTimeout(() => controller.abort(), IDLE_MS);
         };
+        try {
+          const hdrObj = {};
+          for (const [k, v] of headers) hdrObj[k] = v;
+          const resp = await pageFetch(task.url, {
+            method: "POST",
+            credentials: "include",
+            headers: hdrObj,
+            body,
+            signal: controller.signal,
+          });
+          resetIdle();
+          pusher.push({ kind: "head", status: resp.status });
 
-        const flushDelta = () => {
-          if (finished || pusher.isCancelled()) return;
-          if (!headSent && xhr.readyState >= 2) {
-            headSent = true;
-            pusher.push({ kind: "head", status: xhr.status || 0 });
+          if (resp.body && typeof resp.body.getReader === "function") {
+            const reader = resp.body.getReader();
+            const decoder = new TextDecoder("utf-8");
+            try {
+              while (!pusher.isCancelled()) {
+                const { value, done } = await reader.read();
+                resetIdle();
+                if (done) break;
+                if (value && value.byteLength > 0) {
+                  const text = decoder.decode(value, { stream: true });
+                  if (text) pusher.push({ kind: "chunk", text });
+                }
+              }
+              const tail = decoder.decode();
+              if (tail && !pusher.isCancelled()) {
+                pusher.push({ kind: "chunk", text: tail });
+              }
+            } finally {
+              try {
+                reader.releaseLock();
+              } catch {}
+            }
+          } else {
+            const text = await resp.text();
+            if (text && !pusher.isCancelled()) {
+              pusher.push({ kind: "chunk", text });
+            }
           }
-          const text = xhr.responseText || "";
-          if (text.length > sentLen) {
-            const delta = text.slice(sentLen);
-            sentLen = text.length;
-            pusher.push({ kind: "chunk", text: delta });
+          pusher.push({ kind: "done", status: resp.status || 200 });
+        } catch (err) {
+          if (controller.signal.aborted) {
+            if (pusher.isCancelled()) {
+              pusher.push({ kind: "done", status: 499 });
+            } else {
+              pusher.push({ kind: "error", error: "AI Studio 请求空闲超时或被中止" });
+            }
+          } else {
+            pusher.push({
+              kind: "error",
+              error: String(err && err.message ? err.message : "浏览器向 AI Studio 发起请求失败"),
+            });
           }
-        };
-
-        origOpen.call(xhr, "POST", task.url, true);
-        xhr.withCredentials = true;
-        for (const [k, v] of headers) {
-          origSetHeader.call(xhr, k, v);
+        } finally {
+          clearTimeout(idleTimer);
+          state.activeAborts.delete(task.taskId);
         }
-        xhr.onreadystatechange = flushDelta;
-        xhr.onprogress = flushDelta;
-        xhr.onload = () => {
-          flushDelta();
-          finish({ kind: "done", status: xhr.status || 200 });
-        };
-        xhr.onerror = () => {
-          finish({ kind: "error", error: "浏览器向 AI Studio 发起请求失败（网络或会话中断）" });
-        };
-        xhr.onabort = () => {
-          finish({ kind: "done", status: 499 });
-        };
-        xhr.send(body);
-      });
+      } else {
+        // 兼容回退 XHR：仅在 xhr.status > 0 时才发送 head，避免网络中断 readyState=4 status=0 误判为 200
+        await new Promise((resolve) => {
+          const xhr = new NativeXHR();
+          state.activeAborts.set(task.taskId, () => xhr.abort());
+          let headSent = false;
+          let sentLen = 0;
+          let finished = false;
+          let idleTimer = setTimeout(() => xhr.abort(), 180000);
+          const resetIdle = () => {
+            clearTimeout(idleTimer);
+            idleTimer = setTimeout(() => xhr.abort(), 180000);
+          };
+
+          const finish = (finalEvent) => {
+            if (finished) return;
+            finished = true;
+            clearTimeout(idleTimer);
+            state.activeAborts.delete(task.taskId);
+            pusher.push(finalEvent);
+            pusher.flush().finally(resolve);
+          };
+
+          const flushDelta = () => {
+            if (finished || pusher.isCancelled()) return;
+            resetIdle();
+            if (!headSent && xhr.readyState >= 2 && xhr.status > 0) {
+              headSent = true;
+              pusher.push({ kind: "head", status: xhr.status });
+            }
+            const text = xhr.responseText || "";
+            if (text.length > sentLen) {
+              const delta = text.slice(sentLen);
+              sentLen = text.length;
+              pusher.push({ kind: "chunk", text: delta });
+            }
+          };
+
+          origOpen.call(xhr, "POST", task.url, true);
+          xhr.withCredentials = true;
+          for (const [k, v] of headers) {
+            origSetHeader.call(xhr, k, v);
+          }
+          xhr.onreadystatechange = flushDelta;
+          xhr.onprogress = flushDelta;
+          xhr.onload = () => {
+            flushDelta();
+            finish({ kind: "done", status: xhr.status || 200 });
+          };
+          xhr.onerror = () => {
+            finish({ kind: "error", error: "浏览器向 AI Studio 发起请求失败（网络或会话中断）" });
+          };
+          xhr.onabort = () => {
+            finish(
+              pusher.isCancelled()
+                ? { kind: "done", status: 499 }
+                : { kind: "error", error: "AI Studio 请求空闲超时或被中止" }
+            );
+          };
+          xhr.send(body);
+        });
+      }
+      await pusher.flush();
     } catch (e) {
-      await pusher.push({ kind: "error", error: String(e && e.message ? e.message : e) });
+      pusher.push({ kind: "error", error: String(e && e.message ? e.message : e) });
       await pusher.flush();
     } finally {
-      state.busy = false;
+      state.busyCount = Math.max(0, state.busyCount - 1);
       updateBadge();
     }
   }
@@ -730,7 +914,7 @@
       let dot = "#7b8089";
       let label = "Clade 未连接";
       if (state.connected) {
-        if (state.busy) {
+        if (state.busyCount > 0) {
           dot = "#60a5fa";
           label = "Clade 生成中";
         } else if (ready) {
@@ -752,6 +936,12 @@
     if (!pollStarted) {
       pollStarted = true;
       void pollLoop();
+      // 独立心跳定时器（每 15s）：即使单次生成超过 45 秒也能维持注册活跃，绝不被 prune_stale 误判离线
+      setInterval(() => {
+        if (state.connected) {
+          registerClient().catch(() => {});
+        }
+      }, 15000);
       // SPA 刚加载时邮箱和 WAA 会晚 1~3 秒出现，前 20 秒定期检查并在就绪时立即同步给 Clade
       let checks = 0;
       const syncTimer = setInterval(() => {

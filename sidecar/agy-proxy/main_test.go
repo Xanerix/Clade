@@ -9,7 +9,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestHandlerDropsAcceptAndForwards(t *testing.T) {
@@ -229,7 +231,7 @@ func TestParseProxyURLAndDialAuth(t *testing.T) {
 		t.Fatal(err)
 	}
 	h := &handler{proxy: proxyURL}
-	conn, err := h.dialViaProxy("example.com:443")
+	conn, err := h.dialViaProxy(context.Background(), "example.com:443")
 	if err != nil {
 		t.Fatalf("dialViaProxy 失败：%v", err)
 	}
@@ -238,5 +240,151 @@ func TestParseProxyURLAndDialAuth(t *testing.T) {
 	wantAuth := "Basic " + base64.StdEncoding.EncodeToString([]byte("alice:s3cr3t"))
 	if got := <-gotAuthCh; got != wantAuth {
 		t.Fatalf("Proxy-Authorization = %q, want %q", got, wantAuth)
+	}
+}
+
+func TestKeepAlivePoolReusesConnectionAndRecoversStale(t *testing.T) {
+	var accepted atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.ReadAll(r.Body)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	upstream.Config.ConnState = func(_ net.Conn, s http.ConnState) {
+		if s == http.StateNew {
+			accepted.Add(1)
+		}
+	}
+	defer upstream.Close()
+
+	h := newHandler(nil, "")
+	for i := 0; i < 3; i++ {
+		req := httptest.NewRequest(http.MethodPost, "/v1internal:generateContent", strings.NewReader(`{"n":1}`))
+		req.Header.Set(upstreamHeader, upstream.URL)
+		rr := httptest.NewRecorder()
+		h.ServeHTTP(rr, req)
+		if rr.Code != http.StatusOK || rr.Body.String() != `{"ok":true}` {
+			t.Fatalf("第 %d 次请求失败：code=%d body=%q", i, rr.Code, rr.Body.String())
+		}
+	}
+	if got := accepted.Load(); got != 1 {
+		t.Fatalf("期望复用同一条 HTTP/1.1 Keep-Alive 连接，实际建连 %d 次", got)
+	}
+
+	// 关闭服务端所有空闲连接模拟对端静默断开，验证下一次请求自动透明重拨不返 502。
+	upstream.CloseClientConnections()
+	time.Sleep(20 * time.Millisecond)
+
+	req := httptest.NewRequest(http.MethodPost, "/v1internal:generateContent", strings.NewReader(`{"n":2}`))
+	req.Header.Set(upstreamHeader, upstream.URL)
+	rr := httptest.NewRecorder()
+	h.ServeHTTP(rr, req)
+	if rr.Code != http.StatusOK || rr.Body.String() != `{"ok":true}` {
+		t.Fatalf("半关空闲连接后自动重拨失败：code=%d body=%q", rr.Code, rr.Body.String())
+	}
+}
+
+func TestHeadersFlushedBeforeSlowFirstBodyChunk(t *testing.T) {
+	releaseBody := make(chan struct{})
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.ReadAll(r.Body)
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+		<-releaseBody
+		_, _ = w.Write([]byte("data: late\n\n"))
+	}))
+	defer upstream.Close()
+
+	sidecar := httptest.NewServer(newHandler(nil, ""))
+	defer sidecar.Close()
+
+	req, _ := http.NewRequest(http.MethodPost, sidecar.URL+"/v1internal:streamGenerateContent?alt=sse", strings.NewReader("{}"))
+	req.Header.Set(upstreamHeader, upstream.URL)
+
+	done := make(chan *http.Response, 1)
+	go func() {
+		resp, err := sidecar.Client().Do(req)
+		if err == nil {
+			done <- resp
+		}
+	}()
+
+	select {
+	case resp := <-done:
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("状态码 = %d", resp.StatusCode)
+		}
+		close(releaseBody)
+		b, err := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if err != nil || !strings.Contains(string(b), "data: late") {
+			t.Fatalf("读取流体失败：err=%v body=%q", err, string(b))
+		}
+	case <-time.After(1 * time.Second):
+		close(releaseBody)
+		t.Fatalf("上游已返回 200 头但未写 body 时，sidecar 应立即 Flush 响应头而不阻塞")
+	}
+}
+
+func TestValidationTokenAndHopByHopHeaders(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Connection", "X-Custom-Hop, Keep-Alive")
+		w.Header().Set("X-Custom-Hop", "secret")
+		w.Header().Set("Keep-Alive", "timeout=5")
+		w.Header().Set("X-Keep-Me", "yes")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("ok"))
+	}))
+	defer upstream.Close()
+
+	h := newHandler(nil, "tok-123")
+
+	// 缺少 token -> 403
+	req := httptest.NewRequest(http.MethodPost, "/x", strings.NewReader("{}"))
+	req.Header.Set(upstreamHeader, upstream.URL)
+	rr := httptest.NewRecorder()
+	h.ServeHTTP(rr, req)
+	if rr.Code != http.StatusForbidden {
+		t.Fatalf("无 token 期望 403，实际 %d", rr.Code)
+	}
+
+	// GET -> 405
+	req = httptest.NewRequest(http.MethodGet, "/x", nil)
+	req.Header.Set(tokenHeader, "tok-123")
+	req.Header.Set(upstreamHeader, upstream.URL)
+	rr = httptest.NewRecorder()
+	h.ServeHTTP(rr, req)
+	if rr.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("GET 期望 405，实际 %d", rr.Code)
+	}
+
+	// 无协议头 -> 400
+	req = httptest.NewRequest(http.MethodPost, "/x", strings.NewReader("{}"))
+	req.Header.Set(tokenHeader, "tok-123")
+	req.Header.Set(upstreamHeader, "daily-cloudcode-pa.googleapis.com")
+	rr = httptest.NewRecorder()
+	h.ServeHTTP(rr, req)
+	if rr.Code != http.StatusBadRequest {
+		t.Fatalf("无 scheme 期望 400，实际 %d", rr.Code)
+	}
+
+	// 正常请求验证 hop-by-hop 剥离
+	req = httptest.NewRequest(http.MethodPost, "/x", strings.NewReader("{}"))
+	req.Header.Set(tokenHeader, "tok-123")
+	req.Header.Set(upstreamHeader, upstream.URL)
+	rr = httptest.NewRecorder()
+	h.ServeHTTP(rr, req)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("正常请求失败：%d", rr.Code)
+	}
+	if rr.Header().Get("X-Custom-Hop") != "" || rr.Header().Get("Keep-Alive") != "" {
+		t.Fatalf("hop-by-hop 头未过滤：%v", rr.Header())
+	}
+	if rr.Header().Get("X-Keep-Me") != "yes" {
+		t.Fatalf("普通响应头丢失：%v", rr.Header())
 	}
 }

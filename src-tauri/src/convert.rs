@@ -3,10 +3,12 @@
 //! 只负责结构与流式状态机转换，不涉及网络与认证。
 
 use anyhow::{bail, Result};
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use futures::stream::{Stream, StreamExt};
+use serde::Serialize;
 use serde_json::{json, Map, Value};
-use std::collections::HashMap;
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
 
 /// 判断是否为 Anthropic 托管的 WebSearch 服务端工具（如 `web_search_20250305`）。
 pub fn is_anthropic_web_search_tool(tool: &Value) -> bool {
@@ -115,11 +117,32 @@ fn summarize_web_search_result_block(block: &Value) -> String {
     }
 }
 
+/// 零分配 ASCII 忽略大小写前缀匹配。
+fn starts_with_ignore_ascii_case(s: &str, prefix: &str) -> bool {
+    s.len() >= prefix.len() && s.is_char_boundary(prefix.len()) && s[..prefix.len()].eq_ignore_ascii_case(prefix)
+}
+
+/// 零分配 ASCII 忽略大小写子串包含匹配。
+fn contains_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
+    let n = needle.as_bytes();
+    if n.is_empty() {
+        return true;
+    }
+    haystack.as_bytes().windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
+}
+
+/// 剥离模型路径前缀并去掉首尾空白（零分配）。
+fn bare_model_name(model: &str) -> &str {
+    model.rsplit('/').next().unwrap_or(model).trim()
+}
+
 /// 判断模型名是否属于 OpenAI o1/o3/o4 推理系列（需使用 max_completion_tokens）。
 fn is_o_series(model: &str) -> bool {
-    let name = model.rsplit('/').next().unwrap_or(model).to_ascii_lowercase();
+    let name = bare_model_name(model);
     ["o1", "o3", "o4"].iter().any(|p| {
-        name == *p || name.strip_prefix(p).is_some_and(|rest| rest.starts_with('-') || rest.starts_with('.'))
+        name.eq_ignore_ascii_case(p)
+            || (starts_with_ignore_ascii_case(name, p)
+                && matches!(name.as_bytes().get(p.len()), Some(b'-' | b'.')))
     })
 }
 
@@ -140,9 +163,70 @@ pub fn map_stop_reason(finish_reason: Option<&str>) -> &'static str {
         Some("stop") => "end_turn",
         Some("length") => "max_tokens",
         Some("tool_calls" | "function_call") => "tool_use",
-        Some("content_filter") => "end_turn",
+        Some("content_filter") => "refusal",
         _ => "end_turn",
     }
+}
+
+/// 带 has_tool_use 兜底的 OpenAI Chat stop_reason 映射：
+/// 兼容部分后端在返回 tool_calls 时给 finish_reason="stop" 或缺失，避免客户端提前终止工具循环。
+fn map_chat_stop_reason(finish_reason: Option<&str>, has_tool_use: bool) -> &'static str {
+    match finish_reason {
+        Some("length") => "max_tokens",
+        Some("content_filter") => "refusal",
+        Some("tool_calls" | "function_call") => "tool_use",
+        _ if has_tool_use => "tool_use",
+        _ => "end_turn",
+    }
+}
+
+/// 判断 tool_result 块是否显式标记 `is_error: true`。
+fn is_tool_result_error(block: &Value) -> bool {
+    block.get("is_error").and_then(Value::as_bool) == Some(true)
+}
+
+/// 为标记了 `is_error: true` 的工具返回文本补上错误前缀，防止跨协议转发丢失失败语义。
+fn annotate_tool_error_text(text: String, is_error: bool) -> String {
+    if !is_error {
+        return text;
+    }
+    if text.trim().is_empty() {
+        return "[Tool Error]".to_string();
+    }
+    if text.starts_with("[Tool Error]") || text.starts_with("Error:") || text.starts_with("error:") {
+        return text;
+    }
+    let mut out = String::with_capacity(13 + text.len());
+    out.push_str("[Tool Error]\n");
+    out.push_str(&text);
+    out
+}
+
+/// 按字段增量合并 Anthropic usage 对象，避免上游尾帧发空对象 `{}` 把前序真实用量覆盖为 0。
+fn merge_anthropic_usage(slot: &mut Option<Value>, incoming: Value) {
+    let Some(inc_obj) = incoming.as_object() else {
+        return;
+    };
+    let Some(cur_obj) = slot.as_mut().and_then(Value::as_object_mut) else {
+        *slot = Some(incoming);
+        return;
+    };
+    for key in ["input_tokens", "output_tokens", "cache_read_input_tokens"] {
+        let new_val = inc_obj.get(key).and_then(Value::as_u64).unwrap_or(0);
+        if new_val > 0 {
+            cur_obj.insert(key.to_string(), json!(new_val));
+        }
+    }
+}
+
+/// 构造 data URL 时一次性精准预分配容量，避免大体积 Base64 图片多次扩容搬移。
+fn build_data_url(media_type: &str, data: &str) -> String {
+    let mut url = String::with_capacity(5 + media_type.len() + 8 + data.len());
+    url.push_str("data:");
+    url.push_str(media_type);
+    url.push_str(";base64,");
+    url.push_str(data);
+    url
 }
 
 /// 映射 OpenAI usage 对象 → Anthropic usage 对象。
@@ -192,8 +276,11 @@ pub fn anthropic_effort(body: &Value) -> Option<&'static str> {
 }
 
 fn supports_openai_reasoning_effort(model: &str) -> bool {
-    let m = model.rsplit('/').next().unwrap_or(model).trim().to_ascii_lowercase();
-    is_o_series(&m) || m.starts_with("gpt-5") || m.starts_with("gpt-6") || m.contains("codex")
+    let m = bare_model_name(model);
+    is_o_series(m)
+        || starts_with_ignore_ascii_case(m, "gpt-5")
+        || starts_with_ignore_ascii_case(m, "gpt-6")
+        || contains_ignore_ascii_case(m, "codex")
 }
 
 /// OpenAI Chat Completions 用的 reasoning_effort（标准三档 low / medium / high）
@@ -207,8 +294,10 @@ fn openai_chat_effort(effort: &str) -> &'static str {
 
 /// OpenAI Responses / Codex OAuth 用的 reasoning.effort（GPT-5+/6+ 支持 xhigh）
 fn openai_responses_effort(model: &str, effort: &str) -> &'static str {
-    let m = model.rsplit('/').next().unwrap_or(model).trim().to_ascii_lowercase();
-    let supports_xhigh = m.starts_with("gpt-5") || m.starts_with("gpt-6") || m.contains("codex");
+    let m = bare_model_name(model);
+    let supports_xhigh = starts_with_ignore_ascii_case(m, "gpt-5")
+        || starts_with_ignore_ascii_case(m, "gpt-6")
+        || contains_ignore_ascii_case(m, "codex");
     match effort {
         "low" => "low",
         "medium" => "medium",
@@ -217,9 +306,9 @@ fn openai_responses_effort(model: &str, effort: &str) -> &'static str {
     }
 }
 
-/// 清理工具参数的 JSON Schema：根上补 "type": "object"，去掉 $schema，递归去掉 cache_control。
-fn clean_schema(mut schema: Value, is_root: bool) -> Value {
-    match &mut schema {
+/// 就地清理工具参数的 JSON Schema：根上补 "type": "object"，去掉 $schema，递归去掉 cache_control。
+fn clean_schema_in_place(schema: &mut Value, is_root: bool) {
+    match schema {
         Value::Object(obj) => {
             obj.remove("$schema");
             obj.remove("cache_control");
@@ -227,18 +316,20 @@ fn clean_schema(mut schema: Value, is_root: bool) -> Value {
                 obj.insert("type".into(), json!("object"));
             }
             for v in obj.values_mut() {
-                let taken = std::mem::replace(v, Value::Null);
-                *v = clean_schema(taken, false);
+                clean_schema_in_place(v, false);
             }
         }
         Value::Array(arr) => {
             for v in arr.iter_mut() {
-                let taken = std::mem::replace(v, Value::Null);
-                *v = clean_schema(taken, false);
+                clean_schema_in_place(v, false);
             }
         }
         _ => {}
     }
+}
+
+fn clean_schema(mut schema: Value, is_root: bool) -> Value {
+    clean_schema_in_place(&mut schema, is_root);
     schema
 }
 
@@ -250,7 +341,7 @@ fn convert_image_block(block: &Value) -> Option<Value> {
         "base64" => {
             let media_type = source.get("media_type").and_then(Value::as_str).unwrap_or("image/png");
             let data = source.get("data").and_then(Value::as_str)?;
-            format!("data:{media_type};base64,{data}")
+            build_data_url(media_type, data)
         }
         "url" => source.get("url").and_then(Value::as_str)?.to_string(),
         _ => return None,
@@ -361,8 +452,10 @@ fn convert_message(msg: &Value) -> Vec<Value> {
             "tool_use" => {
                 let id = block.get("id").and_then(Value::as_str).unwrap_or("");
                 let name = block.get("name").and_then(Value::as_str).unwrap_or("");
-                let input = block.get("input").cloned().unwrap_or_else(|| json!({}));
-                let arguments = serde_json::to_string(&input).unwrap_or_else(|_| "{}".into());
+                let arguments = block
+                    .get("input")
+                    .and_then(|v| serde_json::to_string(v).ok())
+                    .unwrap_or_else(|| "{}".into());
                 tool_calls.push(json!({
                     "id": id,
                     "type": "function",
@@ -375,6 +468,7 @@ fn convert_message(msg: &Value) -> Vec<Value> {
             "tool_result" => {
                 let tool_call_id = block.get("tool_use_id").and_then(Value::as_str).unwrap_or("");
                 let (content_str, images) = split_tool_result_images(block.get("content"), convert_image_block);
+                let content_str = annotate_tool_error_text(content_str, is_tool_result_error(block));
                 out.push(json!({
                     "role": "tool",
                     "tool_call_id": tool_call_id,
@@ -400,12 +494,17 @@ fn convert_message(msg: &Value) -> Vec<Value> {
         }
     }
 
-    // OpenAI Chat 的 role: tool 不能携带图片，在全部并列 tool 消息后追加一条 user 消息承载提取出的图片
+    // OpenAI Chat 的 role: tool 不能携带图片；若本条本身就是 user 消息且含其他块，合并到同一条 user 消息避免连续 user turn。
     if !tool_media_parts.is_empty() {
-        out.push(json!({
-            "role": "user",
-            "content": tool_media_parts,
-        }));
+        if role == "user" && !parts.is_empty() {
+            tool_media_parts.extend(parts);
+            parts = tool_media_parts;
+        } else {
+            out.push(json!({
+                "role": "user",
+                "content": tool_media_parts,
+            }));
+        }
     }
 
     if !parts.is_empty() || !tool_calls.is_empty() {
@@ -414,7 +513,11 @@ fn convert_message(msg: &Value) -> Vec<Value> {
         if parts.is_empty() {
             m.insert("content".into(), Value::Null);
         } else if parts.len() == 1 && parts[0].get("type").and_then(Value::as_str) == Some("text") {
-            m.insert("content".into(), parts[0]["text"].clone());
+            let text_val = parts
+                .pop()
+                .and_then(|mut p| p.as_object_mut().and_then(|o| o.remove("text")))
+                .unwrap_or_else(|| json!(""));
+            m.insert("content".into(), text_val);
         } else {
             m.insert("content".into(), Value::Array(parts));
         }
@@ -492,23 +595,42 @@ pub fn anthropic_to_openai_chat(body: &Value) -> Result<Value> {
     }
     result.insert("messages".into(), Value::Array(messages));
 
-    // max_tokens：o1/o3/o4 系列使用 max_completion_tokens
+    let is_reasoning_family = supports_openai_reasoning_effort(model);
+    let reasoning_effort = if is_reasoning_family {
+        anthropic_effort(body)
+    } else {
+        None
+    };
+    let omit_sampling = is_o_series(model) || reasoning_effort.is_some();
+
+    // max_tokens：o1/o3/o4 与 gpt-5/6/codex 推理系列均使用 max_completion_tokens
     if let Some(v) = body.get("max_tokens").filter(|v| !v.is_null()) {
-        if is_o_series(model) {
+        if is_reasoning_family {
             result.insert("max_completion_tokens".into(), v.clone());
         } else {
             result.insert("max_tokens".into(), v.clone());
         }
     }
 
-    if let Some(v) = body.get("temperature").filter(|v| !v.is_null()) {
-        result.insert("temperature".into(), v.clone());
+    if !omit_sampling {
+        if let Some(v) = body.get("temperature").filter(|v| !v.is_null()) {
+            result.insert("temperature".into(), v.clone());
+        }
+        if let Some(v) = body.get("top_p").filter(|v| !v.is_null()) {
+            result.insert("top_p".into(), v.clone());
+        }
     }
-    if let Some(v) = body.get("top_p").filter(|v| !v.is_null()) {
-        result.insert("top_p".into(), v.clone());
-    }
-    if let Some(v) = body.get("stop_sequences").filter(|v| !v.is_null()) {
-        result.insert("stop".into(), v.clone());
+    if !is_o_series(model)
+        && let Some(v) = body.get("stop_sequences").filter(|v| !v.is_null())
+    {
+        if let Some(arr) = v.as_array() {
+            if !arr.is_empty() {
+                let capped: Vec<Value> = arr.iter().take(4).cloned().collect();
+                result.insert("stop".into(), Value::Array(capped));
+            }
+        } else {
+            result.insert("stop".into(), v.clone());
+        }
     }
     if let Some(v) = body.get("stream").filter(|v| !v.is_null()) {
         result.insert("stream".into(), v.clone());
@@ -548,7 +670,8 @@ pub fn anthropic_to_openai_chat(body: &Value) -> Result<Value> {
         }
     }
 
-    // tool_choice（若指向已过滤掉的 web_search，则不发送）
+    // tool_choice（若请求携带的 tools 全部被 web_search 过滤掉或指向被过滤的 web_search，则不发送）
+    let all_tools_dropped = !dropped_web_search_names.is_empty() && !result.contains_key("tools");
     let tc_points_to_dropped = body
         .get("tool_choice")
         .and_then(Value::as_object)
@@ -556,13 +679,16 @@ pub fn anthropic_to_openai_chat(body: &Value) -> Result<Value> {
         .and_then(|o| o.get("name"))
         .and_then(Value::as_str)
         .is_some_and(|n| dropped_web_search_names.contains(&n));
-    if !tc_points_to_dropped && let Some(tc) = body.get("tool_choice").and_then(map_tool_choice) {
-        result.insert("tool_choice".into(), tc);
+    if !all_tools_dropped && !tc_points_to_dropped {
+        if let Some(tc) = body.get("tool_choice").and_then(map_tool_choice) {
+            result.insert("tool_choice".into(), tc);
+        }
+        if body.pointer("/tool_choice/disable_parallel_tool_use").and_then(Value::as_bool) == Some(true) {
+            result.insert("parallel_tool_calls".into(), json!(false));
+        }
     }
 
-    if let Some(effort) = anthropic_effort(body)
-        && supports_openai_reasoning_effort(model)
-    {
+    if let Some(effort) = reasoning_effort {
         result.insert("reasoning_effort".into(), json!(openai_chat_effort(effort)));
     }
 
@@ -584,7 +710,7 @@ pub fn openai_chat_to_anthropic(body: &Value) -> Result<Value> {
 
     let mut content = Vec::new();
 
-    // reasoning_content 直接丢弃；提取 message.content 文本
+    // reasoning_content 直接丢弃；提取 message.content 文本及 refusal
     if let Some(msg_content) = message.get("content") {
         if let Some(text) = msg_content.as_str() {
             if !text.is_empty() {
@@ -592,19 +718,37 @@ pub fn openai_chat_to_anthropic(body: &Value) -> Result<Value> {
             }
         } else if let Some(parts) = msg_content.as_array() {
             for part in parts {
-                if matches!(part.get("type").and_then(Value::as_str), Some("text" | "output_text"))
-                    && let Some(text) = part.get("text").and_then(Value::as_str)
-                    && !text.is_empty()
-                {
-                    content.push(json!({"type": "text", "text": text}));
+                match part.get("type").and_then(Value::as_str) {
+                    Some("text" | "output_text") => {
+                        if let Some(text) = part.get("text").and_then(Value::as_str)
+                            && !text.is_empty()
+                        {
+                            content.push(json!({"type": "text", "text": text}));
+                        }
+                    }
+                    Some("refusal") => {
+                        if let Some(text) = part.get("refusal").or_else(|| part.get("text")).and_then(Value::as_str)
+                            && !text.is_empty()
+                        {
+                            content.push(json!({"type": "text", "text": text}));
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
     }
+    if let Some(refusal) = message.get("refusal").and_then(Value::as_str)
+        && !refusal.is_empty()
+    {
+        content.push(json!({"type": "text", "text": refusal}));
+    }
 
     // tool_calls → tool_use 块
+    let mut has_tool_use = false;
     if let Some(tool_calls) = message.get("tool_calls").and_then(Value::as_array) {
         for (idx, tc) in tool_calls.iter().enumerate() {
+            has_tool_use = true;
             let id = tc
                 .get("id")
                 .and_then(Value::as_str)
@@ -632,7 +776,7 @@ pub fn openai_chat_to_anthropic(body: &Value) -> Result<Value> {
 
     let id = ensure_msg_id(body.get("id").and_then(Value::as_str).unwrap_or(""));
     let model = body.get("model").and_then(Value::as_str).unwrap_or("");
-    let stop_reason = map_stop_reason(choice.get("finish_reason").and_then(Value::as_str));
+    let stop_reason = map_chat_stop_reason(choice.get("finish_reason").and_then(Value::as_str), has_tool_use);
     let usage = map_usage(body.get("usage"));
 
     Ok(json!({
@@ -699,13 +843,600 @@ pub fn openai_error_to_anthropic(status: u16, body: &[u8]) -> Value {
 // ---------- 流式响应转换（OpenAI SSE → Anthropic SSE） ----------
 
 fn format_sse(event_type: &str, payload: &Value) -> String {
-    format!("event: {event_type}\ndata: {}\n\n", serde_json::to_string(payload).unwrap_or_default())
+    let mut out = String::with_capacity(event_type.len() + 64);
+    out.push_str("event: ");
+    out.push_str(event_type);
+    out.push_str("\ndata: ");
+    if let Ok(s) = serde_json::to_string(payload) {
+        out.push_str(&s);
+    }
+    out.push_str("\n\n");
+    out
+}
+
+/// 零 DOM 构造的泛型 SSE 事件格式化器：直接将借用结构体序列化进单块预分配 String。
+fn format_sse_typed<T: Serialize>(event_type: &str, payload: &T, est_extra: usize) -> String {
+    let mut buf = Vec::with_capacity(event_type.len() + 48 + est_extra);
+    buf.extend_from_slice(b"event: ");
+    buf.extend_from_slice(event_type.as_bytes());
+    buf.extend_from_slice(b"\ndata: ");
+    let _ = serde_json::to_writer(&mut buf, payload);
+    buf.extend_from_slice(b"\n\n");
+    // serde_json 输出必然是合法 UTF-8
+    String::from_utf8(buf).unwrap_or_default()
+}
+
+/// 将单次 `push_bytes` / `finish` 产出的多条 SSE 帧合并为单个 `Bytes`，减少 HTTP chunk 封装与 async poll。
+fn concat_events_bytes(events: Vec<String>) -> Option<Bytes> {
+    if events.is_empty() {
+        return None;
+    }
+    if events.len() == 1 {
+        return Some(Bytes::from(events.into_iter().next().unwrap()));
+    }
+    let total: usize = events.iter().map(String::len).sum();
+    let mut buf = BytesMut::with_capacity(total);
+    for ev in events {
+        buf.extend_from_slice(ev.as_bytes());
+    }
+    Some(buf.freeze())
+}
+
+const SSE_PING: &str = "event: ping\ndata: {\"type\":\"ping\"}\n\n";
+pub(crate) const SSE_KEEPALIVE: std::time::Duration = std::time::Duration::from_secs(8);
+pub(crate) const SSE_STREAM_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
+
+/// 单个 SSE 行缓冲最大上限（32 MiB），防止异常/无换行上游流撑爆内存。
+const SSE_MAX_LINE_BYTES: usize = 32 * 1024 * 1024;
+/// 缓冲排空后若容量超过此阈值则自动收缩，避免单次大帧永久占用峰值内存。
+const SSE_BUF_SHRINK_THRESHOLD: usize = 64 * 1024;
+
+/// 高性能、符合 WHATWG SSE 规范的增量行缓冲与多行 `data:` 组装器：
+/// - 使用游标扫描 + 结尾单次 `clear()`/`drain(..cursor)`，消除每行 `Vec::drain` O(N²) 搬移与堆分配；
+/// - 剥离流首 UTF-8 BOM；兼容 `\r\n` 与 `\n`；
+/// - 单行合法 JSON（或 `[DONE]`）零延迟立即分发，多行拆分的 `data:` 缓冲并在空行或 EOF 拼接分发；
+/// - 若整个流无任何 SSE `data:` 帧但有原始 JSON 错误体，EOF 时可提取用于兜底报错。
+#[derive(Default)]
+struct SseLineBuffer {
+    buf: Vec<u8>,
+    bom_checked: bool,
+    current_event: String,
+    pending_data: String,
+    seen_any_data: bool,
+    raw_fallback: String,
+}
+
+impl SseLineBuffer {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn clear_all(&mut self) {
+        self.buf.clear();
+        if self.buf.capacity() > SSE_BUF_SHRINK_THRESHOLD {
+            self.buf.shrink_to(8192);
+        }
+        self.current_event.clear();
+        self.pending_data.clear();
+        self.raw_fallback.clear();
+        self.bom_checked = false;
+        self.seen_any_data = false;
+    }
+
+    fn is_empty(&self) -> bool {
+        self.buf.is_empty() && self.pending_data.is_empty()
+    }
+
+    /// 喂入新字节，逐帧回调 `on_data(event_name, data)`；若超过最大行长限制返回 `Err(msg)`。
+    fn push<F>(&mut self, bytes: &[u8], mut on_data: F) -> Result<(), String>
+    where
+        F: FnMut(&str, &str) -> bool, // 返回 true 表示转换器已完成，立即停止处理
+    {
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        let slice = if !self.bom_checked {
+            self.bom_checked = true;
+            bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes)
+        } else {
+            bytes
+        };
+        if self.buf.len().saturating_add(slice.len()) > SSE_MAX_LINE_BYTES {
+            self.buf.clear();
+            return Err("上游 SSE 单行响应超过 32 MiB 限制".to_string());
+        }
+        self.buf.extend_from_slice(slice);
+
+        // 先临时取出 buf 所有权以零拷贝切片遍历，循环结束归还，零每行 Vec 分配。
+        let mut buf = std::mem::take(&mut self.buf);
+        let mut cursor = 0usize;
+        let mut stopped = false;
+
+        while let Some(rel) = buf[cursor..].iter().position(|&b| b == b'\n') {
+            let end = cursor + rel;
+            let mut line_slice = &buf[cursor..end];
+            if line_slice.last() == Some(&b'\r') {
+                line_slice = &line_slice[..line_slice.len() - 1];
+            }
+            cursor = end + 1;
+
+            let line = String::from_utf8_lossy(line_slice);
+            if self.feed_line(&line, &mut on_data) {
+                stopped = true;
+                break;
+            }
+        }
+
+        if stopped || cursor >= buf.len() {
+            buf.clear();
+        } else if cursor > 0 {
+            buf.drain(..cursor);
+        }
+        if buf.is_empty() && buf.capacity() > SSE_BUF_SHRINK_THRESHOLD {
+            buf.shrink_to(8192);
+        }
+        self.buf = buf;
+        Ok(())
+    }
+
+    /// 刷新残留行缓冲及未闭合的多行 `data:`。
+    fn flush<F>(&mut self, mut on_data: F)
+    where
+        F: FnMut(&str, &str) -> bool,
+    {
+        if !self.buf.is_empty() {
+            let mut line_bytes = std::mem::take(&mut self.buf);
+            if line_bytes.last() == Some(&b'\r') {
+                line_bytes.pop();
+            }
+            let line = String::from_utf8_lossy(&line_bytes);
+            let stopped = self.feed_line(&line, &mut on_data);
+            if stopped {
+                self.pending_data.clear();
+                self.current_event.clear();
+                return;
+            }
+        }
+        if !self.pending_data.is_empty() {
+            let data = std::mem::take(&mut self.pending_data);
+            let ev = std::mem::take(&mut self.current_event);
+            let _ = on_data(&ev, data.trim());
+        }
+    }
+
+    /// 如果流结束时从未收到过任何 `data:` 帧，但收集到非空原始文本（如 HTTP 200 返回纯 JSON 错误），返回该文本。
+    fn take_non_sse_fallback(&mut self) -> Option<String> {
+        if self.seen_any_data {
+            return None;
+        }
+        let raw = std::mem::take(&mut self.raw_fallback);
+        let trimmed = raw.trim();
+        if trimmed.is_empty() { None } else { Some(trimmed.to_string()) }
+    }
+
+    fn feed_line<F>(&mut self, line: &str, on_data: &mut F) -> bool
+    where
+        F: FnMut(&str, &str) -> bool,
+    {
+        if line.is_empty() {
+            let stopped = if !self.pending_data.is_empty() {
+                let data = std::mem::take(&mut self.pending_data);
+                let ev = std::mem::take(&mut self.current_event);
+                on_data(&ev, data.trim())
+            } else {
+                self.current_event.clear();
+                false
+            };
+            return stopped;
+        }
+        if line.starts_with(':') {
+            return false;
+        }
+        if let Some(ev) = line.strip_prefix("event:") {
+            self.current_event.clear();
+            self.current_event.push_str(ev.trim());
+            return false;
+        }
+        if let Some(rest) = line.strip_prefix("data:") {
+            self.seen_any_data = true;
+            let data = rest.strip_prefix(' ').unwrap_or(rest);
+            let trimmed = data.trim();
+            if self.pending_data.is_empty() {
+                if trimmed.is_empty() {
+                    return false;
+                }
+                // 快速路径：单行 `[DONE]` 或括号/引号完整闭合的 JSON 对象/数组零延迟立即分发；
+                // 不完整片段则暂存至 pending_data，等待后续 `data:` 行与空行拼接。
+                if trimmed == "[DONE]" || is_complete_json_container(trimmed) {
+                    let ev = std::mem::take(&mut self.current_event);
+                    return on_data(&ev, trimmed);
+                }
+                self.pending_data.push_str(data);
+            } else {
+                self.pending_data.push('\n');
+                self.pending_data.push_str(data);
+            }
+            return false;
+        }
+        if !self.seen_any_data && self.raw_fallback.len() < 4096 {
+            if !self.raw_fallback.is_empty() {
+                self.raw_fallback.push('\n');
+            }
+            let remain = 4096 - self.raw_fallback.len();
+            if line.len() <= remain {
+                self.raw_fallback.push_str(line);
+            } else {
+                let mut end = remain;
+                while end > 0 && !line.is_char_boundary(end) {
+                    end -= 1;
+                }
+                self.raw_fallback.push_str(&line[..end]);
+            }
+        }
+        false
+    }
+}
+
+/// 判断去空白后的单行是否为括号与引号完整闭合的单个 JSON 对象或数组。
+/// 防止多行拆分的 SSE JSON（如 `{"meta": {}`）仅因首尾字符匹配就被提前误拆分发。
+fn is_complete_json_container(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.len() < 2 {
+        return false;
+    }
+    let (open, close) = match (bytes[0], bytes[bytes.len() - 1]) {
+        (b'{', b'}') => (b'{', b'}'),
+        (b'[', b']') => (b'[', b']'),
+        _ => return false,
+    };
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    for (i, &b) in bytes.iter().enumerate() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_string = true,
+            b'{' | b'[' => depth += 1,
+            b'}' | b']' => {
+                if depth == 0 {
+                    return false;
+                }
+                depth -= 1;
+                if depth == 0 {
+                    return i + 1 == bytes.len() && b == close && bytes[0] == open;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// 若流中完全没有 SSE `data:` 帧，尝试从原始 HTTP 200 body 中提取上游 JSON 错误信息。
+fn extract_non_sse_error_event(raw: &str) -> Option<String> {
+    let v: Value = serde_json::from_str(raw).ok()?;
+    let err = v.get("error").filter(|e| !e.is_null())?;
+    let (err_type, err_msg) = if let Some(obj) = err.as_object() {
+        (
+            obj.get("type")
+                .or_else(|| obj.get("status"))
+                .or_else(|| obj.get("code"))
+                .and_then(Value::as_str)
+                .unwrap_or("api_error"),
+            obj.get("message")
+                .and_then(Value::as_str)
+                .map(String::from)
+                .unwrap_or_else(|| serde_json::to_string(err).unwrap_or_default()),
+        )
+    } else if let Some(s) = err.as_str() {
+        ("api_error", s.to_string())
+    } else {
+        ("api_error", serde_json::to_string(err).unwrap_or_default())
+    };
+    Some(format_sse(
+        "error",
+        &json!({ "type": "error", "error": { "type": err_type, "message": err_msg } }),
+    ))
+}
+
+// 按下游可见事件计时，上游的注释、空帧和进度事件不能重置心跳；
+// 当配置了 `idle_timeout` 时，超过上限仍未收到可见事件会输出 Anthropic SSE `error` 事件并结束流，
+// 防止上游半开断连或静默卡死后无限发送 `ping` 导致客户端看门狗失效与限速并发槽位锁死。
+fn with_sse_keepalive(
+    events: impl Stream<Item = std::io::Result<Bytes>> + Send,
+    interval: Option<std::time::Duration>,
+    idle_timeout: Option<std::time::Duration>,
+) -> impl Stream<Item = std::io::Result<Bytes>> + Send {
+    async_stream::stream! {
+        tokio::pin!(events);
+        let mut last_event_at = std::time::Instant::now();
+        loop {
+            let wait = match (interval, idle_timeout) {
+                (Some(iv), Some(limit)) => {
+                    let rem = limit.saturating_sub(last_event_at.elapsed());
+                    if rem.is_zero() {
+                        yield Ok(Bytes::from(format_sse(
+                            "error",
+                            &json!({
+                                "type": "error",
+                                "error": {
+                                    "type": "api_error",
+                                    "message": format!("clade 网关读取上游流空闲超时（{} 秒无响应）", limit.as_secs())
+                                }
+                            }),
+                        )));
+                        break;
+                    }
+                    Some(iv.min(rem))
+                }
+                (Some(iv), None) => Some(iv),
+                (None, Some(limit)) => {
+                    let rem = limit.saturating_sub(last_event_at.elapsed());
+                    if rem.is_zero() {
+                        yield Ok(Bytes::from(format_sse(
+                            "error",
+                            &json!({
+                                "type": "error",
+                                "error": {
+                                    "type": "api_error",
+                                    "message": format!("clade 网关读取上游流空闲超时（{} 秒无响应）", limit.as_secs())
+                                }
+                            }),
+                        )));
+                        break;
+                    }
+                    Some(rem)
+                }
+                (None, None) => None,
+            };
+            let next = match wait {
+                Some(dur) => tokio::time::timeout(dur, events.next()).await,
+                None => Ok(events.next().await),
+            };
+            match next {
+                Ok(Some(event)) => {
+                    last_event_at = std::time::Instant::now();
+                    yield event;
+                }
+                Ok(None) => break,
+                Err(_) => {
+                    if let Some(limit) = idle_timeout
+                        && last_event_at.elapsed() >= limit
+                    {
+                        yield Ok(Bytes::from(format_sse(
+                            "error",
+                            &json!({
+                                "type": "error",
+                                "error": {
+                                    "type": "api_error",
+                                    "message": format!("clade 网关读取上游流空闲超时（{} 秒无响应）", limit.as_secs())
+                                }
+                            }),
+                        )));
+                        break;
+                    }
+                    yield Ok(Bytes::from_static(SSE_PING.as_bytes()));
+                }
+            }
+        }
+    }
+}
+
+pub(crate) fn show_thinking(body: &Value) -> bool {
+    body.pointer("/thinking/type").and_then(Value::as_str) != Some("disabled")
+        && body.pointer("/thinking/display").and_then(Value::as_str) != Some("omitted")
+}
+
+fn request_thinking_summary(body: &Value) -> bool {
+    body.get("stream").and_then(Value::as_bool) == Some(true)
+        && show_thinking(body)
+        && (anthropic_effort(body).is_some()
+            || matches!(body.pointer("/thinking/type").and_then(Value::as_str), Some("enabled" | "adaptive")))
+}
+
+// ---------- 高频 SSE 帧零 DOM 借用结构体 ----------
+
+#[derive(Serialize)]
+struct SseBlockStartText {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    index: u32,
+    content_block: SseEmptyTextBlock,
+}
+
+#[derive(Serialize)]
+struct SseEmptyTextBlock {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    text: &'static str,
+}
+
+#[derive(Serialize)]
+struct SseBlockStartThinking {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    index: u32,
+    content_block: SseEmptyThinkingBlock,
+}
+
+#[derive(Serialize)]
+struct SseEmptyThinkingBlock {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    thinking: &'static str,
+}
+
+#[derive(Serialize)]
+struct SseBlockStop {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    index: u32,
+}
+
+#[derive(Serialize)]
+struct SseTextDeltaEvent<'a> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    index: u32,
+    delta: SseTextDeltaBody<'a>,
+}
+
+#[derive(Serialize)]
+struct SseTextDeltaBody<'a> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    text: &'a str,
+}
+
+#[derive(Serialize)]
+struct SseThinkingDeltaEvent<'a> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    index: u32,
+    delta: SseThinkingDeltaBody<'a>,
+}
+
+#[derive(Serialize)]
+struct SseThinkingDeltaBody<'a> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    thinking: &'a str,
+}
+
+#[derive(Serialize)]
+struct SseInputJsonDeltaEvent<'a> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    index: u32,
+    delta: SseInputJsonDeltaBody<'a>,
+}
+
+#[derive(Serialize)]
+struct SseInputJsonDeltaBody<'a> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    partial_json: &'a str,
+}
+
+fn text_block_start(index: u32) -> String {
+    format_sse_typed(
+        "content_block_start",
+        &SseBlockStartText {
+            kind: "content_block_start",
+            index,
+            content_block: SseEmptyTextBlock { kind: "text", text: "" },
+        },
+        48,
+    )
+}
+
+fn text_delta(index: u32, text: &str) -> String {
+    format_sse_typed(
+        "content_block_delta",
+        &SseTextDeltaEvent {
+            kind: "content_block_delta",
+            index,
+            delta: SseTextDeltaBody { kind: "text_delta", text },
+        },
+        48 + text.len(),
+    )
+}
+
+fn input_json_delta(index: u32, partial_json: &str) -> String {
+    format_sse_typed(
+        "content_block_delta",
+        &SseInputJsonDeltaEvent {
+            kind: "content_block_delta",
+            index,
+            delta: SseInputJsonDeltaBody { kind: "input_json_delta", partial_json },
+        },
+        64 + partial_json.len(),
+    )
+}
+
+fn block_stop(index: u32) -> String {
+    format_sse_typed("content_block_stop", &SseBlockStop { kind: "content_block_stop", index }, 32)
+}
+
+fn thinking_start(index: u32) -> String {
+    format_sse_typed(
+        "content_block_start",
+        &SseBlockStartThinking {
+            kind: "content_block_start",
+            index,
+            content_block: SseEmptyThinkingBlock { kind: "thinking", thinking: "" },
+        },
+        56,
+    )
+}
+
+fn thinking_delta(index: u32, text: &str) -> String {
+    format_sse_typed(
+        "content_block_delta",
+        &SseThinkingDeltaEvent {
+            kind: "content_block_delta",
+            index,
+            delta: SseThinkingDeltaBody { kind: "thinking_delta", thinking: text },
+        },
+        56 + text.len(),
+    )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ActiveBlock {
+    Thinking(u32),
     Text(u32),
-    Tool { upstream_index: usize, anthropic_index: u32 },
+    Tool { slot: usize, anthropic_index: u32 },
+}
+
+/// 轻量 JSON 对象括号平衡追踪器（零分配），用于判断工具 arguments 是否已完整闭合。
+#[derive(Default)]
+struct JsonBalance {
+    depth: i32,
+    in_string: bool,
+    escape: bool,
+    seen_open: bool,
+}
+
+impl JsonBalance {
+    fn feed(&mut self, s: &str) {
+        for b in s.bytes() {
+            if self.in_string {
+                if self.escape {
+                    self.escape = false;
+                } else if b == b'\\' {
+                    self.escape = true;
+                } else if b == b'"' {
+                    self.in_string = false;
+                }
+            } else {
+                match b {
+                    b'"' => self.in_string = true,
+                    b'{' => {
+                        self.seen_open = true;
+                        self.depth += 1;
+                    }
+                    b'}' => {
+                        self.depth -= 1;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    fn is_complete(&self) -> bool {
+        self.seen_open && self.depth <= 0 && !self.in_string
+    }
 }
 
 #[derive(Default)]
@@ -714,18 +1445,23 @@ struct ToolState {
     id: String,
     name: String,
     started: bool,
+    closed: bool,
     pending_args: String,
+    args_balance: JsonBalance,
 }
 
 /// 增量 OpenAI SSE → Anthropic SSE 状态机，支持任意 TCP 字节分块。
 pub struct SseConverter {
-    buf: Vec<u8>,
+    lines: SseLineBuffer,
+    show_thinking: bool,
     message_id: String,
     model: String,
     sent_message_start: bool,
     next_block_index: u32,
     active_block: Option<ActiveBlock>,
-    tools: HashMap<usize, ToolState>,
+    tools: Vec<ToolState>,
+    slot_by_upstream: HashMap<usize, usize>,
+    has_tool_use: bool,
     stop_reason: Option<&'static str>,
     latest_usage: Option<Value>,
     finished: bool,
@@ -741,13 +1477,16 @@ impl Default for SseConverter {
 impl SseConverter {
     pub fn new() -> Self {
         Self {
-            buf: Vec::new(),
+            lines: SseLineBuffer::new(),
+            show_thinking: true,
             message_id: String::new(),
             model: String::new(),
             sent_message_start: false,
             next_block_index: 0,
             active_block: None,
-            tools: HashMap::new(),
+            tools: Vec::new(),
+            slot_by_upstream: HashMap::new(),
+            has_tool_use: false,
             stop_reason: None,
             latest_usage: None,
             finished: false,
@@ -760,23 +1499,18 @@ impl SseConverter {
         if self.finished {
             return Vec::new();
         }
-        self.buf.extend_from_slice(bytes);
         let mut out = Vec::new();
-
-        while let Some(pos) = self.buf.iter().position(|&b| b == b'\n') {
-            let mut line_bytes = self.buf.drain(..=pos).collect::<Vec<u8>>();
-            if line_bytes.last() == Some(&b'\n') {
-                line_bytes.pop();
-            }
-            if line_bytes.last() == Some(&b'\r') {
-                line_bytes.pop();
-            }
-            let line = String::from_utf8_lossy(&line_bytes);
-            self.process_line(&line, &mut out);
-            if self.finished {
-                self.buf.clear();
-                break;
-            }
+        let mut lines = std::mem::take(&mut self.lines);
+        let res = lines.push(bytes, |_ev, data| {
+            self.process_data(data, &mut out);
+            self.finished
+        });
+        if self.finished {
+            lines.clear_all();
+        }
+        self.lines = lines;
+        if let Err(msg) = res {
+            out.push(self.error_event(msg));
         }
         out
     }
@@ -787,17 +1521,24 @@ impl SseConverter {
         if self.finished {
             return out;
         }
-        if !self.buf.is_empty() {
-            let mut line_bytes = std::mem::take(&mut self.buf);
-            if line_bytes.last() == Some(&b'\r') {
-                line_bytes.pop();
-            }
-            let line = String::from_utf8_lossy(&line_bytes);
-            self.process_line(&line, &mut out);
-        }
+        let mut lines = std::mem::take(&mut self.lines);
+        lines.flush(|_ev, data| {
+            self.process_data(data, &mut out);
+            self.finished
+        });
         if !self.finished && !self.ended_with_error {
+            if let Some(raw) = lines.take_non_sse_fallback()
+                && let Some(err_ev) = extract_non_sse_error_event(&raw)
+            {
+                self.ended_with_error = true;
+                self.finished = true;
+                out.push(err_ev);
+                self.lines = lines;
+                return out;
+            }
             self.emit_final(&mut out);
         }
+        self.lines = lines;
         out
     }
 
@@ -814,11 +1555,7 @@ impl SseConverter {
         )
     }
 
-    fn process_line(&mut self, line: &str, out: &mut Vec<String>) {
-        let Some(rest) = line.strip_prefix("data:") else {
-            return;
-        };
-        let data = rest.trim();
+    fn process_data(&mut self, data: &str, out: &mut Vec<String>) {
         if data.is_empty() {
             return;
         }
@@ -868,9 +1605,9 @@ impl SseConverter {
             self.model = m.to_string();
         }
 
-        // 记录 usage（可能是首个 chunk，也可能是末尾独立的 usage chunk）
-        if let Some(u) = chunk.get("usage").filter(|u| u.is_object()) {
-            self.latest_usage = Some(map_usage(Some(u)));
+        // 记录 usage（按字段合并，避免尾帧空对象 {} 把前序真实用量清零）
+        if let Some(u) = chunk.get("usage").filter(|u| u.as_object().is_some_and(|o| !o.is_empty())) {
+            merge_anthropic_usage(&mut self.latest_usage, map_usage(Some(u)));
         }
 
         // 只在第一个有效 chunk 发 message_start
@@ -883,9 +1620,26 @@ impl SseConverter {
         };
 
         if let Some(delta) = choice.get("delta") {
-            // 文本增量（空串不产生空块；reasoning_content 直接忽略）
-            if let Some(text) = delta.get("content").and_then(Value::as_str)
-                && !text.is_empty()
+            // 兼容服务商可能在同一帧返回思考结尾和正文开头。
+            if self.show_thinking
+                && let Some(text) = ["reasoning_content", "reasoning"].iter()
+                    .find_map(|key| delta.get(*key)?.as_str().filter(|s| !s.is_empty()))
+            {
+                let index = match self.active_block {
+                    Some(ActiveBlock::Thinking(i)) => i,
+                    _ => {
+                        self.close_active_block(out);
+                        let i = self.next_block_index;
+                        self.next_block_index += 1;
+                        self.active_block = Some(ActiveBlock::Thinking(i));
+                        out.push(thinking_start(i));
+                        i
+                    }
+                };
+                out.push(thinking_delta(index, text));
+            }
+            if let Some(text) = ["content", "refusal"].iter()
+                .find_map(|key| delta.get(*key)?.as_str().filter(|s| !s.is_empty()))
             {
                 self.emit_text_delta(text, out);
             }
@@ -940,15 +1694,15 @@ impl SseConverter {
     fn close_active_block(&mut self, out: &mut Vec<String>) {
         if let Some(active) = self.active_block.take() {
             let index = match active {
-                ActiveBlock::Text(i) | ActiveBlock::Tool { anthropic_index: i, .. } => i,
+                ActiveBlock::Thinking(i) | ActiveBlock::Text(i) => i,
+                ActiveBlock::Tool { slot, anthropic_index } => {
+                    if let Some(st) = self.tools.get_mut(slot) {
+                        st.closed = true;
+                    }
+                    anthropic_index
+                }
             };
-            out.push(format_sse(
-                "content_block_stop",
-                &json!({
-                    "type": "content_block_stop",
-                    "index": index,
-                }),
-            ));
+            out.push(block_stop(index));
         }
     }
 
@@ -959,57 +1713,102 @@ impl SseConverter {
                 self.close_active_block(out);
                 let i = self.next_block_index;
                 self.next_block_index += 1;
-                out.push(format_sse(
-                    "content_block_start",
-                    &json!({
-                        "type": "content_block_start",
-                        "index": i,
-                        "content_block": { "type": "text", "text": "" }
-                    }),
-                ));
+                out.push(text_block_start(i));
                 self.active_block = Some(ActiveBlock::Text(i));
                 i
             }
         };
-        out.push(format_sse(
-            "content_block_delta",
-            &json!({
-                "type": "content_block_delta",
-                "index": index,
-                "delta": { "type": "text_delta", "text": text }
-            }),
-        ));
+        out.push(text_delta(index, text));
     }
 
     fn emit_tool_delta(&mut self, tc: &Value, out: &mut Vec<String>) {
         let upstream_index = tc.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
-
-        // 切换工具块或从文本块切换过来前，先停上一个块
-        match self.active_block {
-            Some(ActiveBlock::Text(_)) => self.close_active_block(out),
-            Some(ActiveBlock::Tool { upstream_index: cur, .. }) if cur != upstream_index => {
-                self.close_active_block(out);
-            }
-            _ => {}
-        }
-
         let id_delta = tc.get("id").and_then(Value::as_str).filter(|s| !s.is_empty());
         let name_delta = tc.pointer("/function/name").and_then(Value::as_str).filter(|s| !s.is_empty());
         let args_delta = tc.pointer("/function/arguments").and_then(Value::as_str).filter(|s| !s.is_empty());
 
-        let state = self.tools.entry(upstream_index).or_default();
-        if let Some(id) = id_delta {
-            state.id = id.to_string();
-        }
-        if let Some(name) = name_delta {
-            state.name = name.to_string();
+        self.has_tool_use = true;
+
+        // 定位逻辑工具槽位：若上游省略 index 或复用 index=0 但给出了不同的新 id，则分配独立新槽位避免参数粘连。
+        let slot = match self.slot_by_upstream.get(&upstream_index).copied() {
+            Some(existing) => {
+                let st = &self.tools[existing];
+                let starts_new_call = id_delta.is_some_and(|id| !st.id.is_empty() && st.id != id)
+                    || (st.closed && (id_delta.is_some() || name_delta.is_some() || st.args_balance.is_complete()))
+                    || (id_delta.is_some() && st.started && st.args_balance.is_complete());
+                if starts_new_call {
+                    let new_slot = self.tools.len();
+                    self.tools.push(ToolState::default());
+                    self.slot_by_upstream.insert(upstream_index, new_slot);
+                    new_slot
+                } else {
+                    existing
+                }
+            }
+            None => {
+                let new_slot = self.tools.len();
+                self.tools.push(ToolState::default());
+                self.slot_by_upstream.insert(upstream_index, new_slot);
+                new_slot
+            }
+        };
+
+        if self.tools[slot].closed {
+            // 该槽位此前已关闭（例如传输中途被文本/思考块打断），跳过续传分片，
+            // 避免违背 Anthropic 协议向已关闭块发 delta 或拆出无名残缺 unknown_tool。
+            return;
         }
 
+        {
+            let state = &mut self.tools[slot];
+            if let Some(id) = id_delta
+                && state.id.is_empty()
+            {
+                state.id = id.to_string();
+            }
+            if let Some(name) = name_delta
+                && state.name.is_empty()
+            {
+                state.name = name.to_string();
+            }
+        }
+
+        // 决定当前是否允许把 active_block 切到此 slot：
+        // - 若当前是 Thinking/Text：直接关闭并切换；
+        // - 若当前是另一个 Tool：仅当该 Tool 参数已完整闭合（常规顺序多工具）才关闭切换，
+        //   否则说明上游正在交错推送多个工具参数，先暂存到 pending_args，绝不对已关闭块继续发 delta。
+        let can_activate = match self.active_block {
+            None => true,
+            Some(ActiveBlock::Thinking(_) | ActiveBlock::Text(_)) => {
+                self.close_active_block(out);
+                true
+            }
+            Some(ActiveBlock::Tool { slot: cur_slot, .. }) if cur_slot == slot => true,
+            Some(ActiveBlock::Tool { slot: cur_slot, .. }) => {
+                if self.tools[cur_slot].args_balance.is_complete() {
+                    self.close_active_block(out);
+                    true
+                } else {
+                    false
+                }
+            }
+        };
+
+        if !can_activate {
+            if let Some(args) = args_delta {
+                let state = &mut self.tools[slot];
+                state.pending_args.push_str(args);
+                state.args_balance.feed(args);
+            }
+            return;
+        }
+
+        let state = &mut self.tools[slot];
         if !state.started && !state.name.is_empty() {
             let anthropic_index = self.next_block_index;
             self.next_block_index += 1;
             if state.id.is_empty() {
-                state.id = format!("call_{upstream_index}");
+                state.id = format!("call_{slot}");
             }
             state.anthropic_index = Some(anthropic_index);
             state.started = true;
@@ -1026,32 +1825,19 @@ impl SseConverter {
                     }
                 }),
             ));
-            self.active_block = Some(ActiveBlock::Tool { upstream_index, anthropic_index });
+            self.active_block = Some(ActiveBlock::Tool { slot, anthropic_index });
 
             if !state.pending_args.is_empty() {
                 let pending = std::mem::take(&mut state.pending_args);
-                out.push(format_sse(
-                    "content_block_delta",
-                    &json!({
-                        "type": "content_block_delta",
-                        "index": anthropic_index,
-                        "delta": { "type": "input_json_delta", "partial_json": pending }
-                    }),
-                ));
+                out.push(input_json_delta(anthropic_index, &pending));
             }
         }
 
         if let Some(args) = args_delta {
-            if state.started {
+            state.args_balance.feed(args);
+            if state.started && matches!(self.active_block, Some(ActiveBlock::Tool { slot: cur, .. }) if cur == slot) {
                 let anthropic_index = state.anthropic_index.unwrap();
-                out.push(format_sse(
-                    "content_block_delta",
-                    &json!({
-                        "type": "content_block_delta",
-                        "index": anthropic_index,
-                        "delta": { "type": "input_json_delta", "partial_json": args }
-                    }),
-                ));
+                out.push(input_json_delta(anthropic_index, args));
             } else {
                 state.pending_args.push_str(args);
             }
@@ -1071,20 +1857,23 @@ impl SseConverter {
 
         self.close_active_block(out);
 
-        // 兜底：若有收到 arguments 但一直缺 name 的未启动工具块，补齐 start/delta/stop
-        let mut late: Vec<(usize, String, String, String)> = self
-            .tools
-            .iter_mut()
-            .filter(|(_, s)| !s.started && (!s.pending_args.is_empty() || !s.id.is_empty()))
-            .map(|(u_idx, s)| {
+        // 按到达顺序补发所有尚未启动的工具块（含交错推送暂存或一直缺 name 的工具块）
+        for slot in 0..self.tools.len() {
+            let should_emit = {
+                let s = &self.tools[slot];
+                !s.started && (!s.name.is_empty() || !s.pending_args.is_empty() || !s.id.is_empty())
+            };
+            if !should_emit {
+                continue;
+            }
+            let (id, name, pending) = {
+                let s = &mut self.tools[slot];
                 s.started = true;
-                let id = if s.id.is_empty() { format!("call_{u_idx}") } else { s.id.clone() };
+                s.closed = true;
+                let id = if s.id.is_empty() { format!("call_{slot}") } else { s.id.clone() };
                 let name = if s.name.is_empty() { "unknown_tool".to_string() } else { s.name.clone() };
-                (*u_idx, id, name, std::mem::take(&mut s.pending_args))
-            })
-            .collect();
-        late.sort_unstable_by_key(|(u_idx, _, _, _)| *u_idx);
-        for (_, id, name, pending) in late {
+                (id, name, std::mem::take(&mut s.pending_args))
+            };
             let idx = self.next_block_index;
             self.next_block_index += 1;
             out.push(format_sse(
@@ -1096,23 +1885,20 @@ impl SseConverter {
                 }),
             ));
             if !pending.is_empty() {
-                out.push(format_sse(
-                    "content_block_delta",
-                    &json!({
-                        "type": "content_block_delta",
-                        "index": idx,
-                        "delta": { "type": "input_json_delta", "partial_json": pending }
-                    }),
-                ));
+                out.push(input_json_delta(idx, &pending));
             }
-            out.push(format_sse(
-                "content_block_stop",
-                &json!({ "type": "content_block_stop", "index": idx }),
-            ));
+            out.push(block_stop(idx));
         }
 
         let usage = self.latest_usage.clone().unwrap_or_else(|| map_usage(None));
-        let stop_reason = self.stop_reason.unwrap_or("end_turn");
+        let stop_reason = match self.stop_reason {
+            Some("max_tokens") => "max_tokens",
+            Some("refusal") => "refusal",
+            Some("tool_use") => "tool_use",
+            _ if self.has_tool_use => "tool_use",
+            Some(other) => other,
+            None => "end_turn",
+        };
         out.push(format_sse(
             "message_delta",
             &json!({
@@ -1132,15 +1918,23 @@ impl SseConverter {
 pub fn openai_sse_to_anthropic_sse<E: std::fmt::Display + Send + 'static>(
     upstream: impl Stream<Item = std::result::Result<Bytes, E>> + Send + 'static,
 ) -> impl Stream<Item = std::result::Result<Bytes, std::io::Error>> + Send {
-    async_stream::stream! {
+    openai_sse_to_anthropic_sse_with_options(upstream, true)
+}
+
+pub fn openai_sse_to_anthropic_sse_with_options<E: std::fmt::Display + Send + 'static>(
+    upstream: impl Stream<Item = std::result::Result<Bytes, E>> + Send + 'static,
+    show_thinking: bool,
+) -> impl Stream<Item = std::io::Result<Bytes>> + Send {
+    let events = async_stream::stream! {
         let mut conv = SseConverter::new();
+        conv.show_thinking = show_thinking;
         tokio::pin!(upstream);
 
         while let Some(item) = upstream.next().await {
             match item {
                 Ok(bytes) => {
-                    for ev in conv.push_bytes(&bytes) {
-                        yield Ok(Bytes::from(ev));
+                    if let Some(chunk) = concat_events_bytes(conv.push_bytes(&bytes)) {
+                        yield Ok(chunk);
                     }
                     if conv.finished {
                         return;
@@ -1153,10 +1947,11 @@ pub fn openai_sse_to_anthropic_sse<E: std::fmt::Display + Send + 'static>(
             }
         }
 
-        for ev in conv.finish() {
-            yield Ok(Bytes::from(ev));
+        if let Some(chunk) = concat_events_bytes(conv.finish()) {
+            yield Ok(chunk);
         }
-    }
+    };
+    with_sse_keepalive(events, Some(SSE_KEEPALIVE), Some(SSE_STREAM_IDLE_TIMEOUT))
 }
 
 // ---------- OpenAI Responses API 转换 ----------
@@ -1171,7 +1966,7 @@ fn convert_image_block_responses(block: &Value) -> Option<Value> {
         "base64" => {
             let media_type = source.get("media_type").and_then(Value::as_str).unwrap_or("image/png");
             let data = source.get("data").and_then(Value::as_str)?;
-            format!("data:{media_type};base64,{data}")
+            build_data_url(media_type, data)
         }
         "url" => source.get("url").and_then(Value::as_str)?.to_string(),
         _ => return None,
@@ -1375,6 +2170,7 @@ fn map_responses_usage(usage: Option<&Value>) -> Value {
 fn map_responses_stop_reason(status: Option<&str>, has_tool_use: bool, incomplete_reason: Option<&str>) -> &'static str {
     match status {
         Some("completed") if has_tool_use => "tool_use",
+        Some("incomplete") if incomplete_reason == Some("content_filter") => "refusal",
         Some("incomplete")
             if matches!(incomplete_reason, Some("max_output_tokens" | "max_tokens") | None) =>
         {
@@ -1430,6 +2226,22 @@ fn anthropic_to_openai_responses_inner(body: &Value, is_codex_oauth: bool) -> Re
                 }
                 Some(Value::Array(blocks)) => {
                     let mut parts = Vec::new();
+                    let mut tool_media_parts = Vec::new();
+                    let flush_user_media_and_parts =
+                        |input: &mut Vec<Value>, tool_media_parts: &mut Vec<Value>, parts: &mut Vec<Value>, role: &str| {
+                            if !tool_media_parts.is_empty() && !parts.is_empty() && role == "user" {
+                                let mut combined = std::mem::take(tool_media_parts);
+                                combined.append(parts);
+                                input.push(json!({ "role": "user", "content": combined }));
+                            } else {
+                                if !tool_media_parts.is_empty() {
+                                    input.push(json!({ "role": "user", "content": std::mem::take(tool_media_parts) }));
+                                }
+                                if !parts.is_empty() {
+                                    input.push(json!({ "role": role, "content": std::mem::take(parts) }));
+                                }
+                            }
+                        };
                     for block in blocks {
                         let block_type = block.get("type").and_then(Value::as_str).unwrap_or("");
                         match block_type {
@@ -1444,25 +2256,55 @@ fn anthropic_to_openai_responses_inner(body: &Value, is_codex_oauth: bool) -> Re
                                 }
                             }
                             "tool_use" => {
-                                if !parts.is_empty() {
-                                    input.push(json!({ "role": role, "content": std::mem::take(&mut parts) }));
-                                }
+                                flush_user_media_and_parts(&mut input, &mut tool_media_parts, &mut parts, role);
                                 let id = block.get("id").and_then(Value::as_str).unwrap_or("");
                                 let name = block.get("name").and_then(Value::as_str).unwrap_or("");
-                                let args = block.get("input").cloned().unwrap_or_else(|| json!({}));
+                                let arguments = block
+                                    .get("input")
+                                    .and_then(|v| serde_json::to_string(v).ok())
+                                    .unwrap_or_else(|| "{}".into());
                                 input.push(json!({
                                     "type": "function_call",
                                     "call_id": id,
                                     "name": name,
-                                    "arguments": serde_json::to_string(&args).unwrap_or_else(|_| "{}".into()),
+                                    "arguments": arguments,
                                 }));
                             }
                             "tool_result" => {
                                 if !parts.is_empty() {
-                                    input.push(json!({ "role": role, "content": std::mem::take(&mut parts) }));
+                                    flush_user_media_and_parts(&mut input, &mut tool_media_parts, &mut parts, role);
                                 }
                                 let call_id = block.get("tool_use_id").and_then(Value::as_str).unwrap_or("");
-                                let output = tool_result_to_responses_output(block.get("content"));
+                                let is_err = is_tool_result_error(block);
+                                let output = if is_codex_oauth {
+                                    let mut out = tool_result_to_responses_output(block.get("content"));
+                                    if is_err {
+                                        match out {
+                                            Value::String(s) => {
+                                                out = Value::String(annotate_tool_error_text(s, true));
+                                            }
+                                            Value::Array(mut arr) => {
+                                                arr.insert(0, json!({ "type": "input_text", "text": "[Tool Error]" }));
+                                                out = Value::Array(arr);
+                                            }
+                                            _ => {}
+                                        }
+                                    }
+                                    out
+                                } else {
+                                    // 通用 OpenAI Responses 上游（如 SubQ 等）可能拒绝 function_call_output.output 为数组，
+                                    // 仅留纯字符串，提取出的图片集中放到全部并列 tool_result 之后的 user 消息里。
+                                    let (content_str, images) =
+                                        split_tool_result_images(block.get("content"), convert_image_block_responses);
+                                    if !images.is_empty() {
+                                        tool_media_parts.push(json!({
+                                            "type": "input_text",
+                                            "text": format!("[media output of tool call {call_id}]"),
+                                        }));
+                                        tool_media_parts.extend(images);
+                                    }
+                                    Value::String(annotate_tool_error_text(content_str, is_err))
+                                };
                                 input.push(json!({
                                     "type": "function_call_output",
                                     "call_id": call_id,
@@ -1479,15 +2321,17 @@ fn anthropic_to_openai_responses_inner(body: &Value, is_codex_oauth: bool) -> Re
                             _ => {}
                         }
                     }
-                    if !parts.is_empty() {
-                        input.push(json!({ "role": role, "content": parts }));
-                    }
+                    flush_user_media_and_parts(&mut input, &mut tool_media_parts, &mut parts, role);
                 }
                 _ => {}
             }
         }
     }
     result.insert("input".into(), Value::Array(input));
+
+    let model = body.get("model").and_then(Value::as_str).unwrap_or("");
+    let effort = anthropic_effort(body);
+    let omit_sampling = is_o_series(model) || (supports_openai_reasoning_effort(model) && effort.is_some());
 
     // max_tokens → max_output_tokens（低于 16 的正整数抬到 16）
     if let Some(v) = body.get("max_tokens").filter(|v| !v.is_null()) {
@@ -1498,11 +2342,13 @@ fn anthropic_to_openai_responses_inner(body: &Value, is_codex_oauth: bool) -> Re
         result.insert("max_output_tokens".into(), mapped);
     }
 
-    if let Some(v) = body.get("temperature").filter(|v| !v.is_null()) {
-        result.insert("temperature".into(), v.clone());
-    }
-    if let Some(v) = body.get("top_p").filter(|v| !v.is_null()) {
-        result.insert("top_p".into(), v.clone());
+    if !omit_sampling {
+        if let Some(v) = body.get("temperature").filter(|v| !v.is_null()) {
+            result.insert("temperature".into(), v.clone());
+        }
+        if let Some(v) = body.get("top_p").filter(|v| !v.is_null()) {
+            result.insert("top_p".into(), v.clone());
+        }
     }
     if let Some(v) = body.get("stream").filter(|v| !v.is_null()) {
         result.insert("stream".into(), v.clone());
@@ -1569,17 +2415,30 @@ fn anthropic_to_openai_responses_inner(body: &Value, is_codex_oauth: bool) -> Re
         result.insert("include".into(), Value::Array(includes));
     }
 
-    if let Some(tc) = body
-        .get("tool_choice")
-        .and_then(|tc| map_tool_choice_responses(tc, &web_search_names, is_codex_oauth))
-    {
-        result.insert("tool_choice".into(), tc);
+    let tools_explicitly_empty = body.get("tools").and_then(Value::as_array).is_some() && !result.contains_key("tools");
+    if !tools_explicitly_empty {
+        if let Some(tc) = body
+            .get("tool_choice")
+            .and_then(|tc| map_tool_choice_responses(tc, &web_search_names, is_codex_oauth))
+        {
+            result.insert("tool_choice".into(), tc);
+        }
+        if body.pointer("/tool_choice/disable_parallel_tool_use").and_then(Value::as_bool) == Some(true) {
+            result.insert("parallel_tool_calls".into(), json!(false));
+        }
     }
 
-    if let Some(effort) = anthropic_effort(body) {
-        let model = body.get("model").and_then(Value::as_str).unwrap_or("");
-        if supports_openai_reasoning_effort(model) {
-            result.insert("reasoning".into(), json!({ "effort": openai_responses_effort(model, effort) }));
+    if is_codex_oauth || supports_openai_reasoning_effort(model) {
+        let mut reasoning = Map::new();
+        if let Some(effort) = effort {
+            reasoning.insert("effort".into(), json!(openai_responses_effort(model, effort)));
+        }
+        // 只为客户端启用思考的流式请求订阅摘要。Codex 非流式请求在上游也会强制走 SSE。
+        if request_thinking_summary(body) {
+            reasoning.insert("summary".into(), json!("auto"));
+        }
+        if !reasoning.is_empty() {
+            result.insert("reasoning".into(), Value::Object(reasoning));
         }
     }
 
@@ -1627,10 +2486,6 @@ pub fn anthropic_to_codex_oauth_responses(body: &Value) -> Result<Value> {
         obj.entry("instructions".to_string()).or_insert_with(|| json!(""));
         obj.entry("tools".to_string()).or_insert_with(|| json!([]));
         obj.entry("parallel_tool_calls".to_string()).or_insert_with(|| json!(true));
-        if let Some(effort) = anthropic_effort(body) {
-            let model = body.get("model").and_then(Value::as_str).unwrap_or("");
-            obj.insert("reasoning".into(), json!({ "effort": openai_responses_effort(model, effort) }));
-        }
     }
     Ok(req)
 }
@@ -1641,45 +2496,53 @@ pub fn collect_responses_sse_to_anthropic(bytes: &[u8]) -> Result<Value> {
     collect_responses_sse_to_anthropic_with_web_search(bytes, None)
 }
 
+/// 从 Responses SSE 事件提取 function_call item 的追踪键（优先 item_id / item.id，次之 output_index）。
+fn responses_event_item_key(v: &Value, item: Option<&Value>) -> Option<String> {
+    if let Some(id) = item
+        .and_then(|i| i.get("id"))
+        .or_else(|| v.get("item_id"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(id.to_string());
+    }
+    v.get("output_index").and_then(Value::as_u64).map(|idx| format!("idx:{idx}"))
+}
+
 pub fn collect_responses_sse_to_anthropic_with_web_search(bytes: &[u8], web_search_name: Option<&str>) -> Result<Value> {
-    let text = String::from_utf8_lossy(bytes);
     let mut completed: Option<Value> = None;
-    let mut current_event = String::new();
     let mut id = String::new();
     let mut model = String::new();
     let mut collected_text = String::new();
-    // (call_id, name, arguments)
-    let mut tools: Vec<(String, String, String)> = Vec::new();
+    let mut emitted_text_parts: HashSet<(String, u64)> = HashSet::new();
+    // 按 item_key 追踪并行 function_call，避免并行参数串写或无 added 直接 done 时丢失
+    struct CollectedTool {
+        call_id: String,
+        name: String,
+        args: String,
+    }
+    let mut tool_order: Vec<String> = Vec::new();
+    let mut tools_by_key: HashMap<String, CollectedTool> = HashMap::new();
     let mut web_searches: Vec<Value> = Vec::new();
     let mut annotations: Vec<Value> = Vec::new();
     let mut usage: Option<Value> = None;
     let mut status: Option<String> = None;
+    let mut incomplete_reason: Option<String> = None;
+    let mut sse_error: Option<String> = None;
 
-    for raw_line in text.lines() {
-        let line = raw_line.trim_end_matches('\r');
-        if line.is_empty() {
-            current_event.clear();
-            continue;
-        }
-        if let Some(ev) = line.strip_prefix("event:") {
-            current_event = ev.trim().to_string();
-            continue;
-        }
-        let Some(rest) = line.strip_prefix("data:") else {
-            continue;
-        };
-        let data = rest.trim();
+    let mut lines = SseLineBuffer::new();
+    let mut handle = |current_event: &str, data: &str| -> bool {
         if data.is_empty() || data == "[DONE]" {
-            continue;
+            return false;
         }
         let Ok(v) = serde_json::from_str::<Value>(data) else {
-            continue;
+            return false;
         };
         let ev = v
             .get("type")
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
-            .unwrap_or(current_event.as_str());
+            .unwrap_or(current_event);
         match ev {
             "response.created" => {
                 let r = v.get("response").unwrap_or(&v);
@@ -1695,8 +2558,28 @@ pub fn collect_responses_sse_to_anthropic_with_web_search(bytes: &[u8], web_sear
                 }
             }
             "response.output_text.delta" | "response.refusal.delta" => {
-                if let Some(d) = v.get("delta").and_then(Value::as_str) {
+                if let Some(d) = v.get("delta").and_then(Value::as_str)
+                    && !d.is_empty()
+                {
+                    let pk = (
+                        v.get("item_id").and_then(Value::as_str).unwrap_or("").to_string(),
+                        v.get("content_index").and_then(Value::as_u64).unwrap_or(0),
+                    );
+                    emitted_text_parts.insert(pk);
                     collected_text.push_str(d);
+                }
+            }
+            "response.output_text.done" | "response.refusal.done" => {
+                if let Some(t) = v.get("text").or_else(|| v.get("refusal")).and_then(Value::as_str)
+                    && !t.is_empty()
+                {
+                    let pk = (
+                        v.get("item_id").and_then(Value::as_str).unwrap_or("").to_string(),
+                        v.get("content_index").and_then(Value::as_u64).unwrap_or(0),
+                    );
+                    if emitted_text_parts.insert(pk) {
+                        collected_text.push_str(t);
+                    }
                 }
             }
             "response.output_text.annotation.added" => {
@@ -1708,6 +2591,8 @@ pub fn collect_responses_sse_to_anthropic_with_web_search(bytes: &[u8], web_sear
                 if let Some(item) = v.get("item")
                     && item.get("type").and_then(Value::as_str) == Some("function_call")
                 {
+                    let key = responses_event_item_key(&v, Some(item))
+                        .unwrap_or_else(|| format!("seq:{}", tool_order.len()));
                     let call_id = item
                         .get("call_id")
                         .or_else(|| item.get("id"))
@@ -1715,34 +2600,90 @@ pub fn collect_responses_sse_to_anthropic_with_web_search(bytes: &[u8], web_sear
                         .unwrap_or("")
                         .to_string();
                     let name = item.get("name").and_then(Value::as_str).unwrap_or("").to_string();
-                    tools.push((call_id, name, String::new()));
+                    if !tools_by_key.contains_key(&key) {
+                        tool_order.push(key.clone());
+                    }
+                    tools_by_key.insert(key, CollectedTool { call_id, name, args: String::new() });
                 }
             }
             "response.output_item.done" => {
-                if let Some(item) = v.get("item")
-                    && item.get("type").and_then(Value::as_str) == Some("web_search_call")
-                {
-                    web_searches.push(item.clone());
+                if let Some(item) = v.get("item") {
+                    match item.get("type").and_then(Value::as_str) {
+                        Some("web_search_call") => web_searches.push(item.clone()),
+                        Some("function_call") => {
+                            let key = responses_event_item_key(&v, Some(item))
+                                .unwrap_or_else(|| format!("seq:{}", tool_order.len()));
+                            let entry = tools_by_key.entry(key.clone()).or_insert_with(|| {
+                                tool_order.push(key);
+                                CollectedTool {
+                                    call_id: String::new(),
+                                    name: String::new(),
+                                    args: String::new(),
+                                }
+                            });
+                            if entry.call_id.is_empty()
+                                && let Some(cid) = item
+                                    .get("call_id")
+                                    .or_else(|| item.get("id"))
+                                    .and_then(Value::as_str)
+                                    .filter(|s| !s.is_empty())
+                            {
+                                entry.call_id = cid.to_string();
+                            }
+                            if entry.name.is_empty()
+                                && let Some(n) = item.get("name").and_then(Value::as_str).filter(|s| !s.is_empty())
+                            {
+                                entry.name = n.to_string();
+                            }
+                            if entry.args.is_empty()
+                                && let Some(a) = item.get("arguments").and_then(Value::as_str).filter(|s| !s.is_empty())
+                            {
+                                entry.args.push_str(a);
+                            }
+                        }
+                        _ => {}
+                    }
                 }
             }
             "response.function_call_arguments.delta" => {
-                if let (Some(d), Some(last)) = (v.get("delta").and_then(Value::as_str), tools.last_mut()) {
-                    last.2.push_str(d);
+                if let Some(d) = v.get("delta").and_then(Value::as_str) {
+                    let key = responses_event_item_key(&v, None)
+                        .filter(|k| tools_by_key.contains_key(k))
+                        .or_else(|| tool_order.last().cloned());
+                    if let Some(k) = key
+                        && let Some(t) = tools_by_key.get_mut(&k)
+                    {
+                        t.args.push_str(d);
+                    }
                 }
             }
             "response.function_call_arguments.done" => {
-                if let (Some(args), Some(last)) = (v.get("arguments").and_then(Value::as_str), tools.last_mut())
-                    && last.2.is_empty()
-                {
-                    last.2.push_str(args);
+                if let Some(args) = v.get("arguments").and_then(Value::as_str) {
+                    let key = responses_event_item_key(&v, None)
+                        .filter(|k| tools_by_key.contains_key(k))
+                        .or_else(|| tool_order.last().cloned());
+                    if let Some(k) = key
+                        && let Some(t) = tools_by_key.get_mut(&k)
+                        && t.args.is_empty()
+                    {
+                        t.args.push_str(args);
+                    }
                 }
             }
-            "response.completed" | "response.done" | "response.incomplete" | "response.failed" => {
-                let r = v.get("response").cloned().unwrap_or(v);
+            "response.completed" | "response.done" | "response.incomplete" | "response.failed"
+            | "response.cancelled" => {
+                let r = v.get("response").cloned().unwrap_or_else(|| v.clone());
                 if let Some(s) = r.get("status").and_then(Value::as_str) {
                     status = Some(s.to_string());
+                } else if ev == "response.incomplete" {
+                    status = Some("incomplete".to_string());
+                } else if ev == "response.cancelled" {
+                    status = Some("cancelled".to_string());
                 }
-                if let Some(u) = r.get("usage").filter(|u| u.is_object()) {
+                if let Some(reason) = r.pointer("/incomplete_details/reason").and_then(Value::as_str) {
+                    incomplete_reason = Some(reason.to_string());
+                }
+                if let Some(u) = r.get("usage").filter(|u| u.as_object().is_some_and(|o| !o.is_empty())) {
                     usage = Some(u.clone());
                 }
                 completed = Some(r);
@@ -1753,24 +2694,42 @@ pub fn collect_responses_sse_to_anthropic_with_web_search(bytes: &[u8], web_sear
                     .and_then(Value::as_str)
                     .or_else(|| v.get("message").and_then(Value::as_str))
                     .unwrap_or("上游 SSE 返回错误");
-                bail!("{msg}");
+                sse_error = Some(msg.to_string());
+                return true;
             }
             _ => {}
         }
+        false
+    };
+    if let Err(msg) = lines.push(bytes, &mut handle) {
+        bail!("{msg}");
+    }
+    lines.flush(&mut handle);
+    if let Some(msg) = sse_error {
+        bail!("{msg}");
     }
 
-    if let Some(resp) = completed
-        && (resp.get("output").and_then(Value::as_array).is_some()
-            || matches!(resp.get("status").and_then(Value::as_str), Some("failed" | "cancelled"))
-            || resp.get("error").is_some_and(|e| !e.is_null()))
-    {
-        return openai_responses_to_anthropic_with_web_search(&resp, web_search_name);
+    let has_collected = !collected_text.is_empty() || !tool_order.is_empty() || !web_searches.is_empty();
+    if let Some(resp) = completed {
+        let is_err_status = matches!(resp.get("status").and_then(Value::as_str), Some("failed" | "cancelled"))
+            || resp.get("error").is_some_and(|e| !e.is_null());
+        let has_non_empty_output = resp.get("output").and_then(Value::as_array).is_some_and(|a| !a.is_empty());
+        let has_any_output = resp.get("output").and_then(Value::as_array).is_some();
+        if is_err_status || has_non_empty_output || (has_any_output && !has_collected) {
+            return openai_responses_to_anthropic_with_web_search(&resp, web_search_name);
+        }
     }
 
     let ws_name = web_search_name.filter(|s| !s.is_empty()).unwrap_or("web_search");
     let ann_results = responses_web_search_results_from_annotations(&annotations);
     let mut content = Vec::new();
     let ws_count = web_searches.len() as u64;
+    let last_ok_ws_idx = web_searches
+        .iter()
+        .enumerate()
+        .rev()
+        .find(|(_, item)| responses_web_search_error(item).is_none())
+        .map(|(i, _)| i);
     for (idx, item) in web_searches.iter().enumerate() {
         let sid = item
             .get("id")
@@ -1783,7 +2742,7 @@ pub fn collect_responses_sse_to_anthropic_with_web_search(bytes: &[u8], web_sear
             err
         } else {
             let mut results = responses_web_search_results_from_action(item);
-            if idx + 1 == web_searches.len() {
+            if last_ok_ws_idx == Some(idx) {
                 merge_web_search_results(&mut results, ann_results.clone());
             }
             Value::Array(results)
@@ -1803,21 +2762,22 @@ pub fn collect_responses_sse_to_anthropic_with_web_search(bytes: &[u8], web_sear
     if !collected_text.is_empty() {
         content.push(json!({ "type": "text", "text": collected_text }));
     }
-    let has_tool_use = !tools.is_empty();
-    for (idx, (call_id, name, args)) in tools.into_iter().enumerate() {
-        let cid = if call_id.is_empty() { format!("call_{idx}") } else { call_id };
-        let input = serde_json::from_str::<Value>(&args)
+    let has_tool_use = !tool_order.is_empty();
+    for (idx, key) in tool_order.into_iter().enumerate() {
+        let Some(t) = tools_by_key.remove(&key) else { continue };
+        let cid = if t.call_id.is_empty() { format!("call_{idx}") } else { t.call_id };
+        let input = serde_json::from_str::<Value>(&t.args)
             .ok()
             .filter(|v| v.is_object())
             .unwrap_or_else(|| json!({}));
         content.push(json!({
             "type": "tool_use",
             "id": cid,
-            "name": name,
+            "name": t.name,
             "input": input,
         }));
     }
-    let stop_reason = map_responses_stop_reason(status.as_deref(), has_tool_use, None);
+    let stop_reason = map_responses_stop_reason(status.as_deref(), has_tool_use, incomplete_reason.as_deref());
     let mut out_usage = map_responses_usage(usage.as_ref());
     attach_web_search_usage(&mut out_usage, ws_count);
     Ok(json!({
@@ -1986,16 +2946,34 @@ pub fn openai_responses_to_anthropic_with_web_search(body: &Value, web_search_na
     }))
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum RespActiveBlock {
+    Thinking(u32),
     Text { index: u32, had_delta: bool },
-    Tool { index: u32, had_delta: bool },
+    Tool { index: u32, had_delta: bool, item_key: String },
+}
+
+#[derive(Default)]
+struct RespToolBuf {
+    call_id: String,
+    name: String,
+    args: String,
+    started: bool,
+    closed: bool,
 }
 
 /// 增量 OpenAI Responses SSE → Anthropic SSE 状态机，支持任意 TCP 字节分块。
 pub struct ResponsesSseConverter {
-    buf: Vec<u8>,
-    current_event: String,
+    lines: SseLineBuffer,
+    show_thinking: bool,
+    // 当前 reasoning 项中已发送的各段摘要，用于去重多级 done 快照。
+    summary_parts: HashMap<u64, String>,
+    // 记录已经通过 delta 输出过文本的 (item_id, content_index)，防止 done 重复吐字。
+    emitted_text_parts: HashSet<(String, u64)>,
+    has_emitted_content: bool,
+    // 按 item_key 追踪并行 function_call，活跃工具直出，其余缓冲后按序吐出。
+    tool_order: Vec<String>,
+    pending_tools: HashMap<String, RespToolBuf>,
     message_id: String,
     model: String,
     web_search_name: String,
@@ -2004,7 +2982,7 @@ pub struct ResponsesSseConverter {
     active_block: Option<RespActiveBlock>,
     has_tool_use: bool,
     web_search_count: u64,
-    emitted_web_search_ids: Vec<String>,
+    emitted_web_search_ids: HashSet<String>,
     pending_web_search_annotations: Vec<Value>,
     stop_reason: Option<&'static str>,
     latest_usage: Option<Value>,
@@ -2025,8 +3003,13 @@ impl ResponsesSseConverter {
 
     pub fn with_web_search_name(web_search_name: Option<String>) -> Self {
         Self {
-            buf: Vec::new(),
-            current_event: String::new(),
+            lines: SseLineBuffer::new(),
+            show_thinking: true,
+            summary_parts: HashMap::new(),
+            emitted_text_parts: HashSet::new(),
+            has_emitted_content: false,
+            tool_order: Vec::new(),
+            pending_tools: HashMap::new(),
             message_id: String::new(),
             model: String::new(),
             web_search_name: web_search_name
@@ -2037,7 +3020,7 @@ impl ResponsesSseConverter {
             active_block: None,
             has_tool_use: false,
             web_search_count: 0,
-            emitted_web_search_ids: Vec::new(),
+            emitted_web_search_ids: HashSet::new(),
             pending_web_search_annotations: Vec::new(),
             stop_reason: None,
             latest_usage: None,
@@ -2050,23 +3033,18 @@ impl ResponsesSseConverter {
         if self.finished {
             return Vec::new();
         }
-        self.buf.extend_from_slice(bytes);
         let mut out = Vec::new();
-
-        while let Some(pos) = self.buf.iter().position(|&b| b == b'\n') {
-            let mut line_bytes = self.buf.drain(..=pos).collect::<Vec<u8>>();
-            if line_bytes.last() == Some(&b'\n') {
-                line_bytes.pop();
-            }
-            if line_bytes.last() == Some(&b'\r') {
-                line_bytes.pop();
-            }
-            let line = String::from_utf8_lossy(&line_bytes);
-            self.process_line(&line, &mut out);
-            if self.finished {
-                self.buf.clear();
-                break;
-            }
+        let mut lines = std::mem::take(&mut self.lines);
+        let res = lines.push(bytes, |ev, data| {
+            self.process_data(ev, data, &mut out);
+            self.finished
+        });
+        if self.finished {
+            lines.clear_all();
+        }
+        self.lines = lines;
+        if let Err(msg) = res {
+            out.push(self.error_event(msg));
         }
         out
     }
@@ -2076,17 +3054,24 @@ impl ResponsesSseConverter {
         if self.finished {
             return out;
         }
-        if !self.buf.is_empty() {
-            let mut line_bytes = std::mem::take(&mut self.buf);
-            if line_bytes.last() == Some(&b'\r') {
-                line_bytes.pop();
-            }
-            let line = String::from_utf8_lossy(&line_bytes);
-            self.process_line(&line, &mut out);
-        }
+        let mut lines = std::mem::take(&mut self.lines);
+        lines.flush(|ev, data| {
+            self.process_data(ev, data, &mut out);
+            self.finished
+        });
         if !self.finished && !self.ended_with_error {
+            if let Some(raw) = lines.take_non_sse_fallback()
+                && let Some(err_ev) = extract_non_sse_error_event(&raw)
+            {
+                self.ended_with_error = true;
+                self.finished = true;
+                out.push(err_ev);
+                self.lines = lines;
+                return out;
+            }
             self.emit_final(&mut out);
         }
+        self.lines = lines;
         out
     }
 
@@ -2102,19 +3087,7 @@ impl ResponsesSseConverter {
         )
     }
 
-    fn process_line(&mut self, line: &str, out: &mut Vec<String>) {
-        if line.is_empty() {
-            self.current_event.clear();
-            return;
-        }
-        if let Some(ev) = line.strip_prefix("event:") {
-            self.current_event = ev.trim().to_string();
-            return;
-        }
-        let Some(rest) = line.strip_prefix("data:") else {
-            return;
-        };
-        let data = rest.trim();
+    fn process_data(&mut self, current_event: &str, data: &str, out: &mut Vec<String>) {
         if data.is_empty() {
             return;
         }
@@ -2129,9 +3102,61 @@ impl ResponsesSseConverter {
             .get("type")
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
-            .unwrap_or(self.current_event.as_str())
-            .to_string();
-        self.handle_event(&event_name, &v, out);
+            .unwrap_or(current_event);
+        self.handle_event(event_name, &v, out);
+    }
+
+    fn flush_buffered_tools(&mut self, out: &mut Vec<String>) {
+        let keys = std::mem::take(&mut self.tool_order);
+        let mut remaining = Vec::new();
+        for key in keys {
+            let should_emit = self
+                .pending_tools
+                .get(&key)
+                .is_some_and(|t| !t.started && (!t.name.is_empty() || !t.args.is_empty() || !t.call_id.is_empty()));
+            if !should_emit {
+                if self.pending_tools.get(&key).is_some_and(|t| !t.closed) {
+                    remaining.push(key);
+                }
+                continue;
+            }
+            let extracted = if let Some(t) = self.pending_tools.get_mut(&key) {
+                t.started = true;
+                t.closed = true;
+                let call_id = t.call_id.clone();
+                let name = if t.name.is_empty() { "unknown_tool".to_string() } else { t.name.clone() };
+                let args = std::mem::take(&mut t.args);
+                Some((call_id, name, args))
+            } else {
+                None
+            };
+            if let Some((call_id, name, args)) = extracted {
+                let idx = self.next_block_index;
+                self.next_block_index += 1;
+                let call_id = if call_id.is_empty() { format!("call_{idx}") } else { call_id };
+                self.has_tool_use = true;
+                self.has_emitted_content = true;
+                self.emit_message_start(None, out);
+                out.push(format_sse(
+                    "content_block_start",
+                    &json!({
+                        "type": "content_block_start",
+                        "index": idx,
+                        "content_block": {
+                            "type": "tool_use",
+                            "id": call_id,
+                            "name": name,
+                            "input": {}
+                        }
+                    }),
+                ));
+                if !args.is_empty() {
+                    out.push(input_json_delta(idx, &args));
+                }
+                out.push(block_stop(idx));
+            }
+        }
+        self.tool_order = remaining;
     }
 
     fn handle_event(&mut self, event_name: &str, data: &Value, out: &mut Vec<String>) {
@@ -2151,13 +3176,25 @@ impl ResponsesSseConverter {
                 self.emit_message_start(resp.get("usage").filter(|u| u.is_object()), out);
             }
 
+            "response.reasoning_summary_text.delta" | "response.reasoning_summary_text.done"
+            | "response.reasoning_summary_part.done" => {
+                let part = data["summary_index"].as_u64().unwrap_or(0);
+                let is_delta = event_name == "response.reasoning_summary_text.delta";
+                let text = if is_delta {
+                    data["delta"].as_str()
+                } else {
+                    data["text"].as_str().or_else(|| data["part"]["text"].as_str())
+                };
+                if let Some(text) = text {
+                    self.emit_summary(part, text, is_delta, out);
+                }
+            }
+
             "response.content_part.added" => {
+                // 延迟到首个非空 delta 或 done 再开 text 块，避免输出空 text 块
                 let part_type = data.pointer("/part/type").and_then(Value::as_str);
                 if matches!(part_type, Some("output_text" | "refusal")) {
                     self.emit_message_start(None, out);
-                    if !matches!(self.active_block, Some(RespActiveBlock::Text { .. })) {
-                        self.open_text_block(out);
-                    }
                 }
             }
 
@@ -2165,6 +3202,12 @@ impl ResponsesSseConverter {
                 if let Some(delta) = data.get("delta").and_then(Value::as_str)
                     && !delta.is_empty()
                 {
+                    let part_key = (
+                        data.get("item_id").and_then(Value::as_str).unwrap_or("").to_string(),
+                        data.get("content_index").and_then(Value::as_u64).unwrap_or(0),
+                    );
+                    self.emitted_text_parts.insert(part_key);
+                    self.has_emitted_content = true;
                     self.emit_message_start(None, out);
                     let index = match &mut self.active_block {
                         Some(RespActiveBlock::Text { index, had_delta }) => {
@@ -2179,14 +3222,7 @@ impl ResponsesSseConverter {
                             i
                         }
                     };
-                    out.push(format_sse(
-                        "content_block_delta",
-                        &json!({
-                            "type": "content_block_delta",
-                            "index": index,
-                            "delta": { "type": "text_delta", "text": delta }
-                        }),
-                    ));
+                    out.push(text_delta(index, delta));
                 }
             }
 
@@ -2197,11 +3233,15 @@ impl ResponsesSseConverter {
                     .and_then(Value::as_str)
                     .unwrap_or("");
                 if !text.is_empty() {
-                    let need_emit = match &self.active_block {
-                        Some(RespActiveBlock::Text { had_delta, .. }) => !*had_delta,
-                        _ => true,
-                    };
-                    if need_emit {
+                    let part_key = (
+                        data.get("item_id").and_then(Value::as_str).unwrap_or("").to_string(),
+                        data.get("content_index").and_then(Value::as_u64).unwrap_or(0),
+                    );
+                    let already_sent = self.emitted_text_parts.contains(&part_key)
+                        || matches!(&self.active_block, Some(RespActiveBlock::Text { had_delta: true, .. }));
+                    if !already_sent {
+                        self.emitted_text_parts.insert(part_key);
+                        self.has_emitted_content = true;
                         self.emit_message_start(None, out);
                         let index = match &mut self.active_block {
                             Some(RespActiveBlock::Text { index, had_delta }) => {
@@ -2216,14 +3256,7 @@ impl ResponsesSseConverter {
                                 i
                             }
                         };
-                        out.push(format_sse(
-                            "content_block_delta",
-                            &json!({
-                                "type": "content_block_delta",
-                                "index": index,
-                                "delta": { "type": "text_delta", "text": text }
-                            }),
-                        ));
+                        out.push(text_delta(index, text));
                     }
                 }
             }
@@ -2253,98 +3286,226 @@ impl ResponsesSseConverter {
                 let Some(item) = data.get("item") else {
                     return;
                 };
-                if item.get("type").and_then(Value::as_str) == Some("function_call") {
+                if item["type"] == "reasoning" {
+                    self.summary_parts.clear();
+                } else if item.get("type").and_then(Value::as_str) == Some("function_call") {
                     self.has_tool_use = true;
-                    self.emit_message_start(None, out);
-                    self.close_active_block(out);
-                    let idx = self.next_block_index;
-                    self.next_block_index += 1;
+                    self.has_emitted_content = true;
+                    let key = responses_event_item_key(data, Some(item))
+                        .unwrap_or_else(|| format!("seq:{}", self.tool_order.len()));
                     let call_id = item
                         .get("call_id")
                         .or_else(|| item.get("id"))
                         .and_then(Value::as_str)
                         .filter(|s| !s.is_empty())
                         .map(String::from)
-                        .unwrap_or_else(|| format!("call_{idx}"));
-                    let name = item.get("name").and_then(Value::as_str).unwrap_or("");
-                    out.push(format_sse(
-                        "content_block_start",
-                        &json!({
-                            "type": "content_block_start",
-                            "index": idx,
-                            "content_block": {
-                                "type": "tool_use",
-                                "id": call_id,
-                                "name": name,
-                                "input": {}
-                            }
-                        }),
-                    ));
-                    self.active_block = Some(RespActiveBlock::Tool { index: idx, had_delta: false });
+                        .unwrap_or_else(|| format!("call_{}", self.next_block_index));
+                    let name = item.get("name").and_then(Value::as_str).unwrap_or("").to_string();
+
+                    if !self.pending_tools.contains_key(&key) {
+                        self.tool_order.push(key.clone());
+                    }
+
+                    // 若当前没有活跃的另一个 Tool，立即开启直出；否则缓冲等待
+                    if !matches!(self.active_block, Some(RespActiveBlock::Tool { .. })) {
+                        self.emit_message_start(None, out);
+                        self.close_active_block(out);
+                        let idx = self.next_block_index;
+                        self.next_block_index += 1;
+                        out.push(format_sse(
+                            "content_block_start",
+                            &json!({
+                                "type": "content_block_start",
+                                "index": idx,
+                                "content_block": {
+                                    "type": "tool_use",
+                                    "id": call_id,
+                                    "name": name,
+                                    "input": {}
+                                }
+                            }),
+                        ));
+                        self.pending_tools.insert(
+                            key.clone(),
+                            RespToolBuf { call_id, name, args: String::new(), started: true, closed: false },
+                        );
+                        self.active_block = Some(RespActiveBlock::Tool {
+                            index: idx,
+                            had_delta: false,
+                            item_key: key,
+                        });
+                    } else {
+                        self.pending_tools.insert(
+                            key,
+                            RespToolBuf { call_id, name, args: String::new(), started: false, closed: false },
+                        );
+                    }
                 }
             }
 
             "response.function_call_arguments.delta" => {
                 if let Some(delta) = data.get("delta").and_then(Value::as_str)
                     && !delta.is_empty()
-                    && let Some(RespActiveBlock::Tool { index, had_delta, .. }) = &mut self.active_block
                 {
-                    *had_delta = true;
-                    let idx = *index;
-                    out.push(format_sse(
-                        "content_block_delta",
-                        &json!({
-                            "type": "content_block_delta",
-                            "index": idx,
-                            "delta": { "type": "input_json_delta", "partial_json": delta }
-                        }),
-                    ));
+                    let key_opt = responses_event_item_key(data, None);
+                    let matches_active = match (&self.active_block, key_opt.as_deref()) {
+                        (Some(RespActiveBlock::Tool { item_key, .. }), Some(k)) => item_key == k,
+                        (Some(RespActiveBlock::Tool { .. }), None) => true,
+                        _ => false,
+                    };
+                    if matches_active {
+                        if let Some(RespActiveBlock::Tool { index, had_delta, .. }) = &mut self.active_block {
+                            *had_delta = true;
+                            let idx = *index;
+                            out.push(input_json_delta(idx, delta));
+                        }
+                    } else if let Some(k) = key_opt {
+                        let entry = self.pending_tools.entry(k.clone()).or_insert_with(|| {
+                            self.tool_order.push(k);
+                            RespToolBuf::default()
+                        });
+                        if !entry.closed {
+                            entry.args.push_str(delta);
+                        }
+                    }
                 }
             }
 
             "response.function_call_arguments.done" => {
-                if let Some(RespActiveBlock::Tool { index, had_delta, .. }) = &mut self.active_block {
-                    let idx = *index;
-                    if !*had_delta
-                        && let Some(args) = data.get("arguments").and_then(Value::as_str).filter(|s| !s.is_empty())
-                    {
-                        *had_delta = true;
-                        out.push(format_sse(
-                            "content_block_delta",
-                            &json!({
-                                "type": "content_block_delta",
-                                "index": idx,
-                                "delta": { "type": "input_json_delta", "partial_json": args }
-                            }),
-                        ));
+                let key_opt = responses_event_item_key(data, None);
+                let matches_active = match (&self.active_block, key_opt.as_deref()) {
+                    (Some(RespActiveBlock::Tool { item_key, .. }), Some(k)) => item_key == k,
+                    (Some(RespActiveBlock::Tool { .. }), None) => true,
+                    _ => false,
+                };
+                if matches_active {
+                    if let Some(RespActiveBlock::Tool { index, had_delta, item_key }) = &mut self.active_block {
+                        let idx = *index;
+                        let k = item_key.clone();
+                        if !*had_delta
+                            && let Some(args) = data.get("arguments").and_then(Value::as_str).filter(|s| !s.is_empty())
+                        {
+                            *had_delta = true;
+                            out.push(input_json_delta(idx, args));
+                        }
+                        if let Some(t) = self.pending_tools.get_mut(&k) {
+                            t.closed = true;
+                        }
+                        self.close_active_block(out);
                     }
-                    self.close_active_block(out);
+                } else if let Some(k) = key_opt
+                    && let Some(args) = data.get("arguments").and_then(Value::as_str).filter(|s| !s.is_empty())
+                    && let Some(t) = self.pending_tools.get_mut(&k)
+                    && t.args.is_empty()
+                {
+                    t.args.push_str(args);
                 }
             }
 
             "response.output_item.done" => {
                 let item = data.get("item");
                 let item_type = item.and_then(|i| i.get("type")).and_then(Value::as_str);
-                if item_type == Some("function_call") {
-                    if let Some(RespActiveBlock::Tool { index, had_delta, .. }) = &mut self.active_block {
-                        let idx = *index;
-                        if !*had_delta
-                            && let Some(args) = item
-                                .and_then(|i| i.get("arguments"))
+                if item_type == Some("reasoning") {
+                    if let Some(parts) = data["item"]["summary"].as_array() {
+                        for (i, part) in parts.iter().enumerate() {
+                            if let Some(text) = part["text"].as_str() {
+                                self.emit_summary(i as u64, text, false, out);
+                            }
+                        }
+                    }
+                    self.summary_parts.clear();
+                    if matches!(self.active_block, Some(RespActiveBlock::Thinking(_))) {
+                        self.close_active_block(out);
+                    }
+                } else if item_type == Some("function_call") {
+                    let key_opt = responses_event_item_key(data, item);
+                    let matches_active = match (&self.active_block, key_opt.as_deref()) {
+                        (Some(RespActiveBlock::Tool { item_key, .. }), Some(k)) => item_key == k,
+                        (Some(RespActiveBlock::Tool { .. }), None) => true,
+                        _ => false,
+                    };
+                    if matches_active {
+                        if let Some(RespActiveBlock::Tool { index, had_delta, item_key }) = &mut self.active_block {
+                            let idx = *index;
+                            let k = item_key.clone();
+                            if !*had_delta
+                                && let Some(args) = item
+                                    .and_then(|i| i.get("arguments"))
+                                    .and_then(Value::as_str)
+                                    .filter(|s| !s.is_empty())
+                            {
+                                *had_delta = true;
+                                out.push(input_json_delta(idx, args));
+                            }
+                            if let Some(t) = self.pending_tools.get_mut(&k) {
+                                t.closed = true;
+                            }
+                            self.close_active_block(out);
+                        }
+                    } else if let Some(item) = item {
+                        // 兼容无 added 直接发 output_item.done 或并行缓冲中的 function_call
+                        let key = key_opt.unwrap_or_else(|| format!("seq:{}", self.tool_order.len()));
+                        let entry = self.pending_tools.entry(key.clone()).or_insert_with(|| {
+                            self.tool_order.push(key.clone());
+                            RespToolBuf::default()
+                        });
+                        if entry.call_id.is_empty()
+                            && let Some(cid) = item
+                                .get("call_id")
+                                .or_else(|| item.get("id"))
                                 .and_then(Value::as_str)
                                 .filter(|s| !s.is_empty())
                         {
-                            *had_delta = true;
+                            entry.call_id = cid.to_string();
+                        }
+                        if entry.name.is_empty()
+                            && let Some(n) = item.get("name").and_then(Value::as_str).filter(|s| !s.is_empty())
+                        {
+                            entry.name = n.to_string();
+                        }
+                        if entry.args.is_empty()
+                            && let Some(a) = item.get("arguments").and_then(Value::as_str).filter(|s| !s.is_empty())
+                        {
+                            entry.args.push_str(a);
+                        }
+                        self.has_tool_use = true;
+                        self.has_emitted_content = true;
+                        if !entry.started && !matches!(self.active_block, Some(RespActiveBlock::Tool { .. })) {
+                            entry.started = true;
+                            entry.closed = true;
+                            let call_id = if entry.call_id.is_empty() {
+                                format!("call_{}", self.next_block_index)
+                            } else {
+                                entry.call_id.clone()
+                            };
+                            let name = if entry.name.is_empty() {
+                                "unknown_tool".to_string()
+                            } else {
+                                entry.name.clone()
+                            };
+                            let args = std::mem::take(&mut entry.args);
+                            self.emit_message_start(None, out);
+                            self.close_active_block(out);
+                            let idx = self.next_block_index;
+                            self.next_block_index += 1;
                             out.push(format_sse(
-                                "content_block_delta",
+                                "content_block_start",
                                 &json!({
-                                    "type": "content_block_delta",
+                                    "type": "content_block_start",
                                     "index": idx,
-                                    "delta": { "type": "input_json_delta", "partial_json": args }
+                                    "content_block": {
+                                        "type": "tool_use",
+                                        "id": call_id,
+                                        "name": name,
+                                        "input": {}
+                                    }
                                 }),
                             ));
+                            if !args.is_empty() {
+                                out.push(input_json_delta(idx, &args));
+                            }
+                            out.push(block_stop(idx));
                         }
-                        self.close_active_block(out);
                     }
                 } else if item_type == Some("web_search_call") {
                     if let Some(item) = item {
@@ -2355,7 +3516,7 @@ impl ResponsesSseConverter {
                 }
             }
 
-            "response.completed" | "response.incomplete" => {
+            "response.completed" | "response.done" | "response.incomplete" => {
                 let resp = data.get("response").unwrap_or(data);
                 if let Some(output) = resp.get("output").and_then(Value::as_array) {
                     // 收集终态 output 中可能补齐的 url_citation，以及未在 item.done 出现的 web_search_call
@@ -2380,7 +3541,7 @@ impl ResponsesSseConverter {
                         .filter(|it| {
                             it.get("id")
                                 .and_then(Value::as_str)
-                                .is_none_or(|id| !self.emitted_web_search_ids.iter().any(|e| e == id))
+                                .is_none_or(|id| !self.emitted_web_search_ids.contains(id))
                         })
                         .collect();
                     for (i, item) in unemitted.iter().enumerate() {
@@ -2391,9 +3552,74 @@ impl ResponsesSseConverter {
                         };
                         self.emit_web_search_item(item, extra, out);
                     }
+
+                    // 兜底：若代理跳过 delta 直接发 response.completed，消费 output 中的文本与 function_call
+                    if !self.has_emitted_content {
+                        for item in output {
+                            match item.get("type").and_then(Value::as_str) {
+                                Some("message") => {
+                                    if let Some(parts) = item.get("content").and_then(Value::as_array) {
+                                        for part in parts {
+                                            let text = match part.get("type").and_then(Value::as_str) {
+                                                Some("output_text" | "text") => part.get("text").and_then(Value::as_str),
+                                                Some("refusal") => {
+                                                    part.get("refusal").or_else(|| part.get("text")).and_then(Value::as_str)
+                                                }
+                                                _ => None,
+                                            };
+                                            if let Some(t) = text.filter(|s| !s.is_empty()) {
+                                                self.has_emitted_content = true;
+                                                self.emit_message_start(None, out);
+                                                let idx = match &self.active_block {
+                                                    Some(RespActiveBlock::Text { index, .. }) => *index,
+                                                    _ => self.open_text_block(out),
+                                                };
+                                                out.push(text_delta(idx, t));
+                                            }
+                                        }
+                                    }
+                                }
+                                Some("function_call") => {
+                                    self.has_tool_use = true;
+                                    self.has_emitted_content = true;
+                                    self.emit_message_start(None, out);
+                                    self.close_active_block(out);
+                                    let idx = self.next_block_index;
+                                    self.next_block_index += 1;
+                                    let cid = item
+                                        .get("call_id")
+                                        .or_else(|| item.get("id"))
+                                        .and_then(Value::as_str)
+                                        .filter(|s| !s.is_empty())
+                                        .map(String::from)
+                                        .unwrap_or_else(|| format!("call_{idx}"));
+                                    let name = item.get("name").and_then(Value::as_str).unwrap_or("");
+                                    let args = item.get("arguments").and_then(Value::as_str).unwrap_or("");
+                                    out.push(format_sse(
+                                        "content_block_start",
+                                        &json!({
+                                            "type": "content_block_start",
+                                            "index": idx,
+                                            "content_block": {
+                                                "type": "tool_use",
+                                                "id": cid,
+                                                "name": name,
+                                                "input": {}
+                                            }
+                                        }),
+                                    ));
+                                    if !args.is_empty() {
+                                        out.push(input_json_delta(idx, args));
+                                    }
+                                    out.push(block_stop(idx));
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
                 }
-                if let Some(u) = resp.get("usage").filter(|u| u.is_object()) {
-                    self.latest_usage = Some(map_responses_usage(Some(u)));
+                if let Some(u) = resp.get("usage").filter(|u| u.as_object().is_some_and(|o| !o.is_empty())) {
+                    merge_anthropic_usage(&mut self.latest_usage, map_responses_usage(Some(u)));
                 }
                 let status = resp
                     .get("status")
@@ -2404,21 +3630,25 @@ impl ResponsesSseConverter {
                 self.emit_final(out);
             }
 
-            "response.failed" | "error" => {
+            "response.failed" | "response.cancelled" | "error" => {
                 self.ended_with_error = true;
                 self.finished = true;
                 let resp = data.get("response").unwrap_or(data);
-                let err = resp.get("error").unwrap_or(resp);
+                let err = resp.get("error").filter(|e| !e.is_null()).unwrap_or(resp);
                 let err_type = err
                     .get("type")
                     .or_else(|| err.get("code"))
                     .and_then(Value::as_str)
-                    .unwrap_or("api_error");
+                    .unwrap_or(if event_name == "response.cancelled" { "cancelled" } else { "api_error" });
                 let err_msg = err
                     .get("message")
                     .and_then(Value::as_str)
                     .or_else(|| err.as_str())
-                    .unwrap_or("上游 Responses 请求失败");
+                    .unwrap_or(if event_name == "response.cancelled" {
+                        "上游 Responses 请求已取消"
+                    } else {
+                        "上游 Responses 请求失败"
+                    });
                 out.push(format_sse(
                     "error",
                     &json!({
@@ -2463,18 +3693,42 @@ impl ResponsesSseConverter {
         ));
     }
 
+    fn emit_summary(&mut self, part: u64, text: &str, is_delta: bool, out: &mut Vec<String>) {
+        if !self.show_thinking || text.is_empty() {
+            return;
+        }
+        let sent = self.summary_parts.entry(part).or_default();
+        let delta = if is_delta { text } else { text.strip_prefix(sent.as_str()).unwrap_or("") };
+        if delta.is_empty() {
+            return;
+        }
+        let new_part = sent.is_empty();
+        sent.push_str(delta);
+        self.emit_message_start(None, out);
+        let index = match self.active_block {
+            Some(RespActiveBlock::Thinking(i)) => {
+                if new_part {
+                    out.push(thinking_delta(i, "\n\n"));
+                }
+                i
+            }
+            _ => {
+                self.close_active_block(out);
+                let i = self.next_block_index;
+                self.next_block_index += 1;
+                self.active_block = Some(RespActiveBlock::Thinking(i));
+                out.push(thinking_start(i));
+                i
+            }
+        };
+        out.push(thinking_delta(index, delta));
+    }
+
     fn open_text_block(&mut self, out: &mut Vec<String>) -> u32 {
         self.close_active_block(out);
         let idx = self.next_block_index;
         self.next_block_index += 1;
-        out.push(format_sse(
-            "content_block_start",
-            &json!({
-                "type": "content_block_start",
-                "index": idx,
-                "content_block": { "type": "text", "text": "" }
-            }),
-        ));
+        out.push(text_block_start(idx));
         self.active_block = Some(RespActiveBlock::Text { index: idx, had_delta: false });
         idx
     }
@@ -2482,12 +3736,11 @@ impl ResponsesSseConverter {
     fn close_active_block(&mut self, out: &mut Vec<String>) {
         if let Some(active) = self.active_block.take() {
             let idx = match active {
-                RespActiveBlock::Text { index, .. } | RespActiveBlock::Tool { index, .. } => index,
+                RespActiveBlock::Thinking(index)
+                | RespActiveBlock::Text { index, .. }
+                | RespActiveBlock::Tool { index, .. } => index,
             };
-            out.push(format_sse(
-                "content_block_stop",
-                &json!({ "type": "content_block_stop", "index": idx }),
-            ));
+            out.push(block_stop(idx));
         }
     }
 
@@ -2498,11 +3751,11 @@ impl ResponsesSseConverter {
             .filter(|s| !s.is_empty())
             .map(String::from)
             .unwrap_or_else(|| format!("srvtoolu_{}", self.web_search_count));
-        if self.emitted_web_search_ids.iter().any(|id| id == &sid) {
+        if !self.emitted_web_search_ids.insert(sid.clone()) {
             return;
         }
-        self.emitted_web_search_ids.push(sid.clone());
         self.web_search_count += 1;
+        self.has_emitted_content = true;
 
         self.emit_message_start(None, out);
         self.close_active_block(out);
@@ -2525,19 +3778,9 @@ impl ResponsesSseConverter {
         ));
         let partial = serde_json::to_string(&input).unwrap_or_else(|_| "{}".into());
         if partial != "{}" {
-            out.push(format_sse(
-                "content_block_delta",
-                &json!({
-                    "type": "content_block_delta",
-                    "index": use_idx,
-                    "delta": { "type": "input_json_delta", "partial_json": partial }
-                }),
-            ));
+            out.push(input_json_delta(use_idx, &partial));
         }
-        out.push(format_sse(
-            "content_block_stop",
-            &json!({ "type": "content_block_stop", "index": use_idx }),
-        ));
+        out.push(block_stop(use_idx));
 
         let result_content = if let Some(err) = responses_web_search_error(item) {
             err
@@ -2562,10 +3805,7 @@ impl ResponsesSseConverter {
                 }
             }),
         ));
-        out.push(format_sse(
-            "content_block_stop",
-            &json!({ "type": "content_block_stop", "index": res_idx }),
-        ));
+        out.push(block_stop(res_idx));
     }
 
     fn emit_final(&mut self, out: &mut Vec<String>) {
@@ -2577,6 +3817,7 @@ impl ResponsesSseConverter {
             self.emit_message_start(None, out);
         }
         self.close_active_block(out);
+        self.flush_buffered_tools(out);
         let mut usage = self.latest_usage.clone().unwrap_or_else(|| map_responses_usage(None));
         attach_web_search_usage(&mut usage, self.web_search_count);
         let stop_reason = self.stop_reason.unwrap_or(if self.has_tool_use { "tool_use" } else { "end_turn" });
@@ -2606,15 +3847,24 @@ pub fn openai_responses_sse_to_anthropic_sse_with_web_search<E: std::fmt::Displa
     upstream: impl Stream<Item = std::result::Result<Bytes, E>> + Send + 'static,
     web_search_name: Option<String>,
 ) -> impl Stream<Item = std::result::Result<Bytes, std::io::Error>> + Send {
-    async_stream::stream! {
+    openai_responses_sse_to_anthropic_sse_with_options(upstream, web_search_name, true)
+}
+
+pub fn openai_responses_sse_to_anthropic_sse_with_options<E: std::fmt::Display + Send + 'static>(
+    upstream: impl Stream<Item = std::result::Result<Bytes, E>> + Send + 'static,
+    web_search_name: Option<String>,
+    show_thinking: bool,
+) -> impl Stream<Item = std::io::Result<Bytes>> + Send {
+    let events = async_stream::stream! {
         let mut conv = ResponsesSseConverter::with_web_search_name(web_search_name);
+        conv.show_thinking = show_thinking;
         tokio::pin!(upstream);
 
         while let Some(item) = upstream.next().await {
             match item {
                 Ok(bytes) => {
-                    for ev in conv.push_bytes(&bytes) {
-                        yield Ok(Bytes::from(ev));
+                    if let Some(chunk) = concat_events_bytes(conv.push_bytes(&bytes)) {
+                        yield Ok(chunk);
                     }
                     if conv.finished {
                         return;
@@ -2627,10 +3877,11 @@ pub fn openai_responses_sse_to_anthropic_sse_with_web_search<E: std::fmt::Displa
             }
         }
 
-        for ev in conv.finish() {
-            yield Ok(Bytes::from(ev));
+        if let Some(chunk) = concat_events_bytes(conv.finish()) {
+            yield Ok(chunk);
         }
-    }
+    };
+    with_sse_keepalive(events, Some(SSE_KEEPALIVE), Some(SSE_STREAM_IDLE_TIMEOUT))
 }
 
 // ---------- Google Gemini Native API 转换 ----------
@@ -2688,12 +3939,19 @@ fn is_synth_gemini_tool_id(id: &str) -> bool {
     id.starts_with(GEMINI_SYNTH_ID_PREFIX)
 }
 
+/// 判断模型名是否归属 Gemini 系列（零分配）。
+fn is_gemini_model(model: &str) -> bool {
+    starts_with_ignore_ascii_case(bare_model_name(model), "gemini-")
+}
+
 /// 判断模型名是否属于 Gemini 3 及以上（多轮无签名 tool call 需补 skip_thought_signature_validator）。
 pub(crate) fn requires_gemini_thought_signature(model: &str) -> bool {
-    let name = model.rsplit('/').next().unwrap_or(model).trim().to_ascii_lowercase();
-    let Some((ver, _)) = name.strip_prefix("gemini-").and_then(|rest| rest.split_once('-')) else {
+    let name = bare_model_name(model);
+    if !starts_with_ignore_ascii_case(name, "gemini-") {
         return false;
-    };
+    }
+    let rest = &name["gemini-".len()..];
+    let ver = rest.split('-').next().unwrap_or(rest);
     let major = ver.split('.').next().and_then(|m| m.parse::<u32>().ok()).unwrap_or(0);
     major >= 3
 }
@@ -2701,16 +3959,26 @@ pub(crate) fn requires_gemini_thought_signature(model: &str) -> bool {
 /// 判断 schema 是否包含 Gemini `parameters`（受限 OpenAPI 子集）不支持的关键字，需要走 `parametersJsonSchema`。
 fn needs_gemini_json_schema(schema: &Value) -> bool {
     match schema {
-        Value::Object(obj) => obj.iter().any(|(k, v)| match k.as_str() {
-            "type" => v.is_array(),
-            "format" | "title" | "description" | "nullable" | "enum" | "maxItems" | "minItems"
-            | "required" | "minProperties" | "maxProperties" | "minLength" | "maxLength"
-            | "pattern" | "example" | "propertyOrdering" | "default" | "minimum" | "maximum" => false,
-            "properties" => v.as_object().is_none_or(|m| m.values().any(needs_gemini_json_schema)),
-            "items" => !v.is_object() || needs_gemini_json_schema(v),
-            "anyOf" => v.as_array().is_none_or(|a| a.iter().any(needs_gemini_json_schema)),
-            _ => true,
-        }),
+        Value::Object(obj) => {
+            if obj.get("type").and_then(Value::as_str) == Some("object") && !obj.contains_key("properties") {
+                return true;
+            }
+            obj.iter().any(|(k, v)| match k.as_str() {
+                "type" => v.is_array() || v.as_str() == Some("null"),
+                "format" => !matches!(
+                    v.as_str(),
+                    Some("enum" | "date-time" | "float" | "double" | "int32" | "int64")
+                ),
+                "enum" => v.as_array().is_none_or(|a| !a.iter().all(Value::is_string)),
+                "title" | "description" | "nullable" | "maxItems" | "minItems"
+                | "required" | "minProperties" | "maxProperties" | "minLength" | "maxLength"
+                | "pattern" | "example" | "propertyOrdering" | "default" | "minimum" | "maximum" => false,
+                "properties" => v.as_object().is_none_or(|m| m.values().any(needs_gemini_json_schema)),
+                "items" => !v.is_object() || needs_gemini_json_schema(v),
+                "anyOf" => v.as_array().is_none_or(|a| a.iter().any(needs_gemini_json_schema)),
+                _ => true,
+            })
+        }
         Value::Array(arr) => arr.iter().any(needs_gemini_json_schema),
         _ => false,
     }
@@ -2760,9 +4028,12 @@ fn map_gemini_tool_choice(tc: &Value) -> Option<Value> {
 
 fn map_gemini_usage(usage: Option<&Value>) -> Value {
     let prompt = usage.and_then(|u| u.get("promptTokenCount")).and_then(Value::as_u64).unwrap_or(0);
+    let thoughts = usage.and_then(|u| u.get("thoughtsTokenCount")).and_then(Value::as_u64).unwrap_or(0);
+    // Gemini 2.5/3/4 的 candidatesTokenCount 不包含思考 token，而 Anthropic output_tokens 包含 thinking tokens。
     let output = usage
         .and_then(|u| u.get("candidatesTokenCount"))
         .and_then(Value::as_u64)
+        .map(|c| c.saturating_add(thoughts))
         .unwrap_or_else(|| {
             usage
                 .and_then(|u| u.get("totalTokenCount"))
@@ -2792,13 +4063,37 @@ fn map_gemini_stop_reason(reason: Option<&str>, has_tool_use: bool, blocked: boo
 }
 
 /// 合并连续多条均带 tool_result 的 user 消息，满足 Gemini「functionCall 后紧跟单条含全部 functionResponse 的 user turn」约束。
-fn coalesce_gemini_tool_result_messages(messages: &[Value]) -> Vec<Value> {
+/// 绝大多数无需合并的请求零拷贝直接借用原切片。
+fn coalesce_gemini_tool_result_messages<'a>(messages: &'a [Value]) -> Cow<'a, [Value]> {
     let is_user = |m: &Value| matches!(m.get("role").and_then(Value::as_str), None | Some("user"));
     let has_tr = |m: &Value| {
         m.get("content")
             .and_then(Value::as_array)
             .is_some_and(|bs| bs.iter().any(|b| b.get("type").and_then(Value::as_str) == Some("tool_result")))
     };
+
+    // 先做 O(N) 只读快路径探测：没有需要合并的区间时零拷贝返回 Borrowed。
+    let mut needs_merge = false;
+    let mut scan = 0;
+    while scan < messages.len() {
+        let mut end = scan;
+        while end < messages.len() && is_user(&messages[end]) {
+            end += 1;
+        }
+        if end == scan {
+            scan += 1;
+            continue;
+        }
+        if messages[scan..end].iter().filter(|m| has_tr(m)).count() > 1 {
+            needs_merge = true;
+            break;
+        }
+        scan = end;
+    }
+    if !needs_merge {
+        return Cow::Borrowed(messages);
+    }
+
     let mut out = Vec::with_capacity(messages.len());
     let mut i = 0;
     while i < messages.len() {
@@ -2827,7 +4122,7 @@ fn coalesce_gemini_tool_result_messages(messages: &[Value]) -> Vec<Value> {
         }
         i = end;
     }
-    out
+    Cow::Owned(out)
 }
 
 /// 为所有无签名的 model 轮次补上 Gemini 3+ 的 skip_thought_signature_validator 占位符。
@@ -2884,6 +4179,25 @@ fn attach_gemini_thought_signature(parts: &mut [Value], sig: &str) {
     }
 }
 
+/// 向 Gemini contents 追加 turn：自动合并相邻同角色 turn（保持 functionResponse turn 与普通文本 user turn 分离）。
+fn push_gemini_content_turn(contents: &mut Vec<Value>, role: &str, mut parts: Vec<Value>) {
+    if parts.is_empty() {
+        return;
+    }
+    let incoming_has_fr = parts.iter().any(|p| p.get("functionResponse").is_some());
+    if let Some(last) = contents.last_mut()
+        && last.get("role").and_then(Value::as_str) == Some(role)
+        && let Some(last_parts) = last.get_mut("parts").and_then(Value::as_array_mut)
+    {
+        let last_has_fr = last_parts.iter().any(|p| p.get("functionResponse").is_some());
+        if role == "model" || last_has_fr == incoming_has_fr {
+            last_parts.append(&mut parts);
+            return;
+        }
+    }
+    contents.push(json!({ "role": role, "parts": parts }));
+}
+
 /// 转换 Anthropic image 内容块 → Gemini inlineData part。
 fn convert_image_block_gemini(block: &Value) -> Option<Value> {
     let source = block.get("source")?;
@@ -2900,7 +4214,14 @@ fn convert_image_block_gemini(block: &Value) -> Option<Value> {
 pub type ToolMap = fn(&str, &Value) -> Option<(String, Value)>;
 
 pub fn anthropic_to_gemini(body: &Value) -> Result<Value> {
-    anthropic_to_gemini_mapped(body, None, None)
+    let mut req = anthropic_to_gemini_mapped(body, None, None)?;
+    let model = body["model"].as_str().unwrap_or("").rsplit('/').next().unwrap_or("");
+    if request_thinking_summary(body)
+        && (model.to_ascii_lowercase().starts_with("gemini-2.5-") || requires_gemini_thought_signature(model))
+    {
+        req["generationConfig"]["thinkingConfig"]["includeThoughts"] = json!(true);
+    }
+    Ok(req)
 }
 
 pub fn anthropic_to_gemini_mapped(
@@ -2909,13 +4230,11 @@ pub fn anthropic_to_gemini_mapped(
     map_use: Option<ToolMap>,
 ) -> Result<Value> {
     let mut result = Map::new();
-    let supports_multimodal_fr = body
-        .get("model")
-        .and_then(Value::as_str)
-        .is_some_and(requires_gemini_thought_signature);
-    // 对齐 agy `model_config.IsGeminiTarget`：只有当前模型是 Gemini 目标时才处理 thoughtSignature，
+    let model_str = body.get("model").and_then(Value::as_str).unwrap_or("");
+    let supports_multimodal_fr = requires_gemini_thought_signature(model_str);
+    // 只有当前模型是 Gemini 系列（含 2.5 / 3 / 4）时才处理 thoughtSignature，
     // 切到 Claude 等非 Gemini 模型时忽略历史里的 Gemini 签名，避免把旧签名发给别的模型。
-    let is_gemini_target = supports_multimodal_fr;
+    let is_gemini_target = is_gemini_model(model_str);
 
     // system → systemInstruction
     if let Some(system) = body.get("system") {
@@ -2936,13 +4255,14 @@ pub fn anthropic_to_gemini_mapped(
     }
 
     // messages → contents
-    let mut contents = Vec::new();
+    let mut contents: Vec<Value> = Vec::new();
     if let Some(raw_msgs) = body.get("messages").and_then(Value::as_array) {
         let msgs = coalesce_gemini_tool_result_messages(raw_msgs);
+        let empty_obj = Value::Object(Map::new());
 
-        // 预扫描所有 assistant tool_use，建立 tool_use_id -> name 映射
+        // 预扫描所有 assistant tool_use，建立 tool_use_id -> name 映射（零深拷贝历史 input）
         let mut tool_name_by_id: HashMap<String, String> = HashMap::new();
-        for m in &msgs {
+        for m in msgs.iter() {
             if m.get("role").and_then(Value::as_str) == Some("assistant")
                 && let Some(blocks) = m.get("content").and_then(Value::as_array)
             {
@@ -2951,9 +4271,11 @@ pub fn anthropic_to_gemini_mapped(
                         let id = b.get("id").and_then(Value::as_str).unwrap_or("");
                         let name = b.get("name").and_then(Value::as_str).unwrap_or("");
                         if !id.is_empty() && !name.is_empty() {
-                            let input = b.get("input").cloned().unwrap_or_else(|| json!({}));
-                            let mapped = match map_use.and_then(|f| f(name, &input)) {
-                                Some((n, _)) => n,
+                            let mapped = match map_use {
+                                Some(f) => {
+                                    let input_ref = b.get("input").unwrap_or(&empty_obj);
+                                    f(name, input_ref).map(|(n, _)| n).unwrap_or_else(|| name.to_string())
+                                }
                                 None => name.to_string(),
                             };
                             tool_name_by_id.insert(id.to_string(), mapped);
@@ -2963,7 +4285,7 @@ pub fn anthropic_to_gemini_mapped(
             }
         }
 
-        for msg in &msgs {
+        for msg in msgs.iter() {
             let role = msg.get("role").and_then(Value::as_str).unwrap_or("user");
             let gemini_role = if role == "assistant" { "model" } else { "user" };
             let mut parts = Vec::new();
@@ -2980,7 +4302,9 @@ pub fn anthropic_to_gemini_mapped(
                     for block in blocks {
                         match block.get("type").and_then(Value::as_str).unwrap_or("") {
                             "text" => {
-                                if let Some(text) = block.get("text").and_then(Value::as_str) {
+                                if let Some(text) = block.get("text").and_then(Value::as_str)
+                                    && !text.is_empty()
+                                {
                                     parts.push(json!({ "text": text }));
                                 }
                             }
@@ -2992,10 +4316,10 @@ pub fn anthropic_to_gemini_mapped(
                             "tool_use" => {
                                 let id = block.get("id").and_then(Value::as_str).unwrap_or("");
                                 let name = block.get("name").and_then(Value::as_str).unwrap_or("");
-                                let args = block.get("input").cloned().unwrap_or_else(|| json!({}));
-                                let (name, args) = match map_use.and_then(|f| f(name, &args)) {
+                                let input_ref = block.get("input").filter(|v| v.is_object()).unwrap_or(&empty_obj);
+                                let (name, args) = match map_use.and_then(|f| f(name, input_ref)) {
                                     Some((n, a)) => (n, a),
-                                    None => (name.to_string(), args),
+                                    None => (name.to_string(), input_ref.clone()),
                                 };
                                 let mut fc = json!({ "name": name, "args": args });
                                 if !id.is_empty() && !is_synth_gemini_tool_id(id) {
@@ -3011,9 +4335,14 @@ pub fn anthropic_to_gemini_mapped(
                                     .unwrap_or_else(|| "unknown_tool".to_string());
                                 let (content_str, media_parts) =
                                     split_tool_result_images(block.get("content"), convert_image_block_gemini);
+                                let response_obj = if is_tool_result_error(block) {
+                                    json!({ "error": content_str })
+                                } else {
+                                    json!({ "content": content_str })
+                                };
                                 let mut fr = json!({
                                     "name": name,
-                                    "response": { "content": content_str }
+                                    "response": response_obj
                                 });
                                 if !tool_use_id.is_empty() && !is_synth_gemini_tool_id(tool_use_id) {
                                     fr["id"] = json!(tool_use_id);
@@ -3085,15 +4414,15 @@ pub fn anthropic_to_gemini_mapped(
             {
                 let (frs, rest): (Vec<Value>, Vec<Value>) =
                     parts.into_iter().partition(|p| p.get("functionResponse").is_some());
-                contents.push(json!({ "role": "user", "parts": frs }));
-                contents.push(json!({ "role": "user", "parts": rest }));
+                push_gemini_content_turn(&mut contents, "user", frs);
+                push_gemini_content_turn(&mut contents, "user", rest);
             } else {
-                contents.push(json!({ "role": gemini_role, "parts": parts }));
+                push_gemini_content_turn(&mut contents, gemini_role, parts);
             }
         }
     }
 
-    if body.get("model").and_then(Value::as_str).is_some_and(requires_gemini_thought_signature) {
+    if supports_multimodal_fr {
         fill_gemini_skip_thought_signatures(&mut contents);
     }
     result.insert("contents".into(), Value::Array(contents));
@@ -3368,7 +4697,6 @@ pub fn collect_gemini_sse_to_anthropic_mapped(
     web_search_name: Option<&str>,
     map_call: Option<ToolMap>,
 ) -> Result<Value> {
-    let text = String::from_utf8_lossy(bytes);
     let mut id = String::new();
     let mut model = String::new();
     let mut acc_thinking = String::new();
@@ -3379,23 +4707,22 @@ pub fn collect_gemini_sse_to_anthropic_mapped(
     let mut grounding_queries: Vec<String> = Vec::new();
     let mut grounding_results: Vec<Value> = Vec::new();
     let mut finish_reason: Option<String> = None;
+    let mut blocked_reason: Option<String> = None;
     let mut latest_usage: Option<Value> = None;
+    let mut sse_error: Option<String> = None;
 
-    for raw_line in text.lines() {
-        let line = raw_line.trim_end_matches('\r');
-        let Some(rest) = line.strip_prefix("data:") else {
-            continue;
-        };
-        let data = rest.trim();
+    let mut lines = SseLineBuffer::new();
+    let mut handle = |_ev: &str, data: &str| -> bool {
         if data.is_empty() || data == "[DONE]" {
-            continue;
+            return false;
         }
         let Ok(v) = serde_json::from_str::<Value>(data) else {
-            continue;
+            return false;
         };
         if let Some(err) = v.get("error").filter(|e| !e.is_null()) {
             let msg = err.get("message").and_then(Value::as_str).unwrap_or("Gemini 上游返回错误");
-            bail!("{msg}");
+            sse_error = Some(msg.to_string());
+            return true;
         }
         let chunk = v.get("response").filter(|r| r.is_object()).unwrap_or(&v);
         if id.is_empty()
@@ -3408,8 +4735,11 @@ pub fn collect_gemini_sse_to_anthropic_mapped(
         {
             model = s.to_string();
         }
-        if let Some(u) = chunk.get("usageMetadata").filter(|u| u.is_object()) {
+        if let Some(u) = chunk.get("usageMetadata").filter(|u| u.as_object().is_some_and(|o| !o.is_empty())) {
             latest_usage = Some(u.clone());
+        }
+        if let Some(reason) = chunk.pointer("/promptFeedback/blockReason").and_then(Value::as_str) {
+            blocked_reason = Some(reason.to_string());
         }
         if let Some(cand) = chunk.get("candidates").and_then(Value::as_array).and_then(|c| c.first()) {
             extract_gemini_grounding(cand, &mut grounding_queries, &mut grounding_results);
@@ -3422,25 +4752,22 @@ pub fn collect_gemini_sse_to_anthropic_mapped(
                         captured_fc_sig = true;
                     }
                 }
+                let mut skip_thought = gemini_snapshot_prefix(parts, true, &acc_thinking);
+                let mut skip_text = gemini_snapshot_prefix(parts, false, &acc_text);
                 for p in parts {
-                    if p.get("thought").and_then(Value::as_bool) == Some(true) {
-                        if let Some(t) = p.get("text").and_then(Value::as_str)
-                            && !t.is_empty()
-                        {
-                            if !acc_thinking.is_empty() && t.starts_with(&acc_thinking) {
-                                acc_thinking = t.to_string();
-                            } else {
-                                acc_thinking.push_str(t);
-                            }
-                        }
-                        continue;
-                    }
                     if let Some(t) = p.get("text").and_then(Value::as_str) {
-                        if !t.is_empty() {
-                            if !acc_text.is_empty() && t.starts_with(&acc_text) {
-                                acc_text = t.to_string();
+                        let thought = p.get("thought").and_then(Value::as_bool) == Some(true);
+                        let skip = if thought { &mut skip_thought } else { &mut skip_text };
+                        if *skip >= t.len() {
+                            *skip -= t.len();
+                            continue;
+                        }
+                        let delta = &t[std::mem::take(skip)..];
+                        if !delta.is_empty() {
+                            if thought {
+                                acc_thinking.push_str(delta);
                             } else {
-                                acc_text.push_str(t);
+                                acc_text.push_str(delta);
                             }
                         }
                     } else if let Some(fc) = p.get("functionCall").and_then(Value::as_object) {
@@ -3450,7 +4777,7 @@ pub fn collect_gemini_sse_to_anthropic_mapped(
                             .and_then(Value::as_str)
                             .filter(|s| !s.is_empty())
                             .map(String::from)
-                            .unwrap_or_else(|| format!("call_{}", tools.len()));
+                            .unwrap_or_else(synth_gemini_tool_id);
                         let args = fc.get("args").cloned().filter(|v| v.is_object()).unwrap_or_else(|| json!({}));
                         let (name, args) = match map_call.and_then(|f| f(&name, &args)) {
                             Some((n, a)) => (n, a),
@@ -3464,6 +4791,14 @@ pub fn collect_gemini_sse_to_anthropic_mapped(
                 finish_reason = Some(fr.to_string());
             }
         }
+        false
+    };
+    if let Err(msg) = lines.push(bytes, &mut handle) {
+        bail!("{msg}");
+    }
+    lines.flush(&mut handle);
+    if let Some(msg) = sse_error {
+        bail!("{msg}");
     }
 
     let mut content = Vec::new();
@@ -3483,10 +4818,12 @@ pub fn collect_gemini_sse_to_anthropic_mapped(
     }
     if !acc_text.is_empty() {
         content.push(json!({ "type": "text", "text": acc_text }));
+    } else if let Some(ref reason) = blocked_reason {
+        content.push(json!({ "type": "text", "text": format!("请求被 Gemini 安全策略拦截：{reason}") }));
     }
     let has_tool_use = !tools.is_empty();
     content.extend(tools);
-    let stop_reason = map_gemini_stop_reason(finish_reason.as_deref(), has_tool_use, false);
+    let stop_reason = map_gemini_stop_reason(finish_reason.as_deref(), has_tool_use, blocked_reason.is_some());
     let mut usage = map_gemini_usage(latest_usage.as_ref());
     attach_web_search_usage(&mut usage, ws_count);
     Ok(json!({
@@ -3514,9 +4851,31 @@ enum GeminiActiveBlock {
     Text(u32),
 }
 
+/// 兼容累积快照：仅在同一类文本的完整前缀与历史一致时跳过。前缀可能横跨多个 part。
+/// 历史不足 2 个字符（如单个 `#`/`\n`/` `）时不当作累积快照，避免正常增量流首包重复标点被误吞。
+fn gemini_snapshot_prefix(parts: &[Value], thought: bool, history: &str) -> usize {
+    if history.is_empty() || history.chars().take(2).count() < 2 {
+        return 0;
+    }
+    let mut remaining = history;
+    for part in parts {
+        if (part["thought"] == true) != thought {
+            continue;
+        }
+        let Some(text) = part["text"].as_str() else { continue };
+        if text.starts_with(remaining) {
+            return history.len();
+        }
+        let Some(rest) = remaining.strip_prefix(text) else { return 0 };
+        remaining = rest;
+    }
+    0
+}
+
 /// 增量 Google Gemini SSE → Anthropic SSE 状态机，支持任意字节分块、思考块、grounding 联网搜索与增量/累积文本。
 pub struct GeminiSseConverter {
-    buf: Vec<u8>,
+    lines: SseLineBuffer,
+    show_thinking: bool,
     message_id: String,
     model: String,
     /// 请求携带了托管 web_search 时非空；开启时会缓冲可见文本，待终包 groundingMetadata 到达后按
@@ -3560,9 +4919,24 @@ impl GeminiSseConverter {
         Self::with_web_search_name(None)
     }
 
+    /// 只有实际向 Gemini 发送了 googleSearch 才等终包的搜索结果。混合工具请求
+    /// 在转换后只剩 functionDeclarations，正文应立即转发。
+    pub(crate) fn for_request(body: &Value, gemini_req: &Value) -> Self {
+        let search = gemini_req["tools"].as_array()
+            .is_some_and(|tools| tools.iter().any(|tool| tool.get("googleSearch").is_some()));
+        let name = anthropic_web_search_tool_name(body).filter(|_| search).map(String::from);
+        Self::with_web_search_name(name).with_thinking_display(show_thinking(body))
+    }
+
+    pub(crate) fn with_thinking_display(mut self, show: bool) -> Self {
+        self.show_thinking = show;
+        self
+    }
+
     pub fn with_web_search_name(web_search_name: Option<String>) -> Self {
         Self {
-            buf: Vec::new(),
+            lines: SseLineBuffer::new(),
+            show_thinking: true,
             message_id: String::new(),
             model: String::new(),
             hosted_web_search_name: web_search_name.filter(|s| !s.is_empty()),
@@ -3620,15 +4994,15 @@ impl GeminiSseConverter {
     /// 用于在判断 `has_only_search_web_calls()` 前消费完本轮上游流的最后一行。
     pub fn flush_buf(&mut self) -> Vec<String> {
         let mut out = Vec::new();
-        if self.finished || self.buf.is_empty() {
+        if self.finished || self.lines.is_empty() {
             return out;
         }
-        let mut line_bytes = std::mem::take(&mut self.buf);
-        if line_bytes.last() == Some(&b'\r') {
-            line_bytes.pop();
-        }
-        let line = String::from_utf8_lossy(&line_bytes);
-        self.process_line(&line, &mut out);
+        let mut lines = std::mem::take(&mut self.lines);
+        lines.flush(|_ev, data| {
+            self.process_data(data, &mut out);
+            self.finished
+        });
+        self.lines = lines;
         out
     }
 
@@ -3648,7 +5022,7 @@ impl GeminiSseConverter {
         }
         self.tool_calls.clear();
         self.finish_reason = None;
-        self.buf.clear();
+        self.lines.clear_all();
         self.accumulated_text.clear();
         self.accumulated_thinking.clear();
         self.blocked_text = None;
@@ -3745,30 +5119,25 @@ impl GeminiSseConverter {
 
     /// 标准 Anthropic SSE 心跳事件：用于上游长时间静默思考时保持连接活跃，防止客户端看门狗误报断流。
     pub fn ping_event() -> &'static str {
-        "event: ping\ndata: {\"type\":\"ping\"}\n\n"
+        SSE_PING
     }
 
     pub fn push_bytes(&mut self, bytes: &[u8]) -> Vec<String> {
         if self.finished {
             return Vec::new();
         }
-        self.buf.extend_from_slice(bytes);
         let mut out = Vec::new();
-
-        while let Some(pos) = self.buf.iter().position(|&b| b == b'\n') {
-            let mut line_bytes = self.buf.drain(..=pos).collect::<Vec<u8>>();
-            if line_bytes.last() == Some(&b'\n') {
-                line_bytes.pop();
-            }
-            if line_bytes.last() == Some(&b'\r') {
-                line_bytes.pop();
-            }
-            let line = String::from_utf8_lossy(&line_bytes);
-            self.process_line(&line, &mut out);
-            if self.finished {
-                self.buf.clear();
-                break;
-            }
+        let mut lines = std::mem::take(&mut self.lines);
+        let res = lines.push(bytes, |_ev, data| {
+            self.process_data(data, &mut out);
+            self.finished
+        });
+        if self.finished {
+            lines.clear_all();
+        }
+        self.lines = lines;
+        if let Err(msg) = res {
+            out.push(self.error_event(msg));
         }
         out
     }
@@ -3780,6 +5149,14 @@ impl GeminiSseConverter {
         }
         out.extend(self.flush_buf());
         if !self.finished && !self.ended_with_error {
+            if let Some(raw) = self.lines.take_non_sse_fallback()
+                && let Some(err_ev) = extract_non_sse_error_event(&raw)
+            {
+                self.ended_with_error = true;
+                self.finished = true;
+                out.push(err_ev);
+                return out;
+            }
             self.emit_final(&mut out);
         }
         out
@@ -3797,11 +5174,7 @@ impl GeminiSseConverter {
         )
     }
 
-    fn process_line(&mut self, line: &str, out: &mut Vec<String>) {
-        let Some(rest) = line.strip_prefix("data:") else {
-            return;
-        };
-        let data = rest.trim();
+    fn process_data(&mut self, data: &str, out: &mut Vec<String>) {
         if data.is_empty() {
             return;
         }
@@ -3841,8 +5214,8 @@ impl GeminiSseConverter {
         {
             self.model = m.to_string();
         }
-        if let Some(u) = chunk.get("usageMetadata").filter(|u| u.is_object()) {
-            self.latest_usage = Some(map_gemini_usage(Some(u)));
+        if let Some(u) = chunk.get("usageMetadata").filter(|u| u.as_object().is_some_and(|o| !o.is_empty())) {
+            merge_anthropic_usage(&mut self.latest_usage, map_gemini_usage(Some(u)));
         }
 
         if !self.sent_message_start {
@@ -3864,72 +5237,41 @@ impl GeminiSseConverter {
             return;
         };
 
-        // 1. 提取思考内容（thought: true）与所有 part 上的 thoughtSignature
-        let thought_text: String = parts
-            .iter()
-            .filter(|p| p.get("thought").and_then(Value::as_bool) == Some(true))
-            .filter_map(|p| p.get("text").and_then(Value::as_str))
-            .collect();
         if let Some((from_fc, sig)) = extract_gemini_parts_thought_signature(parts) {
             self.record_thought_signature(sig, from_fc);
         }
-        if !thought_text.is_empty() {
-            let is_cumulative =
-                !self.accumulated_thinking.is_empty() && thought_text.starts_with(&self.accumulated_thinking);
-            let delta = if is_cumulative {
-                &thought_text[self.accumulated_thinking.len()..]
-            } else {
-                thought_text.as_str()
-            };
-            if !delta.is_empty() {
-                let idx = self.ensure_thinking_block(out);
-                out.push(format_sse(
-                    "content_block_delta",
-                    &json!({
-                        "type": "content_block_delta",
-                        "index": idx,
-                        "delta": { "type": "thinking_delta", "thinking": delta }
-                    }),
-                ));
-                if is_cumulative {
-                    self.accumulated_thinking = thought_text;
-                } else {
-                    self.accumulated_thinking.push_str(delta);
-                }
-            }
-        }
 
-        // 2. 提取可见文本（跳过 thought: true）→ Anthropic text / text_delta
-        // 托管 web_search 模式下先缓冲正文，等终包 groundingMetadata 到达后再按标准顺序吐出
-        let visible_text: String = parts
-            .iter()
-            .filter(|p| p.get("thought").and_then(Value::as_bool) != Some(true))
-            .filter_map(|p| p.get("text").and_then(Value::as_str))
-            .collect();
-        if !visible_text.is_empty() {
-            let is_cumulative = !self.accumulated_text.is_empty() && visible_text.starts_with(&self.accumulated_text);
-            let delta = if is_cumulative { &visible_text[self.accumulated_text.len()..] } else { visible_text.as_str() };
-            if !delta.is_empty() {
+        // 按原顺序转发交错的思考与正文。分别去掉上游快照已发送的前缀，
+        // 不把同一帧内相邻的重复片段误判为快照。
+        let mut skip_thought = gemini_snapshot_prefix(parts, true, &self.accumulated_thinking);
+        let mut skip_text = gemini_snapshot_prefix(parts, false, &self.accumulated_text);
+        for part in parts {
+            let Some(text) = part["text"].as_str() else { continue };
+            let thought = part["thought"] == true;
+            if thought && !self.show_thinking {
+                continue;
+            }
+            let skip = if thought { &mut skip_thought } else { &mut skip_text };
+            if *skip >= text.len() {
+                *skip -= text.len();
+                continue;
+            }
+            let delta = &text[std::mem::take(skip)..];
+            if thought {
+                self.accumulated_thinking.push_str(delta);
+                let idx = self.ensure_thinking_block(out);
+                out.push(thinking_delta(idx, delta));
+            } else {
+                self.accumulated_text.push_str(delta);
                 if self.hosted_web_search_name.is_none() {
                     let idx = self.ensure_text_block(out);
-                    out.push(format_sse(
-                        "content_block_delta",
-                        &json!({
-                            "type": "content_block_delta",
-                            "index": idx,
-                            "delta": { "type": "text_delta", "text": delta }
-                        }),
-                    ));
-                }
-                if is_cumulative {
-                    self.accumulated_text = visible_text;
-                } else {
-                    self.accumulated_text.push_str(delta);
+                    out.push(text_delta(idx, delta));
                 }
             }
         }
 
-        // 收集 functionCall（按 id 或位置去重合并）
+        // 收集 functionCall：有 id 按 id 去重更新；无 id 时区分「全量累积快照」与「分多帧的增量并行调用」，
+        // 避免第二帧无 id 的新工具调用按 pos=0 覆盖第一帧工具。
         let incoming: Vec<(Option<String>, String, Value)> = parts
             .iter()
             .filter_map(|p| {
@@ -3943,23 +5285,36 @@ impl GeminiSseConverter {
                 Some((id, name, args))
             })
             .collect();
-        for (pos, (id, name, args)) in incoming.into_iter().enumerate() {
-            let existing = match id.as_deref() {
-                Some(inc_id) => self.tool_calls.iter().position(|t| t.id == inc_id),
-                None => self.tool_calls.get(pos).filter(|t| is_synth_gemini_tool_id(&t.id)).map(|_| pos),
-            };
-            if let Some(i) = existing {
-                self.tool_calls[i].name = name;
-                self.tool_calls[i].args = args;
-                if let Some(real_id) = id {
-                    self.tool_calls[i].id = real_id;
-                }
-            } else {
-                self.tool_calls.push(GeminiToolSnap {
-                    id: id.unwrap_or_else(synth_gemini_tool_id),
-                    name,
-                    args,
+        if !incoming.is_empty() {
+            // 判定是否为全量快照重发（长度 >= 已有且前部同名且均无真实 id，或完全同参重发）
+            let is_cumulative_snapshot = !self.tool_calls.is_empty()
+                && incoming.len() >= self.tool_calls.len()
+                && self.tool_calls.iter().enumerate().all(|(i, prev)| {
+                    let (inc_id, inc_name, inc_args) = &incoming[i];
+                    inc_id.is_none()
+                        && is_synth_gemini_tool_id(&prev.id)
+                        && prev.name == *inc_name
+                        && (incoming.len() > self.tool_calls.len() || prev.args == *inc_args)
                 });
+            for (pos, (id, name, args)) in incoming.into_iter().enumerate() {
+                let existing = match id.as_deref() {
+                    Some(inc_id) => self.tool_calls.iter().position(|t| t.id == inc_id),
+                    None if is_cumulative_snapshot && pos < self.tool_calls.len() => Some(pos),
+                    None => None,
+                };
+                if let Some(i) = existing {
+                    self.tool_calls[i].name = name;
+                    self.tool_calls[i].args = args;
+                    if let Some(real_id) = id {
+                        self.tool_calls[i].id = real_id;
+                    }
+                } else {
+                    self.tool_calls.push(GeminiToolSnap {
+                        id: id.unwrap_or_else(synth_gemini_tool_id),
+                        name,
+                        args,
+                    });
+                }
             }
         }
     }
@@ -4051,14 +5406,7 @@ impl GeminiSseConverter {
         let i = self.next_block_index;
         self.next_block_index += 1;
         self.active_block = Some(GeminiActiveBlock::Thinking(i));
-        out.push(format_sse(
-            "content_block_start",
-            &json!({
-                "type": "content_block_start",
-                "index": i,
-                "content_block": { "type": "thinking", "thinking": "" }
-            }),
-        ));
+        out.push(thinking_start(i));
         i
     }
 
@@ -4074,14 +5422,7 @@ impl GeminiSseConverter {
         let i = self.next_block_index;
         self.next_block_index += 1;
         self.active_block = Some(GeminiActiveBlock::Text(i));
-        out.push(format_sse(
-            "content_block_start",
-            &json!({
-                "type": "content_block_start",
-                "index": i,
-                "content_block": { "type": "text", "text": "" }
-            }),
-        ));
+        out.push(text_block_start(i));
         i
     }
 
@@ -4171,18 +5512,11 @@ impl GeminiSseConverter {
             ));
         }
 
-        // 托管 web_search 模式下缓冲的正文在搜索结果块之后吐出
+        // 托管 web_search 模式下缓冲的正文在搜索结果块之后吐出（移动所有权零拷贝）
         if self.hosted_web_search_name.is_some() && !self.accumulated_text.is_empty() {
-            let text = self.accumulated_text.clone();
+            let text = std::mem::take(&mut self.accumulated_text);
             let idx = self.ensure_text_block(out);
-            out.push(format_sse(
-                "content_block_delta",
-                &json!({
-                    "type": "content_block_delta",
-                    "index": idx,
-                    "delta": { "type": "text_delta", "text": text }
-                }),
-            ));
+            out.push(text_delta(idx, &text));
             self.close_active_block(out);
         }
 
@@ -4206,21 +5540,9 @@ impl GeminiSseConverter {
                     }
                 }),
             ));
-            out.push(format_sse(
-                "content_block_delta",
-                &json!({
-                    "type": "content_block_delta",
-                    "index": idx,
-                    "delta": {
-                        "type": "input_json_delta",
-                        "partial_json": serde_json::to_string(&tc_args).unwrap_or_else(|_| "{}".into())
-                    }
-                }),
-            ));
-            out.push(format_sse(
-                "content_block_stop",
-                &json!({ "type": "content_block_stop", "index": idx }),
-            ));
+            let partial_json = serde_json::to_string(&tc_args).unwrap_or_else(|_| "{}".into());
+            out.push(input_json_delta(idx, &partial_json));
+            out.push(block_stop(idx));
         }
 
         let stop_reason = map_gemini_stop_reason(
@@ -4278,32 +5600,24 @@ pub fn gemini_sse_to_anthropic_sse_with_mapping<E: std::fmt::Display + Send + 's
     web_search_name: Option<String>,
     map_call: Option<ToolMap>,
 ) -> impl Stream<Item = std::result::Result<Bytes, std::io::Error>> + Send {
-    async_stream::stream! {
-        let mut conv = match map_call {
-            Some(mapper) => GeminiSseConverter::with_tool_mapping(mapper),
-            None => GeminiSseConverter::with_web_search_name(web_search_name),
-        };
+    let mut conv = GeminiSseConverter::with_web_search_name(web_search_name);
+    conv.tool_mapper = map_call;
+    gemini_sse_stream(upstream, keepalive, conv)
+}
+
+pub(crate) fn gemini_sse_stream<E: std::fmt::Display + Send + 'static>(
+    upstream: impl Stream<Item = std::result::Result<Bytes, E>> + Send + 'static,
+    keepalive: Option<std::time::Duration>,
+    mut conv: GeminiSseConverter,
+) -> impl Stream<Item = std::io::Result<Bytes>> + Send {
+    let events = async_stream::stream! {
         tokio::pin!(upstream);
 
-        loop {
-            let next_item = match keepalive {
-                Some(interval) => tokio::select! {
-                    item = upstream.next() => Some(item),
-                    _ = tokio::time::sleep(interval) => None,
-                },
-                None => Some(upstream.next().await),
-            };
-            let Some(item) = next_item else {
-                yield Ok(Bytes::from_static(GeminiSseConverter::ping_event().as_bytes()));
-                continue;
-            };
-            let Some(item) = item else {
-                break;
-            };
+        while let Some(item) = upstream.next().await {
             match item {
                 Ok(bytes) => {
-                    for ev in conv.push_bytes(&bytes) {
-                        yield Ok(Bytes::from(ev));
+                    if let Some(chunk) = concat_events_bytes(conv.push_bytes(&bytes)) {
+                        yield Ok(chunk);
                     }
                     if conv.finished {
                         return;
@@ -4316,10 +5630,11 @@ pub fn gemini_sse_to_anthropic_sse_with_mapping<E: std::fmt::Display + Send + 's
             }
         }
 
-        for ev in conv.finish() {
-            yield Ok(Bytes::from(ev));
+        if let Some(chunk) = concat_events_bytes(conv.finish()) {
+            yield Ok(chunk);
         }
-    }
+    };
+    with_sse_keepalive(events, keepalive, keepalive.map(|_| SSE_STREAM_IDLE_TIMEOUT))
 }
 
 #[cfg(test)]
@@ -4589,6 +5904,112 @@ mod tests {
             events[12].1["usage"],
             json!({"input_tokens": 70, "output_tokens": 22, "cache_read_input_tokens": 10})
         );
+    }
+
+    #[test]
+    fn chat_streams_thinking_before_text_and_tools() {
+        let mut conv = SseConverter::new();
+        let first = "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"分析\"}}]}\r\n\r\n";
+        let mut raw = String::new();
+        for piece in first.as_bytes().chunks(1) {
+            raw.push_str(&conv.push_bytes(piece).concat());
+        }
+        assert_eq!(parse_sse(&raw).last().unwrap().1["delta"]["thinking"], "分析");
+        for delta in [
+            json!({"reasoning":"完成", "content":"正文"}),
+            json!({"reasoning_content":"准备调用"}),
+            json!({"tool_calls":[{"index":0,"id":"a","function":{"name":"read","arguments":"{}"}}]}),
+        ] {
+            let frame = format!("data: {}\n\n", json!({"choices":[{"delta":delta}]}));
+            raw.push_str(&conv.push_bytes(frame.as_bytes()).concat());
+        }
+        raw.push_str(&conv.finish().concat());
+        let events = parse_sse(&raw);
+        assert_valid_sse_blocks(&events);
+        let content = reconstruct_anthropic_content(&events);
+        assert_eq!(content[0], json!({"type":"thinking","thinking":"分析完成"}));
+        assert_eq!(content[1], json!({"type":"text","text":"正文"}));
+        assert_eq!(content[2]["thinking"], "准备调用");
+        assert_eq!(content[3]["name"], "read");
+    }
+
+    #[test]
+    fn responses_streams_summary_once_across_done_snapshots() {
+        let mut conv = ResponsesSseConverter::new();
+        let mut raw = String::new();
+        let first = "event: response.reasoning_summary_text.delta\ndata: {\"delta\":\"第一\"}\n\n";
+        for piece in first.as_bytes().chunks(3) {
+            raw.push_str(&conv.push_bytes(piece).concat());
+        }
+        assert_eq!(parse_sse(&raw).last().unwrap().1["delta"]["thinking"], "第一");
+        for frame in [
+            json!({"type":"response.reasoning_summary_text.done","text":"第一段"}),
+            json!({"type":"response.reasoning_summary_part.done","part":{"text":"第一段"}}),
+            json!({"type":"response.reasoning_summary_text.delta","summary_index":1,"delta":"第二段"}),
+            json!({"type":"response.output_item.done","item":{"type":"reasoning","encrypted_content":"opaque",
+                "summary":[{"type":"summary_text","text":"第一段"},{"type":"summary_text","text":"第二段"}]}}),
+            json!({"type":"response.output_text.delta","delta":"回答"}),
+            json!({"type":"response.output_item.done","item":{"type":"reasoning","summary":[{"text":"补充"}]}}),
+            json!({"type":"response.completed","response":{"usage":{"output_tokens":12}}}),
+        ] {
+            raw.push_str(&conv.push_bytes(format!("data: {frame}\n\n").as_bytes()).concat());
+        }
+        assert!(!raw.contains("opaque"));
+        let events = parse_sse(&raw);
+        assert_valid_sse_blocks(&events);
+        assert_eq!(reconstruct_anthropic_content(&events), vec![
+            json!({"type":"thinking","thinking":"第一段\n\n第二段"}),
+            json!({"type":"text","text":"回答"}),
+            json!({"type":"thinking","thinking":"补充"}),
+        ]);
+        assert_eq!(events[events.len() - 2].1["usage"]["output_tokens"], 12);
+        assert!(conv.finish().is_empty());
+    }
+
+    #[test]
+    fn openai_respects_hidden_thinking_and_non_streaming() {
+        let mut body = json!({"model":"gpt-5.4","stream":true,"messages":[{"role":"user","content":"hi"}],
+            "output_config":{"effort":"high"}});
+        for thinking in [json!({"type":"disabled"}), json!({"type":"adaptive","display":"omitted"})] {
+            body["thinking"] = thinking;
+            assert!(anthropic_to_openai_responses(&body).unwrap()["reasoning"]["summary"].is_null());
+            let mut conv = ResponsesSseConverter::new();
+            conv.show_thinking = show_thinking(&body);
+            let raw = conv.push_bytes(concat!(
+                "data: {\"type\":\"response.reasoning_summary_text.delta\",\"delta\":\"hidden\"}\n\n",
+                "data: {\"type\":\"response.output_text.delta\",\"delta\":\"ok\"}\n\n",
+                "data: [DONE]\n\n"
+            ).as_bytes()).concat();
+            assert_eq!(reconstruct_anthropic_content(&parse_sse(&raw)), vec![json!({"type":"text","text":"ok"})]);
+        }
+        body["thinking"] = json!({"type":"adaptive"});
+        body["stream"] = json!(false);
+        let req = anthropic_to_codex_oauth_responses(&body).unwrap();
+        assert_eq!(req["reasoning"], json!({"effort":"high"}));
+    }
+
+    #[test]
+    fn openai_ping_during_silence_preserves_partial_frame() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let (tx, rx) = futures::channel::mpsc::unbounded::<std::io::Result<Bytes>>();
+            tx.unbounded_send(Ok(Bytes::from_static(b"data: {\"choices\":["))).unwrap();
+            let events = openai_sse_to_anthropic_sse(rx);
+            let mut stream = std::pin::pin!(with_sse_keepalive(
+                events,
+                Some(std::time::Duration::from_millis(10)),
+                Some(SSE_STREAM_IDLE_TIMEOUT),
+            ));
+            assert_eq!(stream.next().await.unwrap().unwrap(), SSE_PING);
+            tx.unbounded_send(Ok(Bytes::from_static(b"{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: [DONE]\n\n"))).unwrap();
+            drop(tx);
+            let mut raw = String::new();
+            while let Some(chunk) = stream.next().await {
+                raw.push_str(std::str::from_utf8(&chunk.unwrap()).unwrap());
+            }
+            assert!(raw.contains("\"text\":\"ok\""));
+            assert_eq!(raw.matches("event: message_stop").count(), 1);
+        });
     }
 
     #[test]
@@ -4941,6 +6362,54 @@ mod tests {
     }
 
     #[test]
+    fn gemini_stream_preserves_interleaved_parts_and_skips_snapshot_prefixes() {
+        let mut conv = GeminiSseConverter::new();
+        let mut raw = String::new();
+        for parts in [
+            json!([{"text":"开头"},{"thought":true,"text":"思考"},{"text":"正文"}]),
+            json!([{"text":"开"},{"text":"头正文追加"},{"thought":true,"text":"思"},{"thought":true,"text":"考"}]),
+            json!([{"text":"！"},{"text":"！"}]),
+        ] {
+            let frame = json!({"candidates":[{"content":{"parts":parts}}]});
+            for bytes in format!("data: {frame}\r\n\r\n").as_bytes().chunks(2) {
+                raw.push_str(&conv.push_bytes(bytes).concat());
+            }
+        }
+        raw.push_str(&conv.finish().concat());
+        let events = parse_sse(&raw);
+        assert_valid_sse_blocks(&events);
+        assert_eq!(reconstruct_anthropic_content(&events), vec![
+            json!({"type":"text","text":"开头"}),
+            json!({"type":"thinking","thinking":"思考"}),
+            json!({"type":"text","text":"正文追加！！"}),
+        ]);
+    }
+
+    #[test]
+    fn gemini_hidden_thought_keeps_tool_signature() {
+        let mut body = json!({"model":"models/gemini-3-pro","stream":true,"messages":[],
+            "thinking":{"type":"adaptive","display":"omitted"}});
+        let req = anthropic_to_gemini(&body).unwrap();
+        assert!(req.pointer("/generationConfig/thinkingConfig").is_none());
+        let mut conv = GeminiSseConverter::for_request(&body, &req);
+        let frame = json!({"candidates":[{"content":{"parts":[
+            {"thought":true,"text":"隐藏摘要"},
+            {"functionCall":{"name":"read","args":{}},"thoughtSignature":"sig"}
+        ]}}]});
+        let mut raw = conv.push_bytes(format!("data: {frame}\n\n").as_bytes()).concat();
+        raw.push_str(&conv.finish().concat());
+        assert_valid_sse_blocks(&parse_sse(&raw));
+        assert!(!raw.contains("隐藏摘要"));
+        assert!(raw.contains("clade_gemini_sig:sig"));
+        assert!(raw.contains("tool_use"));
+
+        body["thinking"] = json!({"type":"enabled"});
+        assert_eq!(anthropic_to_gemini(&body).unwrap()["generationConfig"]["thinkingConfig"]["includeThoughts"], true);
+        body["model"] = json!("gemini-2.0-flash");
+        assert!(anthropic_to_gemini(&body).unwrap().pointer("/generationConfig/thinkingConfig").is_none());
+    }
+
+    #[test]
     fn gemini_streaming_chunked_and_edges() {
         let sse_input = concat!(
             "data: {\"responseId\":\"g-s1\",\"modelVersion\":\"gemini-2.5-flash\",\"candidates\":[{\"content\":{\"parts\":[{\"thought\":true,\"text\":\"想一下\"},{\"text\":\"你好\"}]}}]}\n\n",
@@ -5150,19 +6619,68 @@ mod tests {
             json!({"inlineData": {"mimeType": "image/jpeg", "data": "IMG_DATA_2"}})
         );
 
-        // 3. OpenAI Responses / Codex OAuth：output 为 input_text / input_image 数组
+        // 3a. 通用 OpenAI Responses：function_call_output.output 保持纯字符串，图片集中放到全部并列 tool_result 之后的 user 消息
         let resp = anthropic_to_openai_responses(&json!({
-            "model": "gpt-5.4",
+            "model": "subq-savant-1.4",
             "messages": base_messages
         }))
         .unwrap();
         let input = resp["input"].as_array().unwrap();
+        assert_eq!(input.len(), 5);
+        assert_eq!(input[2], json!({"type": "function_call_output", "call_id": "call_img_1", "output": "[tool result image attached]"}));
+        assert_eq!(input[3], json!({"type": "function_call_output", "call_id": "call_img_2", "output": "说明文字"}));
+        assert_eq!(input[4]["role"], "user");
         assert_eq!(
-            input[2]["output"],
+            input[4]["content"][1],
+            json!({"type": "input_image", "image_url": "data:image/png;base64,IMG_DATA_1"})
+        );
+        assert_eq!(
+            input[4]["content"][3],
+            json!({"type": "input_image", "image_url": "data:image/jpeg;base64,IMG_DATA_2"})
+        );
+
+        // 3b. OpenAI Responses 在同一 user 消息中 tool_result 后紧跟文本时，图片与文本合并到同一条 user 消息
+        let resp_tail = anthropic_to_openai_responses(&json!({
+            "model": "subq-savant-1.4",
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "tool_result",
+                            "tool_use_id": "call_img_1",
+                            "is_error": true,
+                            "content": [
+                                {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "IMG_DATA_1"}}
+                            ]
+                        },
+                        {"type": "text", "text": "请总结"}
+                    ]
+                }
+            ]
+        }))
+        .unwrap();
+        let tail_in = resp_tail["input"].as_array().unwrap();
+        assert_eq!(tail_in.len(), 2);
+        assert_eq!(tail_in[0]["output"], "[Tool Error]\n[tool result image attached]");
+        assert_eq!(tail_in[1]["role"], "user");
+        assert_eq!(tail_in[1]["content"].as_array().unwrap().len(), 3);
+        assert_eq!(tail_in[1]["content"][1], json!({"type": "input_image", "image_url": "data:image/png;base64,IMG_DATA_1"}));
+        assert_eq!(tail_in[1]["content"][2], json!({"type": "input_text", "text": "请总结"}));
+
+        // 3c. Codex OAuth Responses：原生支持 output 为 input_text / input_image 数组
+        let codex = anthropic_to_codex_oauth_responses(&json!({
+            "model": "gpt-6.3-astra",
+            "messages": base_messages
+        }))
+        .unwrap();
+        let codex_in = codex["input"].as_array().unwrap();
+        assert_eq!(
+            codex_in[2]["output"],
             json!([{"type": "input_image", "image_url": "data:image/png;base64,IMG_DATA_1"}])
         );
         assert_eq!(
-            input[3]["output"],
+            codex_in[3]["output"],
             json!([
                 {"type": "input_text", "text": "说明文字"},
                 {"type": "input_image", "image_url": "data:image/jpeg;base64,IMG_DATA_2"}
@@ -5215,6 +6733,11 @@ mod tests {
         let gm = anthropic_to_gemini(&mixed).unwrap();
         assert_eq!(gm["tools"][0]["functionDeclarations"][0]["name"], "read_file");
         assert!(gm["tools"][0].get("googleSearch").is_none());
+        let mut mixed_conv = GeminiSseConverter::for_request(&mixed, &gm);
+        let frame = "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"立即返回\"}]}}]}\n\n";
+        let first = mixed_conv.push_bytes(frame.as_bytes()).concat();
+        assert!(first.contains("立即返回"));
+        assert!(!mixed_conv.finish().concat().contains("立即返回"));
 
         // 3. 非流式响应带 groundingMetadata → server_tool_use + web_search_tool_result + text + usage
         let resp = json!({
@@ -5252,7 +6775,7 @@ mod tests {
             "data: {\"response\":{\"responseId\":\"g_ws_2\",\"modelVersion\":\"gemini-4-neon\",\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"最新是 1.100.0\"}]}}]}}\n\n",
             "data: {\"response\":{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"\"}]},\"finishReason\":\"STOP\",\"groundingMetadata\":{\"webSearchQueries\":[\"rust latest\"],\"groundingChunks\":[{\"web\":{\"title\":\"rust-lang.org\",\"uri\":\"https://example.com/rust\"}}]}}],\"usageMetadata\":{\"promptTokenCount\":20,\"candidatesTokenCount\":5}}}\n\n"
         );
-        let mut conv = GeminiSseConverter::with_web_search_name(Some("web_search".into()));
+        let mut conv = GeminiSseConverter::for_request(&req, &g);
         let mut raw = String::new();
         for ev in conv.push_bytes(sse.as_bytes()) {
             raw.push_str(&ev);
@@ -5454,6 +6977,7 @@ mod tests {
     /// 辅助：将解析后的 Anthropic SSE 事件重建为 assistant `content` 数组（模拟 Claude Code 落盘）。
     fn reconstruct_anthropic_content(events: &[(String, Value)]) -> Vec<Value> {
         let mut blocks: Vec<Value> = Vec::new();
+        let mut partial_inputs: HashMap<usize, String> = HashMap::new();
         for (ev, data) in events {
             match ev.as_str() {
                 "content_block_start" => {
@@ -5477,14 +7001,20 @@ mod tests {
                             blocks[idx]["text"] = json!(format!("{cur}{}", delta["text"].as_str().unwrap_or("")));
                         }
                         "input_json_delta" => {
-                            if let Ok(parsed) = serde_json::from_str::<Value>(delta["partial_json"].as_str().unwrap_or("{}")) {
-                                blocks[idx]["input"] = parsed;
-                            }
+                            partial_inputs
+                                .entry(idx)
+                                .or_default()
+                                .push_str(delta["partial_json"].as_str().unwrap_or(""));
                         }
                         _ => {}
                     }
                 }
                 _ => {}
+            }
+        }
+        for (idx, raw) in partial_inputs {
+            if let Ok(parsed) = serde_json::from_str::<Value>(&raw) {
+                blocks[idx]["input"] = parsed;
             }
         }
         blocks
@@ -5928,5 +7458,135 @@ mod tests {
         assert!(all.contains("https://rust-lang.org"), "{all}");
         assert!(all.contains("\"output_tokens\":15"), "应累加两轮 output_tokens (6+9=15)：{all}");
         assert!(all.contains("\"web_search_requests\":1"), "{all}");
+    }
+
+    #[test]
+    fn chat_sse_handles_interleaved_and_missing_index_tools_and_stop_reason_fallback() {
+        // 1. 交错工具参数 delta：0 和 1 交叉推送，输出必须严格满足 start -> delta -> stop 不对已关闭块发 delta
+        let mut conv = SseConverter::new();
+        let sse = concat!(
+            "data: {\"id\":\"c1\",\"model\":\"gpt-5\",\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_a\",\"function\":{\"name\":\"Read\",\"arguments\":\"{\\\"path\\\":\"}}]}}]}\n\n",
+            "data: {\"id\":\"c1\",\"model\":\"gpt-5\",\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":1,\"id\":\"call_b\",\"function\":{\"name\":\"Read\",\"arguments\":\"{\\\"path\\\":\\\"b.rs\\\"}\"}}]}}]}\n\n",
+            "data: {\"id\":\"c1\",\"model\":\"gpt-5\",\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"a.rs\\\"}\"}}]},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let mut raw = conv.push_bytes(sse.as_bytes()).concat();
+        raw.push_str(&conv.finish().concat());
+        let events = parse_sse(&raw);
+        assert_valid_sse_blocks(&events);
+        let blocks = reconstruct_anthropic_content(&events);
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[0]["id"], "call_a");
+        assert_eq!(blocks[0]["input"]["path"], "a.rs");
+        assert_eq!(blocks[1]["id"], "call_b");
+        assert_eq!(blocks[1]["input"]["path"], "b.rs");
+        // 有 tool_calls 且上游发 finish_reason="stop" 应兜底为 tool_use
+        assert!(raw.contains("\"stop_reason\":\"tool_use\""), "{raw}");
+
+        // 2. 省略 index（默认都为 0）但 id 不同：不得把第二个工具参数拼进第一个
+        let mut conv2 = SseConverter::new();
+        let sse2 = concat!(
+            "data: {\"id\":\"c2\",\"model\":\"m\",\"choices\":[{\"delta\":{\"tool_calls\":[{\"id\":\"t1\",\"function\":{\"name\":\"A\",\"arguments\":\"{\\\"k\\\":1}\"}}]}}]}\n\n",
+            "data: {\"id\":\"c2\",\"model\":\"m\",\"choices\":[{\"delta\":{\"tool_calls\":[{\"id\":\"t2\",\"function\":{\"name\":\"B\",\"arguments\":\"{\\\"k\\\":2}\"}}]}}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let mut raw2 = conv2.push_bytes(sse2.as_bytes()).concat();
+        raw2.push_str(&conv2.finish().concat());
+        let events2 = parse_sse(&raw2);
+        assert_valid_sse_blocks(&events2);
+        let blocks2 = reconstruct_anthropic_content(&events2);
+        assert_eq!(blocks2.len(), 2);
+        assert_eq!(blocks2[0]["name"], "A");
+        assert_eq!(blocks2[0]["input"]["k"], 1);
+        assert_eq!(blocks2[1]["name"], "B");
+        assert_eq!(blocks2[1]["input"]["k"], 2);
+    }
+
+    #[test]
+    fn chat_request_gpt5_uses_max_completion_tokens_and_preserves_is_error() {
+        let req = anthropic_to_openai_chat(&json!({
+            "model": "gpt-5.2",
+            "max_tokens": 1024,
+            "temperature": 0.7,
+            "output_config": {"effort": "high"},
+            "messages": [
+                {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "is_error": true, "content": "file not found"}]}
+            ]
+        }))
+        .unwrap();
+        assert_eq!(req["max_completion_tokens"], 1024);
+        assert!(req.get("max_tokens").is_none());
+        assert!(req.get("temperature").is_none(), "启用 reasoning_effort 时应省略 temperature");
+        assert_eq!(req["messages"][0]["content"], "[Tool Error]\nfile not found");
+    }
+
+    #[test]
+    fn responses_sse_handles_parallel_tools_no_added_and_dedups_done_text() {
+        let mut conv = ResponsesSseConverter::new();
+        let sse = concat!(
+            "\u{FEFF}event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"r1\",\"model\":\"gpt-5\"}}\n\n",
+            "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"item_id\":\"m1\",\"content_index\":0,\"delta\":\"hello\"}\n\n",
+            "event: response.content_part.done\ndata: {\"type\":\"response.content_part.done\",\"item_id\":\"m1\",\"content_index\":0,\"part\":{\"type\":\"output_text\",\"text\":\"hello\"}}\n\n",
+            "event: response.output_text.done\ndata: {\"type\":\"response.output_text.done\",\"item_id\":\"m1\",\"content_index\":0,\"text\":\"hello\"}\n\n",
+            "event: response.output_item.added\ndata: {\"type\":\"response.output_item.added\",\"output_index\":1,\"item\":{\"id\":\"fc_1\",\"type\":\"function_call\",\"call_id\":\"c1\",\"name\":\"Read\"}}\n\n",
+            "event: response.output_item.added\ndata: {\"type\":\"response.output_item.added\",\"output_index\":2,\"item\":{\"id\":\"fc_2\",\"type\":\"function_call\",\"call_id\":\"c2\",\"name\":\"Bash\"}}\n\n",
+            "event: response.function_call_arguments.delta\ndata: {\"type\":\"response.function_call_arguments.delta\",\"item_id\":\"fc_2\",\"delta\":\"{\\\"cmd\\\":\\\"ls\\\"}\"}\n\n",
+            "event: response.function_call_arguments.delta\ndata: {\"type\":\"response.function_call_arguments.delta\",\"item_id\":\"fc_1\",\"delta\":\"{\\\"path\\\":\\\"x.rs\\\"}\"}\n\n",
+            "event: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"output_index\":1,\"item\":{\"id\":\"fc_1\",\"type\":\"function_call\",\"call_id\":\"c1\",\"name\":\"Read\",\"arguments\":\"{\\\"path\\\":\\\"x.rs\\\"}\"}}\n\n",
+            "event: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"output_index\":3,\"item\":{\"id\":\"fc_3\",\"type\":\"function_call\",\"call_id\":\"c3\",\"name\":\"Glob\",\"arguments\":\"{\\\"pattern\\\":\\\"*.rs\\\"}\"}}\n\n",
+            "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"usage\":{\"input_tokens\":10,\"output_tokens\":5}}}\n\n"
+        );
+        let mut raw = conv.push_bytes(sse.as_bytes()).concat();
+        raw.push_str(&conv.finish().concat());
+        let events = parse_sse(&raw);
+        assert_valid_sse_blocks(&events);
+        let blocks = reconstruct_anthropic_content(&events);
+        // 1 个 text（未重复输出）+ 3 个 tool_use（并行 fc_1/fc_2 + 无 added 直接 done 的 fc_3）
+        assert_eq!(blocks.len(), 4, "{blocks:?}");
+        assert_eq!(blocks[0], json!({"type": "text", "text": "hello"}));
+        let names: Vec<&str> = blocks[1..].iter().filter_map(|b| b["name"].as_str()).collect();
+        assert!(names.contains(&"Read") && names.contains(&"Bash") && names.contains(&"Glob"), "{names:?}");
+    }
+
+    #[test]
+    fn gemini_sse_preserves_multi_chunk_idless_tools_short_prefix_and_thoughts_tokens() {
+        let mut conv = GeminiSseConverter::new();
+        let sse = concat!(
+            "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"#\"}]}}]}\n\n",
+            "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"## 标题\"}]}}]}\n\n",
+            "data: {\"candidates\":[{\"content\":{\"parts\":[{\"functionCall\":{\"name\":\"Read\",\"args\":{\"path\":\"a.rs\"}}}]}}]}\n\n",
+            "data: {\"candidates\":[{\"content\":{\"parts\":[{\"functionCall\":{\"name\":\"Read\",\"args\":{\"path\":\"b.rs\"}}}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":20,\"candidatesTokenCount\":10,\"thoughtsTokenCount\":30}}\n\n"
+        );
+        let mut raw = conv.push_bytes(sse.as_bytes()).concat();
+        raw.push_str(&conv.finish().concat());
+        let events = parse_sse(&raw);
+        assert_valid_sse_blocks(&events);
+        let blocks = reconstruct_anthropic_content(&events);
+        assert_eq!(blocks[0], json!({"type": "text", "text": "### 标题"}));
+        assert_eq!(blocks.len(), 3, "两帧无 id 的 functionCall 应全部保留：{blocks:?}");
+        assert_eq!(blocks[1]["input"]["path"], "a.rs");
+        assert_eq!(blocks[2]["input"]["path"], "b.rs");
+        // output_tokens = candidates(10) + thoughts(30) = 40
+        assert!(raw.contains("\"output_tokens\":40"), "{raw}");
+
+        // Gemini 2.5 应被视为 is_gemini_target 并保留 thoughtSignature
+        let g25 = anthropic_to_gemini_mapped(
+            &json!({
+                "model": "gemini-2.5-pro",
+                "messages": [
+                    {"role": "user", "content": "hi"},
+                    {"role": "assistant", "content": [
+                        {"type": "thinking", "thinking": "plan", "signature": "clade_gemini_sig:SIG25"},
+                        {"type": "text", "text": "ok"}
+                    ]}
+                ]
+            }),
+            None,
+            None,
+        )
+        .unwrap();
+        let model_parts = g25["contents"][1]["parts"].as_array().unwrap();
+        assert_eq!(model_parts[0]["thought"], true);
+        assert_eq!(model_parts[1]["thoughtSignature"], "SIG25");
     }
 }

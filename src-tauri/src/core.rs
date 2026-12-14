@@ -113,6 +113,9 @@ pub struct Global {
     /// 启动时传 --dangerously-skip-permissions；仅影响启动参数，profile 可单独覆盖。
     #[serde(default)]
     pub skip_permissions: bool,
+    /// 启动时通过 --settings 传 skipWebFetchPreflight: true，跳过 WebFetch 抓取前向 api.anthropic.com 的域名预检（默认 true）。
+    #[serde(default = "default_true")]
+    pub skip_web_fetch_preflight: bool,
 }
 
 fn default_true() -> bool {
@@ -134,6 +137,7 @@ impl Default for Global {
             system_reminder_policy: None,
             inherit_claude_md: true,
             skip_permissions: false,
+            skip_web_fetch_preflight: true,
         }
     }
 }
@@ -211,7 +215,7 @@ pub enum CardKind {
     /// Antigravity (Google Cloud Code Assist) OAuth 登录卡：凭据存在 Windows 凭据管理器，只能用于聚合模式
     #[serde(rename = "antigravity")]
     Antigravity,
-    /// Google AI Studio 网页账户卡：Cookie 存在 Windows 凭据管理器，生成交给 AIStudio2API sidecar，只能用于聚合模式
+    /// Google AI Studio 网页账户卡：凭据管理器只保存绑定邮箱、/u/N 与套餐，生成经本机油猴桥接在浏览器内发出，只能用于聚合模式
     #[serde(rename = "ai_studio")]
     AiStudio,
 }
@@ -375,6 +379,9 @@ pub struct Profile {
     /// 聚合模式本地网关处理 Claude Code 托管 WebSearch 专用请求时改路由到的模型，为空跟随请求模型
     #[serde(default)]
     pub web_search_model: Pick,
+    /// 聚合模式本地网关处理 Claude Code WebFetch 网页总结请求时改路由到的模型，为空跟随 Haiku 模型位
+    #[serde(default)]
+    pub web_fetch_model: Pick,
     /// 聚合模式本地网关处理 Claude Code `/compact` 上下文压缩请求时改路由到的模型，为空跟随请求模型
     #[serde(default)]
     pub compact_model: Pick,
@@ -428,6 +435,7 @@ impl Default for Profile {
             models: Picks::default(),
             classifier_model: Pick::default(),
             web_search_model: Pick::default(),
+            web_fetch_model: Pick::default(),
             compact_model: Pick::default(),
             classifier_prompt: None,
             system_prompt_policy: None,
@@ -639,6 +647,8 @@ pub struct Slots<'a> {
     pub classifier: Option<ModelRef<'a>>,
     /// 仅聚合模式生效：托管 WebSearch 专用请求改路由的目标模型
     pub web_search: Option<ModelRef<'a>>,
+    /// 仅聚合模式生效：WebFetch 网页总结请求改路由的目标模型
+    pub web_fetch: Option<ModelRef<'a>>,
     /// 仅聚合模式生效：`/compact` 上下文压缩请求改路由的目标模型
     pub compact: Option<ModelRef<'a>>,
 }
@@ -694,6 +704,11 @@ fn resolve_slots<'a>(p: &Profile, cards: &[&'a Card], direct: bool) -> Result<Sl
             None
         } else {
             one("联网搜索模型", &p.web_search_model)?
+        },
+        web_fetch: if direct {
+            None
+        } else {
+            one("网页抓取模型", &p.web_fetch_model)?
         },
         compact: if direct {
             None
@@ -2021,7 +2036,7 @@ pub fn usage(card: &str) -> Result<Usage> {
                 CardKind::OpenAiOAuth => return crate::openai_oauth::fetch_usage_blocking(card, &store.global),
                 CardKind::Antigravity => return crate::antigravity::fetch_usage_blocking(card, &store.global),
                 CardKind::AiStudio => {
-                    // AI Studio 没有额度查询 RPC，429 由 sidecar 处理；这里只显示空窗口。
+                    // AI Studio 没有额度查询 RPC；这里只显示空窗口。
                     return Ok(Usage { windows: vec![], fetched_at_ms: 0, credential_expires_at: String::new() });
                 }
                 _ => {}
@@ -2559,21 +2574,71 @@ fn env_proxies() -> Vec<(&'static str, String)> {
 }
 
 /// 按「环境变量优先、否则 Windows 系统代理/PAC」为目标 URL 解析代理（受环境 NO_PROXY 约束）。
+/// WinHTTP 系统代理/PAC 解析结果按 `scheme://host:port` 缓存 15 秒，避免热路径反复阻塞同步求值 PAC/WPAD。
 pub fn resolve_auto_proxy_for_url(url: &reqwest::Url) -> Option<String> {
     if matches_env_no_proxy(url) {
         return None;
     }
-    let key = if url.scheme().eq_ignore_ascii_case("https") { "HTTPS_PROXY" } else { "HTTP_PROXY" };
-    if let Ok(v) = env::var(key) {
-        if !v.trim().is_empty() {
+    let keys: [&str; 2] = if url.scheme().eq_ignore_ascii_case("https") {
+        ["HTTPS_PROXY", "https_proxy"]
+    } else {
+        ["HTTP_PROXY", "http_proxy"]
+    };
+    for key in keys {
+        if let Ok(v) = env::var(key)
+            && !v.trim().is_empty()
+        {
             return normalize_http_proxy(&v);
         }
     }
-    resolve_system_proxy_for_url(url.as_str())
+    resolve_system_proxy_cached(url)
+}
+
+fn resolve_system_proxy_cached(url: &reqwest::Url) -> Option<String> {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+
+    const CACHE_TTL: Duration = Duration::from_secs(15);
+    const CACHE_MAX: usize = 128;
+
+    type ProxyCacheMap = HashMap<String, (Option<String>, Instant)>;
+    static CACHE: OnceLock<Mutex<ProxyCacheMap>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+
+    let cache_key = format!(
+        "{}://{}:{}",
+        url.scheme(),
+        url.host_str().unwrap_or(""),
+        url.port_or_known_default().unwrap_or(0)
+    );
+    let now = Instant::now();
+    {
+        let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((val, at)) = guard.get(&cache_key)
+            && now.duration_since(*at) < CACHE_TTL
+        {
+            return val.clone();
+        }
+    }
+
+    let resolved = resolve_system_proxy_for_url(url.as_str());
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.len() >= CACHE_MAX {
+        guard.retain(|_, (_, at): &mut (Option<String>, Instant)| now.duration_since(*at) < CACHE_TTL);
+        if guard.len() >= CACHE_MAX {
+            guard.clear();
+        }
+    }
+    guard.insert(cache_key, (resolved.clone(), now));
+    resolved
 }
 
 fn matches_env_no_proxy(url: &reqwest::Url) -> bool {
-    let Ok(raw) = env::var("NO_PROXY") else { return false };
+    let raw = env::var("NO_PROXY")
+        .or_else(|_| env::var("no_proxy"))
+        .ok();
+    let Some(raw) = raw else { return false };
     let Some(host) = url.host_str() else { return false };
     let host = host.trim_matches(['[', ']']).to_ascii_lowercase();
     for item in raw.split(',') {
@@ -2946,6 +3011,8 @@ pub fn command(name: &str, cwd: &Path, extra: &[String]) -> Result<Command> {
                 proxy,
                 classifier_prompt: effective_classifier_prompt(&store.global, p),
                 web_search_model: slots.web_search.map(|(c, m)| (c.id.clone(), m.id.clone())),
+                web_fetch_model: slots.web_fetch.map(|(c, m)| (c.id.clone(), m.id.clone())),
+                haiku_explicit: slots.tiers[3].is_some(),
                 compact_model: slots.compact.map(|(c, m)| (c.id.clone(), m.id.clone())),
                 usage: Some(crate::gateway::UsageContext {
                     profile: p.name.clone(),
@@ -2987,6 +3054,10 @@ pub fn command(name: &str, cwd: &Path, extra: &[String]) -> Result<Command> {
         exclude_paths.push(global_md);
     }
     cli_settings.insert("claudeMdExcludes".into(), serde_json::json!(exclude_paths));
+    if store.global.skip_web_fetch_preflight {
+        // 跳过 WebFetch 抓取前向 api.anthropic.com/api/web/domain_info 的域名预检（2.1.330 实测有效）。
+        cli_settings.insert("skipWebFetchPreflight".into(), Value::Bool(true));
+    }
     if let Conn::Aggregate(cards, _) = &conn {
         cli_settings.insert("modelPicker".into(), model_picker(cards));
     }
@@ -3288,6 +3359,17 @@ mod tests {
     }
 
     #[test]
+    fn skip_web_fetch_preflight_defaults_true_and_roundtrips() {
+        let global: Global = serde_json::from_str("{}").unwrap();
+        assert!(global.skip_web_fetch_preflight);
+        assert_eq!(serde_json::to_value(&global).unwrap()["skipWebFetchPreflight"], true);
+
+        let off: Global = serde_json::from_str(r#"{"skipWebFetchPreflight": false}"#).unwrap();
+        assert!(!off.skip_web_fetch_preflight);
+        assert_eq!(serde_json::to_value(&off).unwrap()["skipWebFetchPreflight"], false);
+    }
+
+    #[test]
     fn parses_npm_cmd_wrapper_script() {
         let npm_shim = r#"@ECHO off
 GOTO start
@@ -3489,31 +3571,40 @@ CALL :find_dp0
         p.web_search_model = Pick { card: "b".into(), id: "missing".into() };
         assert!(resolve(&store, &p).is_err());
 
-        // 直连模式：忽略残留的 web_search_model 与 compact_model，不误报错
+        // 直连模式：忽略残留的 web_search_model、web_fetch_model 与 compact_model，不误报错
+        p.web_fetch_model = Pick { card: "b".into(), id: "missing".into() };
         p.compact_model = Pick { card: "b".into(), id: "missing".into() };
         p.mode = Mode::Direct;
         p.card = "a".into();
         match resolve(&store, &p).unwrap() {
             Conn::Direct(_, slots) => {
                 assert!(slots.web_search.is_none());
+                assert!(slots.web_fetch.is_none());
                 assert!(slots.compact.is_none());
             }
             _ => panic!("expected direct"),
         }
 
-        // 聚合模式：合法的跨卡上下文压缩模型位
+        // 聚合模式：合法的跨卡上下文压缩与网页抓取模型位
         p.mode = Mode::Aggregate;
         p.cards = vec!["a".into(), "b".into()];
         p.web_search_model = Pick::default();
+        p.web_fetch_model = Pick { card: "b".into(), id: "search-m".into() };
         p.compact_model = Pick { card: "b".into(), id: "search-m".into() };
         match resolve(&store, &p).unwrap() {
             Conn::Aggregate(_, slots) => {
+                let (c, m) = slots.web_fetch.expect("应解析出网页抓取模型位");
+                assert_eq!(c.id, "b");
+                assert_eq!(m.id, "search-m");
                 let (c, m) = slots.compact.expect("应解析出上下文压缩模型位");
                 assert_eq!(c.id, "b");
                 assert_eq!(m.id, "search-m");
             }
             _ => panic!("expected aggregate"),
         }
+        p.web_fetch_model = Pick { card: "b".into(), id: "missing".into() };
+        assert!(resolve(&store, &p).is_err());
+        p.web_fetch_model = Pick::default();
         p.compact_model = Pick { card: "b".into(), id: "missing".into() };
         assert!(resolve(&store, &p).is_err());
     }

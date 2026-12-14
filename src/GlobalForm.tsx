@@ -320,6 +320,19 @@ export default function GlobalForm({ state, focusTarget, skipEnter = false, getV
                     />
                   }
                 />
+                <SettingRow
+                  itemId="general:skip-web-fetch-preflight"
+                  title="跳过 WebFetch 域名预检"
+                  tipCode="skipWebFetchPreflight"
+                  tip="开启后通过 --settings 传入 skipWebFetchPreflight: true，避免每次 WebFetch 抓取网页前访问 api.anthropic.com/api/web/domain_info 做域名黑名单检查（2.1.330 实测有效）"
+                  control={
+                    <ToggleSwitch
+                      checked={form.skipWebFetchPreflight}
+                      onChange={(v) => setForm({ ...form, skipWebFetchPreflight: v })}
+                      label="跳过 WebFetch 域名预检"
+                    />
+                  }
+                />
               </div>
             </motion.div>
           )}

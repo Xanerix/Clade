@@ -28,6 +28,7 @@ CLAUDE.md
 
 # Local prompt samples / docs
 docs/
+sample/
 
 # Go sidecar 构建产物
 src-tauri/resources/agy-proxy.exe*

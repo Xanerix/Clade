@@ -32,6 +32,7 @@ export type Global = {
   systemReminderPolicy?: PromptPolicy | null;
   inheritClaudeMd: boolean;
   skipPermissions: boolean;
+  skipWebFetchPreflight: boolean;
 };
 
 export type Auth = "bearer" | "x-api-key";
@@ -130,6 +131,7 @@ export type Profile = {
   models: Record<SlotKey, Pick>;
   classifierModel: Pick;
   webSearchModel: Pick;
+  webFetchModel: Pick;
   compactModel: Pick;
   classifierPrompt: string | null;
   systemPromptPolicy?: PromptPolicy | null;
@@ -243,6 +245,7 @@ export const blankProfile = (): Profile => ({
   models: Object.fromEntries(SLOT_KEYS.map((k) => [k, blankPick()])) as Record<SlotKey, Pick>,
   classifierModel: blankPick(),
   webSearchModel: blankPick(),
+  webFetchModel: blankPick(),
   compactModel: blankPick(),
   classifierPrompt: null,
   systemPromptPolicy: null,

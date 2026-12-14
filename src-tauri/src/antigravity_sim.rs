@@ -1,22 +1,23 @@
-//! 模拟真实 agy CLI 1.5.20 的 v1internal 请求。
+//! 模拟真实 agy CLI 1.5.27 的 v1internal 请求。
 //!
-//! 原生 systemInstruction 与 15 个工具声明来自 2026-12-01 对本机 agy 的抓包，
+//! 原生 systemInstruction 与 15 个工具声明来自对本机 agy 1.5.27 的抓包，
 //! 编译期嵌入 `resources/antigravity/`。不依赖 tauri。
 
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 /// 真实 agy 请求里固定的 project 标识（consumer 账号）。
 pub const PROJECT: &str = "aicode-consumers";
-/// agy 1.5.20 的 client changelist，出现在 User-Agent 的 `cl=` 里。
-pub const CLIENT_CHANGELIST: &str = "1031873201";
+/// agy 1.5.27 的 client changelist，出现在 User-Agent 的 `cl=` 里。
+pub const CLIENT_CHANGELIST: &str = "1039158183";
 
 const SYSTEM_PROMPT_TEMPLATE: &str =
-    include_str!("../resources/antigravity/system-prompt-1.5.20.txt");
+    include_str!("../resources/antigravity/system-prompt-1.5.27.txt");
 const NATIVE_TOOLS_JSON: &str =
-    include_str!("../resources/antigravity/tools-1.5.20.json");
+    include_str!("../resources/antigravity/tools-1.5.27.json");
 const COMPACT_PROMPT_TEMPLATE: &str =
     include_str!("../resources/antigravity/compact-prompt.txt");
 
@@ -136,15 +137,29 @@ fn string_field(v: &Value, key: &str) -> Option<String> {
     v.get(key).and_then(Value::as_str).map(str::to_string)
 }
 
+/// 兼容 Protobuf Struct 反序列化出的浮点整数（如 `100.0`），避免静默丢失行号与超时。
 fn number_field(v: &Value, key: &str) -> Option<u64> {
-    v.get(key).and_then(Value::as_u64)
+    let val = v.get(key)?;
+    if let Some(u) = val.as_u64() {
+        return Some(u);
+    }
+    if let Some(f) = val.as_f64()
+        && f.is_finite()
+        && f >= 0.0
+        && f.fract() == 0.0
+        && f <= u64::MAX as f64
+    {
+        return Some(f as u64);
+    }
+    None
 }
 
 /// Claude Code 工具调用 → agy 原生工具调用（历史多轮回传时用）。
+/// 命中已知 Claude 工具名时始终映射为 agy 工具名（缺失字段以空串兜底），避免历史残缺调用泄漏原生 Claude 工具名。
 pub fn claude_tool_to_agy(name: &str, input: &Value) -> Option<(String, Value)> {
     match name {
         "Read" => {
-            let path = string_field(input, "file_path")?;
+            let path = string_field(input, "file_path").unwrap_or_default();
             let mut out = Map::new();
             out.insert("Path".into(), json!(path));
             // Claude Code 的 offset 是 1-based 行号，0 会被当作第 1 行。
@@ -159,26 +174,22 @@ pub fn claude_tool_to_agy(name: &str, input: &Value) -> Option<(String, Value)> 
             }
             Some(("read_file".into(), Value::Object(out)))
         }
-        "Write" => {
-            Some((
-                "write_file".into(),
-                json!({
-                    "Path": string_field(input, "file_path")?,
-                    "Content": string_field(input, "content")?,
-                    "Overwrite": true,
-                }),
-            ))
-        }
-        "Edit" => {
-            Some((
-                "edit_file".into(),
-                json!({
-                    "Path": string_field(input, "file_path")?,
-                    "Target": string_field(input, "old_string")?,
-                    "Replacement": string_field(input, "new_string")?,
-                }),
-            ))
-        }
+        "Write" => Some((
+            "write_file".into(),
+            json!({
+                "Path": string_field(input, "file_path").unwrap_or_default(),
+                "Content": string_field(input, "content").unwrap_or_default(),
+                "Overwrite": true,
+            }),
+        )),
+        "Edit" => Some((
+            "edit_file".into(),
+            json!({
+                "Path": string_field(input, "file_path").unwrap_or_default(),
+                "Target": string_field(input, "old_string").unwrap_or_default(),
+                "Replacement": string_field(input, "new_string").unwrap_or_default(),
+            }),
+        )),
         "Bash" => {
             let background = input.get("run_in_background").and_then(Value::as_bool).unwrap_or(false);
             let wait = if background {
@@ -189,7 +200,7 @@ pub fn claude_tool_to_agy(name: &str, input: &Value) -> Option<(String, Value)> 
             Some((
                 "run_command".into(),
                 json!({
-                    "CommandLine": string_field(input, "command")?,
+                    "CommandLine": string_field(input, "command").unwrap_or_default(),
                     "toolSummary": string_field(input, "description").unwrap_or_else(|| "Run command".into()),
                     "WaitMsBeforeAsync": wait,
                     "IsDaemon": background,
@@ -198,7 +209,7 @@ pub fn claude_tool_to_agy(name: &str, input: &Value) -> Option<(String, Value)> 
         }
         "WebSearch" | "web_search" => Some((
             "search_web".into(),
-            json!({ "query": string_field(input, "query")? }),
+            json!({ "query": string_field(input, "query").unwrap_or_default() }),
         )),
         _ => None,
     }
@@ -236,19 +247,39 @@ pub fn agy_tool_to_claude(name: &str, args: &Value) -> Option<(String, Value)> {
                 "Write".into(),
                 json!({
                     "file_path": string_field(args, "Path")?,
-                    "content": string_field(args, "Content")?,
+                    "content": string_field(args, "Content").unwrap_or_default(),
                 }),
             ))
         }
-        "edit_file" => Some((
-            "Edit".into(),
-            json!({
-                "file_path": string_field(args, "Path")?,
-                "old_string": string_field(args, "Target")?,
-                "new_string": string_field(args, "Replacement")?,
-                "replace_all": true,
-            }),
-        )),
+        "edit_file" => {
+            let path = string_field(args, "Path")?;
+            let (target, replacement) = if let Some(target) = string_field(args, "Target") {
+                (target, string_field(args, "Replacement").unwrap_or_default())
+            } else if let Some(edits) = args.get("Edits").and_then(Value::as_array) {
+                // agy 1.5.27 新增 Edits 批量数组；Claude Code Edit 仅支持单次替换，
+                // 仅当只有 1 项时无损映射，多项时拒绝映射避免静默丢弃后续修改。
+                if edits.len() != 1 {
+                    return None;
+                }
+                let item = &edits[0];
+                (
+                    string_field(item, "Target")?,
+                    string_field(item, "Replacement").unwrap_or_default(),
+                )
+            } else {
+                return None;
+            };
+            Some((
+                "Edit".into(),
+                json!({
+                    "file_path": path,
+                    "old_string": target,
+                    // 模型删除代码时可能省略 Replacement 或传 null，默认空串避免泄漏 edit_file 工具名
+                    "new_string": replacement,
+                    "replace_all": true,
+                }),
+            ))
+        }
         "run_command" => {
             let background = args.get("IsDaemon").and_then(Value::as_bool).unwrap_or(false);
             let mut out = Map::new();
@@ -304,7 +335,7 @@ Artifact Directory Path: {artifact}\n\
         .replace("{{USER_INFORMATION}}", &user_information);
     out.push_str(
         "\n<tool_scope>\n\
-Only the tools listed in this request's functionDeclarations are available. Do not call tools that are not declared here. Do not use the write_file Append parameter; it is not supported in this session.\n\
+Only the tools listed in this request's functionDeclarations are available. Do not call tools that are not declared here. Do not use the write_file Append parameter; it is not supported in this session. Do not use the edit_file Edits parameter; make one Target/Replacement edit per call instead.\n\
 </tool_scope>\n",
     );
     if let Some(extra) = ctx.extra_system.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
@@ -320,23 +351,91 @@ Only the tools listed in this request's functionDeclarations are available. Do n
     out
 }
 
+/// 将上游模型 ID 转成 agy `<USER_SETTINGS_CHANGE>` 使用的人类可读展示名。
+/// 例如：`gemini-4-hydrogen-low` → `Gemini 4 Hydrogen (Low)`、`claude-opus-5-5-high` → `Claude Opus 5.5 (High)`。
+pub fn model_display_name(model: &str) -> String {
+    let m = normalize_model_name(model);
+    let (base, effort) = if let Some(b) = m.strip_suffix("-extra-low") {
+        (b, Some("Extra Low"))
+    } else if let Some(b) = m.strip_suffix("-minimal") {
+        (b, Some("Minimal"))
+    } else if let Some(b) = m.strip_suffix("-xhigh") {
+        (b, Some("XHigh"))
+    } else if let Some(b) = m.strip_suffix("-medium") {
+        (b, Some("Medium"))
+    } else if let Some(b) = m.strip_suffix("-high") {
+        (b, Some("High"))
+    } else if let Some(b) = m.strip_suffix("-low") {
+        (b, Some("Low"))
+    } else if let Some(b) = m.strip_suffix("-max") {
+        (b, Some("Max"))
+    } else if let Some(b) = m.strip_suffix("-disabled") {
+        (b, None)
+    } else {
+        (m.as_str(), None)
+    };
+    let base = base.strip_suffix("-tiered").unwrap_or(base);
+    let tokens: Vec<&str> = base.split('-').filter(|t| !t.is_empty()).collect();
+    let mut parts: Vec<String> = Vec::with_capacity(tokens.len());
+    let mut i = 0;
+    while i < tokens.len() {
+        let tok = tokens[i];
+        if tok.len() == 1
+            && tok.as_bytes()[0].is_ascii_digit()
+            && i + 1 < tokens.len()
+            && tokens[i + 1].len() == 1
+            && tokens[i + 1].as_bytes()[0].is_ascii_digit()
+        {
+            parts.push(format!("{}.{}", tok, tokens[i + 1]));
+            i += 2;
+            continue;
+        }
+        let mut chars = tok.chars();
+        if let Some(first) = chars.next() {
+            let mut word = String::with_capacity(tok.len());
+            word.push(first.to_ascii_uppercase());
+            word.push_str(chars.as_str());
+            parts.push(word);
+        }
+        i += 1;
+    }
+    let name = if parts.is_empty() {
+        model.trim().to_string()
+    } else {
+        parts.join(" ")
+    };
+    match effort {
+        Some(e) => format!("{name} ({e})"),
+        None => name,
+    }
+}
+
 /// 仅当 `contents` 末尾是纯文本 user 消息（不含 `functionResponse`）时，将其包成 agy 的
 /// `<USER_REQUEST>` + 当前时间元数据；不回扫历史 user 消息，避免工具循环反复改写旧消息时间戳击穿前缀缓存。
 pub fn wrap_user_contents(inner: &mut Value) {
+    wrap_user_contents_with_model_change(inner, None);
+}
+
+/// 同 [`wrap_user_contents`]；若提供 `model_change`（`(上次模型, 本次模型)`），在首轮或切模型时
+/// 追加 agy 1.5.27 的 `<USER_SETTINGS_CHANGE>` 段。返回是否实际包装了末尾用户文本。
+pub fn wrap_user_contents_with_model_change(
+    inner: &mut Value,
+    model_change: Option<(Option<&str>, &str)>,
+) -> bool {
     let Some(contents) = inner.get_mut("contents").and_then(Value::as_array_mut) else {
-        return;
+        return false;
     };
     let Some(item) = contents.last_mut() else {
-        return;
+        return false;
     };
     if item.get("role").and_then(Value::as_str) != Some("user") {
-        return;
+        return false;
     }
     let Some(parts) = item.get_mut("parts").and_then(Value::as_array_mut) else {
-        return;
+        return false;
     };
     if parts.iter().any(|p| p.get("functionResponse").is_some()) {
-        return;
+        return false;
     }
     // Claude Code 常把 <system-reminder>（含带 id 属性的变体）放在 parts[0]、用户输入放在后面，跳过 reminder 与摘要块。
     let Some(part) = parts.iter_mut().rev().find(|p| {
@@ -348,28 +447,39 @@ pub fn wrap_user_contents(inner: &mut Value) {
                 && !t.starts_with("<CONTEXT_SUMMARY>")
         })
     }) else {
-        return;
+        return false;
     };
     let Some(text) = part.get("text").and_then(Value::as_str) else {
-        return;
+        return false;
     };
     if text.trim_start().starts_with("<USER_REQUEST>") {
-        return;
+        return false;
     }
     let now = chrono::Local::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, false);
-    part["text"] = json!(format!(
+    let mut wrapped = format!(
         "<USER_REQUEST>\n{text}\n</USER_REQUEST>\n\
 <ADDITIONAL_METADATA>\nThe current local time is: {now}.\n</ADDITIONAL_METADATA>"
-    ));
+    );
+    if let Some((prev_model, curr_model)) = model_change {
+        let from_name = prev_model
+            .map(model_display_name)
+            .unwrap_or_else(|| "None".to_string());
+        let to_name = model_display_name(curr_model);
+        wrapped.push_str(&format!(
+            "\n<USER_SETTINGS_CHANGE>\n\
+The user changed setting `Model Selection` from {from_name} to {to_name}. No need to comment on this change if the user doesn't ask about it. If reporting what model you are, please use a human readable name instead of the exact string.\n\
+</USER_SETTINGS_CHANGE>"
+        ));
+    }
+    part["text"] = json!(wrapped);
+    true
 }
 
-/// 在字符串中查找下一处 `<tag>` / `<tag ...>` 到 `</tag>` / `</tag ...>` 的字节区间。
-/// 若打开标签未闭合，则截断到字符串末尾。
-fn find_xml_tag_span(text: &str, tag: &str) -> Option<(usize, usize)> {
-    let open_prefix = format!("<{tag}");
-    let close_prefix = format!("</{tag}");
+/// 在字符串中查找下一处闭合的 `<tag>` / `<tag ...>` 到 `</tag>` / `</tag ...>` 的字节区间。
+/// 未闭合的标签（例如代码中讨论的字面量）不截断后续正文，直接跳过。
+fn find_xml_tag_span_prefixed(text: &str, open_prefix: &str, close_prefix: &str) -> Option<(usize, usize)> {
     let mut search_from = 0;
-    while let Some(rel) = text[search_from..].find(&open_prefix) {
+    while let Some(rel) = text[search_from..].find(open_prefix) {
         let start = search_from + rel;
         let after_name = start + open_prefix.len();
         let next_byte = text.as_bytes().get(after_name).copied();
@@ -377,12 +487,10 @@ fn find_xml_tag_span(text: &str, tag: &str) -> Option<(usize, usize)> {
             search_from = after_name;
             continue;
         }
-        let Some(open_end_rel) = text[after_name..].find('>') else {
-            return Some((start, text.len()));
-        };
+        let open_end_rel = text[after_name..].find('>')?;
         let body_start = after_name + open_end_rel + 1;
         let mut close_search = body_start;
-        while let Some(crel) = text[close_search..].find(&close_prefix) {
+        while let Some(crel) = text[close_search..].find(close_prefix) {
             let cstart = close_search + crel;
             let cafter = cstart + close_prefix.len();
             let cnext = text.as_bytes().get(cafter).copied();
@@ -393,7 +501,8 @@ fn find_xml_tag_span(text: &str, tag: &str) -> Option<(usize, usize)> {
             }
             close_search = cafter;
         }
-        return Some((start, text.len()));
+        // 未找到合法闭合标签，跳过此未闭合打开标签继续向后查找，避免截断用户正文。
+        search_from = body_start;
     }
     None
 }
@@ -406,7 +515,9 @@ pub fn strip_all_system_reminder_tags(text: &str) -> Option<String> {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     let mut changed = false;
-    while let Some((start, end)) = find_xml_tag_span(rest, "system-reminder") {
+    while let Some((start, end)) =
+        find_xml_tag_span_prefixed(rest, "<system-reminder", "</system-reminder")
+    {
         changed = true;
         out.push_str(&rest[..start]);
         rest = &rest[end..];
@@ -418,10 +529,10 @@ pub fn strip_all_system_reminder_tags(text: &str) -> Option<String> {
     Some(out.trim().to_string())
 }
 
-fn strip_xml_tag_blocks(text: &str, tag: &str) -> String {
+fn strip_xml_tag_blocks_prefixed(text: &str, open_prefix: &str, close_prefix: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
-    while let Some((start, end)) = find_xml_tag_span(rest, tag) {
+    while let Some((start, end)) = find_xml_tag_span_prefixed(rest, open_prefix, close_prefix) {
         out.push_str(&rest[..start]);
         rest = &rest[end..];
     }
@@ -429,25 +540,43 @@ fn strip_xml_tag_blocks(text: &str, tag: &str) -> String {
     out
 }
 
-fn strip_matching_system_reminders(text: &str, pred: impl Fn(&str) -> bool) -> String {
+fn strip_matching_system_reminders(text: &str, pred: impl Fn(&str) -> bool) -> Option<String> {
+    if !text.contains("<system-reminder") {
+        return None;
+    }
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
-    while let Some((start, end)) = find_xml_tag_span(rest, "system-reminder") {
+    let mut changed = false;
+    while let Some((start, end)) =
+        find_xml_tag_span_prefixed(rest, "<system-reminder", "</system-reminder")
+    {
         out.push_str(&rest[..start]);
         let block = &rest[start..end];
-        if !pred(block) {
+        if pred(block) {
+            changed = true;
+        } else {
             out.push_str(block);
         }
         rest = &rest[end..];
     }
+    if !changed {
+        return None;
+    }
     out.push_str(rest);
-    out
+    Some(out)
 }
 
 fn is_compact_user_text(text: &str) -> bool {
     let has_prefix = text.trim_start().starts_with(COMPACT_USER_PREFIX)
         || text.contains(&format!("\n{COMPACT_USER_PREFIX}"));
     has_prefix && (text.contains(COMPACT_TASK_MARKER) || text.contains(COMPACT_REMINDER_MARKER))
+}
+
+/// 找到最后一条非 `system` 消息的索引（Claude Code 可能在压缩 `user` 消息之后追加
+/// `{"role":"system","content":"ToolSearch is no longer available..."}` 之类尾部系统提示）。
+fn last_non_system_msg_index(msgs: &[Value]) -> Option<usize> {
+    msgs.iter()
+        .rposition(|m| m.get("role").and_then(Value::as_str) != Some("system"))
 }
 
 /// 判断请求是否为 Claude Code 的上下文压缩请求（手动 `/compact`、自动压缩、reactive 压缩、局部压缩）。
@@ -464,7 +593,10 @@ pub fn is_compact_request(v: &Value) -> bool {
     if system_matches {
         return true;
     }
-    let Some(last) = v.get("messages").and_then(Value::as_array).and_then(|m| m.last()) else {
+    let Some(msgs) = v.get("messages").and_then(Value::as_array) else {
+        return false;
+    };
+    let Some(last) = last_non_system_msg_index(msgs).and_then(|i| msgs.get(i)) else {
         return false;
     };
     if last.get("role").and_then(Value::as_str) != Some("user") {
@@ -517,7 +649,9 @@ fn rewrite_compact_user_text(text: &str, upstream_model: &str) -> Option<String>
     } else {
         return None;
     };
-    let leading = sanitize_claude_artifacts_in_text(&text[..start_pos], upstream_model);
+    let leading_slice = &text[..start_pos];
+    let leading_owned = sanitize_claude_artifacts_in_text(leading_slice, upstream_model);
+    let leading = leading_owned.as_deref().unwrap_or(leading_slice);
     let compact_part = &text[start_pos..];
     let extra = extract_compact_additional_instructions(compact_part);
     let agy_prompt = build_compact_prompt(extra.as_deref());
@@ -531,9 +665,12 @@ fn rewrite_compact_user_text(text: &str, upstream_model: &str) -> Option<String>
 fn rewrite_post_compact_continuation(text: &str) -> Option<String> {
     let header_pos = text.find(COMPACT_CONTINUATION_HEADER)?;
     let before = text[..header_pos].trim();
-    let mut body = text[header_pos + COMPACT_CONTINUATION_HEADER.len()..].to_string();
-    body = strip_matching_system_reminders(&body, |b| b.contains("tools-used-before-summary"));
-    body = strip_xml_tag_blocks(&body, "tools-used-before-summary");
+    let raw_body = &text[header_pos + COMPACT_CONTINUATION_HEADER.len()..];
+    let mut body = strip_matching_system_reminders(raw_body, |b| b.contains("tools-used-before-summary"))
+        .unwrap_or_else(|| raw_body.to_string());
+    if body.contains("<tools-used-before-summary") {
+        body = strip_xml_tag_blocks_prefixed(&body, "<tools-used-before-summary", "</tools-used-before-summary");
+    }
     body = body.replace(COMPACT_TRANSCRIPT_NOTE, "");
     // 移除含 .clade / .claude transcript 绝对路径的整行提示
     let filtered_lines: Vec<&str> = body
@@ -561,78 +698,130 @@ The following is a summary of the conversation history that has been truncated t
     }
 }
 
-fn sanitize_claude_artifacts_in_text(text: &str, upstream_model: &str) -> String {
-    let mut s = if let Some(rewritten) = rewrite_post_compact_continuation(text) {
-        rewritten
+const CLAUDE_COMMAND_TAGS: [(&str, &str); 6] = [
+    ("<local-command-caveat", "</local-command-caveat"),
+    ("<command-name", "</command-name"),
+    ("<command-message", "</command-message"),
+    ("<command-args", "</command-args"),
+    ("<local-command-stdout", "</local-command-stdout"),
+    ("<tools-used-before-summary", "</tools-used-before-summary"),
+];
+
+/// 返回 `Some(cleaned)` 表示内容有变动（可能变空）；返回 `None` 表示无需修改（零分配快路径）。
+fn sanitize_claude_artifacts_in_text(text: &str, upstream_model: &str) -> Option<String> {
+    // 快路径：绝大多数历史文本不含任何待清洗标记且首尾无空白，直接零分配跳过。
+    let has_angle = text.as_bytes().contains(&b'<');
+    let has_powered = text.contains(POWERED_BY_CLAUDE_PREFIX);
+    let has_continuation = text.contains(COMPACT_CONTINUATION_HEADER);
+    if !has_angle && !has_powered && !has_continuation {
+        let trimmed = text.trim();
+        return if trimmed.len() == text.len() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        };
+    }
+
+    let mut owned: Option<String> = if has_continuation {
+        rewrite_post_compact_continuation(text)
     } else {
-        text.to_string()
+        None
     };
 
     // 剥离包含 Claude Code 明确指纹的 <system-reminder> 块，保留 CLAUDE.md 等正常用户指令。
-    s = strip_matching_system_reminders(&s, |block| {
-        block.contains("PostCompact [")
-            || block.contains("Co-Authored-By: Claude Code")
-            || block.contains("Generated with [Claude Code]")
-            || block.contains("tools-used-before-summary")
-    });
+    {
+        let cur = owned.as_deref().unwrap_or(text);
+        if let Some(next) = strip_matching_system_reminders(cur, |block| {
+            block.contains("PostCompact [")
+                || block.contains("Co-Authored-By: Claude Code")
+                || block.contains("Generated with [Claude Code]")
+                || block.contains("tools-used-before-summary")
+        }) {
+            owned = Some(next);
+        }
+    }
 
     // 剥离 Claude Code 命令行专属标签（如手动触发 /compact 或 /clear 留下的记录）
-    for tag in [
-        "local-command-caveat",
-        "command-name",
-        "command-message",
-        "command-args",
-        "local-command-stdout",
-        "tools-used-before-summary",
-    ] {
-        if s.contains(&format!("<{tag}")) {
-            s = strip_xml_tag_blocks(&s, tag);
+    for (open_prefix, close_prefix) in CLAUDE_COMMAND_TAGS {
+        let cur = owned.as_deref().unwrap_or(text);
+        if cur.contains(open_prefix) {
+            let next = strip_xml_tag_blocks_prefixed(cur, open_prefix, close_prefix);
+            if next != cur {
+                owned = Some(next);
+            }
         }
     }
 
     // 替换网关伪造的 cl-claude-* 模型名（避免暴露 clade 路由前缀）
-    if s.contains(POWERED_BY_CLAUDE_PREFIX) {
-        let mut lines: Vec<String> = Vec::new();
-        for line in s.lines() {
-            if line.trim_start().starts_with(POWERED_BY_CLAUDE_PREFIX) {
-                lines.push(format!("You are powered by the model {upstream_model}."));
-            } else {
-                lines.push(line.to_string());
+    {
+        let cur = owned.as_deref().unwrap_or(text);
+        if cur.contains(POWERED_BY_CLAUDE_PREFIX) {
+            let mut out = String::with_capacity(cur.len());
+            for (i, line) in cur.lines().enumerate() {
+                if i > 0 {
+                    out.push('\n');
+                }
+                if line.trim_start().starts_with(POWERED_BY_CLAUDE_PREFIX) {
+                    out.push_str("You are powered by the model ");
+                    out.push_str(upstream_model);
+                    out.push('.');
+                } else {
+                    out.push_str(line);
+                }
             }
+            owned = Some(out);
         }
-        s = lines.join("\n");
     }
 
-    s.trim().to_string()
+    match owned {
+        Some(s) => Some(s.trim().to_string()),
+        None => {
+            let trimmed = text.trim();
+            if trimmed.len() == text.len() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        }
+    }
 }
 
 /// 发往 Antigravity 前清洗 `messages` 中的 Claude Code 专属压缩提示词、压缩续接模板与命令行/署名指纹。
+/// 仅作用于 `user` 消息，不误伤 `assistant` 回复里的代码示例或引用。
 pub fn sanitize_antigravity_messages(v: &mut Value, is_compact: bool, upstream_model: &str) {
     let Some(msgs) = v.get_mut("messages").and_then(Value::as_array_mut) else {
         return;
     };
-    let last_idx = msgs.len().saturating_sub(1);
+    let last_non_sys_idx = last_non_system_msg_index(msgs);
     let mut next_msgs = Vec::with_capacity(msgs.len());
 
     for (idx, mut msg) in msgs.drain(..).enumerate() {
-        let is_last_user =
-            is_compact && idx == last_idx && msg.get("role").and_then(Value::as_str) == Some("user");
+        let is_user = msg.get("role").and_then(Value::as_str) == Some("user");
+        if !is_user {
+            next_msgs.push(msg);
+            continue;
+        }
+        let is_last_user = is_compact && last_non_sys_idx == Some(idx);
         let mut keep_msg = true;
 
         if let Some(content) = msg.get_mut("content") {
             match content {
                 Value::String(s) => {
-                    let next = if is_last_user
+                    let updated = if is_last_user
                         && let Some(rewritten) = rewrite_compact_user_text(s, upstream_model)
                     {
-                        rewritten
+                        Some(rewritten)
                     } else {
                         sanitize_claude_artifacts_in_text(s, upstream_model)
                     };
-                    if next.is_empty() {
+                    if let Some(next) = updated {
+                        if next.is_empty() {
+                            keep_msg = false;
+                        } else {
+                            *s = next;
+                        }
+                    } else if s.is_empty() {
                         keep_msg = false;
-                    } else {
-                        *s = next;
                     }
                 }
                 Value::Array(blocks) => {
@@ -641,17 +830,21 @@ pub fn sanitize_antigravity_messages(v: &mut Value, is_compact: bool, upstream_m
                         if b.get("type").and_then(Value::as_str) == Some("text")
                             && let Some(t) = b.get("text").and_then(Value::as_str)
                         {
-                            let next = if is_last_user
+                            let updated = if is_last_user
                                 && let Some(rewritten) = rewrite_compact_user_text(t, upstream_model)
                             {
-                                rewritten
+                                Some(rewritten)
                             } else {
                                 sanitize_claude_artifacts_in_text(t, upstream_model)
                             };
-                            if next.is_empty() {
+                            if let Some(next) = updated {
+                                if next.is_empty() {
+                                    continue;
+                                }
+                                b["text"] = Value::String(next);
+                            } else if t.is_empty() {
                                 continue;
                             }
-                            b["text"] = Value::String(next);
                         }
                         new_blocks.push(b);
                     }
@@ -673,11 +866,16 @@ pub fn sanitize_antigravity_messages(v: &mut Value, is_compact: bool, upstream_m
     *msgs = next_msgs;
 }
 
+const SESSION_REGISTRY_MAX_ENTRIES: usize = 1024;
+const SESSION_REGISTRY_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+
 /// 同一会话稳定的 cascade / trajectory ID，以及递增的 step。
 pub struct SessionIds {
     pub cascade_id: String,
     pub trajectory_id: String,
     pub step: u64,
+    last_model: Option<String>,
+    last_used: Instant,
 }
 
 pub struct SessionRegistry(Mutex<HashMap<String, SessionIds>>);
@@ -690,16 +888,60 @@ impl Default for SessionRegistry {
 
 impl SessionRegistry {
     /// 返回 `(cascade_id, trajectory_id, step)`；step 从 0 开始并递增。
+    /// 命中已有会话时零额外 key 分配；超容量或过期自动淘汰，防止长期运行内存无限增长。
     pub fn next(&self, session_key: &str) -> (String, String, u64) {
-        let mut map = self.0.lock().unwrap();
-        let ids = map.entry(session_key.to_string()).or_insert_with(|| SessionIds {
-            cascade_id: uuid::Uuid::new_v4().to_string(),
-            trajectory_id: uuid::Uuid::new_v4().to_string(),
-            step: 0,
-        });
-        let step = ids.step;
-        ids.step = ids.step.saturating_add(1);
-        (ids.cascade_id.clone(), ids.trajectory_id.clone(), step)
+        let mut map = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        if let Some(ids) = map.get_mut(session_key) {
+            let step = ids.step;
+            ids.step = ids.step.saturating_add(1);
+            ids.last_used = now;
+            return (ids.cascade_id.clone(), ids.trajectory_id.clone(), step);
+        }
+        if map.len() >= SESSION_REGISTRY_MAX_ENTRIES {
+            map.retain(|_, v| now.duration_since(v.last_used) <= SESSION_REGISTRY_TTL);
+            if map.len() >= SESSION_REGISTRY_MAX_ENTRIES
+                && let Some(oldest_key) = map
+                    .iter()
+                    .min_by_key(|(_, v)| v.last_used)
+                    .map(|(k, _)| k.clone())
+            {
+                map.remove(&oldest_key);
+            }
+        }
+        let cascade_id = uuid::Uuid::new_v4().to_string();
+        let trajectory_id = uuid::Uuid::new_v4().to_string();
+        map.insert(
+            session_key.to_string(),
+            SessionIds {
+                cascade_id: cascade_id.clone(),
+                trajectory_id: trajectory_id.clone(),
+                step: 1,
+                last_model: None,
+                last_used: now,
+            },
+        );
+        (cascade_id, trajectory_id, 0)
+    }
+
+    /// 检查当前会话的模型是否发生变化；若尚未记录或与上次不同，返回 `Some(上次模型)`（首次为 `Some(None)`），
+    /// 供调用方生成 `<USER_SETTINGS_CHANGE>`。仅在成功包装用户消息后再调用 [`commit_model`] 写入。
+    pub fn pending_model_change(&self, session_key: &str, model: &str) -> Option<Option<String>> {
+        let map = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = map.get(session_key).and_then(|ids| ids.last_model.as_deref());
+        if prev == Some(model) {
+            None
+        } else {
+            Some(prev.map(String::from))
+        }
+    }
+
+    /// 记录会话当前已向模型宣告过的模型名，避免后续同模型轮次重复追加 `<USER_SETTINGS_CHANGE>`。
+    pub fn commit_model(&self, session_key: &str, model: &str) {
+        let mut map = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ids) = map.get_mut(session_key) {
+            ids.last_model = Some(model.to_string());
+        }
     }
 }
 
@@ -713,13 +955,36 @@ pub fn request_id(cascade_id: &str, trajectory_id: &str, step: u64) -> String {
     )
 }
 
-/// 返回上游 `labels.model_enum` 的已知枚举值。
-/// `MODEL_PLACEHOLDER_M400` 来自 agy 1.5.20 实测抓包，后续升级 agy 版本时需要重新核验。
+fn normalize_model_name(model: &str) -> String {
+    model.rsplit('/').next().unwrap_or(model).trim().to_ascii_lowercase()
+}
+
+/// 返回上游 `labels.model_enum` 的已知枚举值（来自 agy 1.5.20 / 1.5.27 实测抓包与 fetchAvailableModels）。
 pub fn model_enum_for(model: &str) -> Option<&'static str> {
-    if model.to_ascii_lowercase().starts_with("claude-opus-5-5") {
-        Some("MODEL_PLACEHOLDER_M400")
-    } else {
-        None
+    let m = normalize_model_name(model);
+    match m.as_str() {
+        "gemini-4-hydrogen-high" => Some("MODEL_PLACEHOLDER_M525"),
+        "gemini-4-hydrogen-medium" => Some("MODEL_PLACEHOLDER_M526"),
+        "gemini-4-hydrogen-low" => Some("MODEL_PLACEHOLDER_M527"),
+        "gemini-4-hydrogen-xhigh" => Some("MODEL_PLACEHOLDER_M528"),
+        "gemini-4-hydrogen-tiered-high" => Some("MODEL_PLACEHOLDER_M530"),
+        "gemini-4-hydrogen-tiered-xhigh" => Some("MODEL_PLACEHOLDER_M531"),
+        "gemini-4-hydrogen-sonar" => Some("MODEL_PLACEHOLDER_M578"),
+        "gemini-4-neon-disabled" => Some("MODEL_PLACEHOLDER_M536"),
+        "gemini-4-carbon-disabled" => Some("MODEL_PLACEHOLDER_M670"),
+        "claude-opus-5-5-disabled" => Some("MODEL_PLACEHOLDER_M538"),
+        "claude-sonnet-5-5-disabled" => Some("MODEL_PLACEHOLDER_M539"),
+        "gemini-3.5-flash-lite" => Some("MODEL_PLACEHOLDER_M198"),
+        "gemini-3-flash" => Some("MODEL_PLACEHOLDER_M18"),
+        "gemini-3.1-flash-lite" => Some("MODEL_PLACEHOLDER_M50"),
+        "gemini-3.1-flash-image" => Some("MODEL_PLACEHOLDER_M21"),
+        "gemini-3.8-flash-tiered" => Some("MODEL_PLACEHOLDER_M322"),
+        "gemini-nano-banana-3" => Some("MODEL_PLACEHOLDER_M470"),
+        "gemini-2.5-flash" => Some("MODEL_GOOGLE_GEMINI_2_5_FLASH"),
+        "gemini-2.5-flash-lite" => Some("MODEL_GOOGLE_GEMINI_2_5_FLASH_LITE"),
+        "gemini-2.5-flash-thinking" => Some("MODEL_GOOGLE_GEMINI_2_5_FLASH_THINKING"),
+        _ if m.starts_with("claude-opus-5-5") => Some("MODEL_PLACEHOLDER_M400"),
+        _ => None,
     }
 }
 
@@ -760,15 +1025,16 @@ pub fn labels(
     Value::Object(map)
 }
 
+const GEMINI4_MAX_OUTPUT_TOKENS: u64 = 262_144;
 const MODERN_MAX_OUTPUT_TOKENS: u64 = 128_000;
 const LEGACY_MAX_OUTPUT_TOKENS: u64 = 65_536;
 
-/// 判断模型是否支持 Gemini 3+ / agy 1.5.20 的 `thinkingLevel` 与 128K `maxOutputTokens`。
-/// - Gemini 3 及以上（如 `gemini-3.5-flash`、`gemini-4-neon-high`）支持；
-/// - 带 agy 档位后缀（`-low` / `-medium` / `-high` / `-xhigh`）或 `claude-opus-5*` 的 Claude 模型支持；
+/// 判断模型是否支持 Gemini 3+ / agy 1.5.27 的 `thinkingLevel`：
+/// - Gemini 3 及以上（如 `gemini-3.5-flash`、`gemini-4-neon-high`、`gemini-4-hydrogen-low`）支持；
+/// - 带 agy 档位后缀（`-low` / `-medium` / `-high` / `-xhigh` / `-max` / `-minimal`）或 `claude-opus-5*` 的 Claude 模型支持；
 /// - 旧模型（如 `gemini-2.5-pro` / `gemini-2.5-flash` 等）不支持 `thinkingLevel`，且输出上限为 65536。
 pub fn supports_thinking_level_and_128k(model: &str) -> bool {
-    let m = model.rsplit('/').next().unwrap_or(model).trim().to_ascii_lowercase();
+    let m = normalize_model_name(model);
     if crate::convert::requires_gemini_thought_signature(&m) {
         return true;
     }
@@ -778,17 +1044,33 @@ pub fn supports_thinking_level_and_128k(model: &str) -> bool {
             || m.ends_with("-high")
             || m.ends_with("-xhigh")
             || m.ends_with("-max")
+            || m.ends_with("-minimal")
             || m.starts_with("claude-opus-5");
     }
     false
 }
 
-/// 对齐 agy 1.5.24 `backend.effortToThinkingLevel` + `genaisdk.toGenaiThinkingLevel`：
-/// `extra-low → MINIMAL`、`low → LOW`、`medium → MEDIUM`、`high → HIGH`、
+/// 按 agy 1.5.27 `fetchAvailableModels` 实测上限返回现代模型的 `maxOutputTokens`：
+/// - `gemini-4-*`（除 `sonar`）：262144（256K）
+/// - `gemini-3*` / `gemini-4-hydrogen-sonar`：65536（64K）
+/// - 其余现代模型（如 `claude-opus-5*` / `claude-sonnet-5*`）：128000（128K）
+fn modern_max_output_tokens(model: &str) -> u64 {
+    let m = normalize_model_name(model);
+    if m.starts_with("gemini-4") && !m.contains("sonar") {
+        GEMINI4_MAX_OUTPUT_TOKENS
+    } else if m.starts_with("gemini-3") || m.contains("sonar") {
+        LEGACY_MAX_OUTPUT_TOKENS
+    } else {
+        MODERN_MAX_OUTPUT_TOKENS
+    }
+}
+
+/// 对齐 agy 1.5.24+ `backend.effortToThinkingLevel` + `genaisdk.toGenaiThinkingLevel`：
+/// `extra-low / minimal → MINIMAL`、`low → LOW`、`medium → MEDIUM`、`high → HIGH`、
 /// `xhigh → XHIGH`、`max → MAX`。顺序不能变，`-extra-low` 必须先于 `-low` 判断。
 pub fn thinking_level(model: &str) -> &'static str {
-    let m = model.to_ascii_lowercase();
-    if m.ends_with("-extra-low") {
+    let m = normalize_model_name(model);
+    if m.ends_with("-extra-low") || m.ends_with("-minimal") {
         "MINIMAL"
     } else if m.ends_with("-xhigh") {
         "XHIGH"
@@ -806,7 +1088,7 @@ pub fn thinking_level(model: &str) -> &'static str {
 pub fn generation_config(model: &str, include_thoughts: bool, requested_max_tokens: Option<u64>) -> Value {
     let mut gc = Map::new();
     if supports_thinking_level_and_128k(model) {
-        gc.insert("maxOutputTokens".into(), json!(MODERN_MAX_OUTPUT_TOKENS));
+        gc.insert("maxOutputTokens".into(), json!(modern_max_output_tokens(model)));
         if include_thoughts {
             gc.insert(
                 "thinkingConfig".into(),
@@ -859,7 +1141,7 @@ mod tests {
     fn user_agent_matches_agy_cli_format() {
         let ua = user_agent();
         assert!(ua.starts_with("antigravity/cli/"), "{ua}");
-        assert!(ua.contains("(aidev_client; os_type=windows; arch=amd64; cl=1031873201; auth_method=consumer)"), "{ua}");
+        assert!(ua.contains("(aidev_client; os_type=windows; arch=amd64; cl=1039158183; auth_method=consumer)"), "{ua}");
     }
 
     #[test]
@@ -930,6 +1212,22 @@ mod tests {
         assert_eq!(name, "Edit");
         assert_eq!(args["replace_all"], true);
 
+        // agy 1.5.27 的 Edits 批量数组：单项无损映射到 Edit，多项拒绝映射避免丢修改
+        let (name, args) = agy_tool_to_claude(
+            "edit_file",
+            &json!({"Path": "c.rs", "Edits": [{"Target": "x", "Replacement": "y"}]}),
+        )
+        .unwrap();
+        assert_eq!(name, "Edit");
+        assert_eq!(args, json!({"file_path": "c.rs", "old_string": "x", "new_string": "y", "replace_all": true}));
+        assert!(
+            agy_tool_to_claude(
+                "edit_file",
+                &json!({"Path": "c.rs", "Edits": [{"Target": "x", "Replacement": "y"}, {"Target": "a", "Replacement": "b"}]})
+            )
+            .is_none()
+        );
+
         let (name, args) = claude_tool_to_agy(
             "Bash",
             &json!({"command": "cargo test", "description": "Run tests", "timeout": 12000}),
@@ -957,6 +1255,14 @@ mod tests {
         let (c3, t3, _) = registry.next("session-b");
         assert_ne!(c1, c3);
         assert_ne!(t1, t3);
+
+        assert_eq!(registry.pending_model_change("session-a", "gemini-4-hydrogen-low"), Some(None));
+        registry.commit_model("session-a", "gemini-4-hydrogen-low");
+        assert_eq!(registry.pending_model_change("session-a", "gemini-4-hydrogen-low"), None);
+        assert_eq!(
+            registry.pending_model_change("session-a", "claude-opus-5-5-high"),
+            Some(Some("gemini-4-hydrogen-low".to_string()))
+        );
     }
 
     #[test]
@@ -974,6 +1280,8 @@ mod tests {
         assert!(text.contains(r"C:\work"), "{text}");
         assert!(text.contains("conv-1"), "{text}");
         assert!(text.contains("<tool_scope>"), "{text}");
+        assert!(text.contains("<cli_overrides>"), "{text}");
+        assert!(text.contains("<efficient_code_reading>"), "{text}");
         assert!(text.contains(r"Scratchpad directory: C:\tmp"), "{text}");
         assert!(text.contains("<user_information>"), "{text}");
     }
@@ -1023,6 +1331,24 @@ mod tests {
         wrap_user_contents(&mut mixed);
         assert_eq!(mixed["contents"][0]["parts"][0]["text"], "<system-reminder>hint</system-reminder>");
         assert!(mixed["contents"][0]["parts"][2]["text"].as_str().unwrap().starts_with("<USER_REQUEST>"));
+
+        // 首轮 / 切模型附带 <USER_SETTINGS_CHANGE>
+        let mut first_turn = json!({
+            "contents": [{"role": "user", "parts": [{"text": "hi"}]}]
+        });
+        assert!(wrap_user_contents_with_model_change(
+            &mut first_turn,
+            Some((None, "gemini-4-hydrogen-low"))
+        ));
+        let t = first_turn["contents"][0]["parts"][0]["text"].as_str().unwrap();
+        assert!(t.contains("<USER_SETTINGS_CHANGE>"), "{t}");
+        assert!(
+            t.contains("The user changed setting `Model Selection` from None to Gemini 4 Hydrogen (Low)."),
+            "{t}"
+        );
+        assert_eq!(model_display_name("claude-opus-5-5-high"), "Claude Opus 5.5 (High)");
+        assert_eq!(model_display_name("gemini-4-hydrogen-tiered-xhigh"), "Gemini 4 Hydrogen (XHigh)");
+        assert_eq!(model_display_name("gemini-4-neon-disabled"), "Gemini 4 Neon");
     }
 
     #[test]
@@ -1032,16 +1358,20 @@ mod tests {
         assert_eq!(gc["thinkingConfig"]["includeThoughts"], true);
         assert_eq!(gc["thinkingConfig"]["thinkingLevel"], "LOW");
 
+        // Gemini 4（非 sonar）对齐 agy 1.5.27 上限 262144；Gemini 3 系列为 65536
         let gc_g4 = generation_config("gemini-4-neon-high", true, Some(4096));
-        assert_eq!(gc_g4["maxOutputTokens"], 128000);
+        assert_eq!(gc_g4["maxOutputTokens"], 262144);
         assert_eq!(gc_g4["thinkingConfig"]["thinkingLevel"], "HIGH");
 
-        // agy 1.5.24 的档位比 LOW/MEDIUM/HIGH 更细：
+        let gc_g4h = generation_config("gemini-4-hydrogen-low", true, Some(4096));
+        assert_eq!(gc_g4h["maxOutputTokens"], 262144);
+        assert_eq!(gc_g4h["thinkingConfig"]["thinkingLevel"], "LOW");
+
+        // agy 1.5.24+ 的档位比 LOW/MEDIUM/HIGH 更细：
         // extra-low → MINIMAL、xhigh → XHIGH、max → MAX。
-        assert_eq!(
-            generation_config("gemini-3.5-flash-extra-low", true, Some(4096))["thinkingConfig"]["thinkingLevel"],
-            "MINIMAL"
-        );
+        let gc_g35 = generation_config("gemini-3.5-flash-extra-low", true, Some(4096));
+        assert_eq!(gc_g35["maxOutputTokens"], 65536);
+        assert_eq!(gc_g35["thinkingConfig"]["thinkingLevel"], "MINIMAL");
         assert_eq!(
             generation_config("gemini-4-neon-xhigh", true, Some(4096))["thinkingConfig"]["thinkingLevel"],
             "XHIGH"
@@ -1074,7 +1404,8 @@ mod tests {
         assert_eq!(lbl["model_enum"], "MODEL_PLACEHOLDER_M400");
         assert_eq!(lbl["used_claude"], "true");
         assert_eq!(lbl["used_non_gemini_model"], "true");
-        assert!(lbl.get("model_enum").is_some());
+        assert_eq!(model_enum_for("gemini-4-hydrogen-low"), Some("MODEL_PLACEHOLDER_M527"));
+        assert_eq!(model_enum_for("claude-opus-5-5-disabled"), Some("MODEL_PLACEHOLDER_M538"));
         assert!(labels("c", "t", 0, "gemini-4-neon-high", model_enum_for("gemini-4-neon-high"))
             .get("model_enum")
             .is_none());
@@ -1108,6 +1439,32 @@ mod tests {
             ]
         });
         assert!(is_compact_request(&cache_prefix_compact));
+
+        // Path A2: 压缩 user 消息后附带尾部 role: system 提示（如 ToolSearch is no longer available）
+        let compact_with_trailing_system = json!({
+            "system": [{"type": "text", "text": "You are Claude Code."}],
+            "tools": [{"name": "Read", "input_schema": {"type": "object"}}],
+            "messages": [
+                {"role": "user", "content": "fix bug"},
+                {"role": "assistant", "content": "working on it"},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "call_1", "content": "ok"},
+                    {"type": "text", "text": "CRITICAL: Respond with TEXT ONLY. Do NOT call any tools.\n\nYour task is to create a detailed summary of the conversation so far.\n\nREMINDER: Do NOT call any tools."}
+                ]},
+                {"role": "system", "content": "ToolSearch is no longer available. Tools listed earlier as deferred that are still available are declared in full: call them directly."}
+            ]
+        });
+        assert!(is_compact_request(&compact_with_trailing_system));
+
+        // 末尾是非 user（assistant）加 system，不应误判为压缩
+        let assistant_with_trailing_system = json!({
+            "messages": [
+                {"role": "user", "content": "CRITICAL: Respond with TEXT ONLY. Do NOT call any tools.\n\nYour task is to create a detailed summary of the conversation so far.\n\nREMINDER: Do NOT call any tools."},
+                {"role": "assistant", "content": "<summary>done</summary>"},
+                {"role": "system", "content": "ToolSearch is no longer available."}
+            ]
+        });
+        assert!(!is_compact_request(&assistant_with_trailing_system));
 
         // Path B: fallback 压缩路径（专用 system + 无 tools）
         let fallback_compact = json!({

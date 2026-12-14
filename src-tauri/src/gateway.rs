@@ -31,7 +31,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicU32, Ordering},
-        Arc, Mutex,
+        Arc, RwLock,
     },
     time::{Duration, Instant},
 };
@@ -79,6 +79,10 @@ pub struct Config {
     pub classifier_prompt: Option<String>,
     /// 可选的联网搜索改路由目标 `(card_id, model_id)`：命中纯托管 `web_search_*` 请求时改发到该卡与模型
     pub web_search_model: Option<(String, String)>,
+    /// 可选的网页抓取改路由目标 `(card_id, model_id)`：命中 Claude Code `WebFetch` 总结请求时改发到该卡与模型
+    pub web_fetch_model: Option<(String, String)>,
+    /// profile 是否显式指定了 Haiku 模型位；为 false 时未配置 `web_fetch_model` 的 WebFetch 请求跟随当前会话活跃模型而非启动默认主模型
+    pub haiku_explicit: bool,
     /// 可选的上下文压缩改路由目标 `(card_id, model_id)`：命中 `/compact` 请求时改发到该卡与模型
     pub compact_model: Option<(String, String)>,
     /// 实时用量采集上下文（None 时不写入 usage.db）
@@ -167,10 +171,76 @@ fn url_path(url: &str) -> &str {
     }
 }
 
-/// 这些头不原样转发：认证换成卡的 key，长度和连接由 HTTP 库处理；accept-encoding 交给 reqwest 的 gzip feature 统一处理
-const SKIP_REQ: &[&str] = &["host", "authorization", "x-api-key", "content-length", "connection", "accept-encoding", "transfer-encoding"];
-const SKIP_OPENAI_REQ: &[&str] = &["anthropic-version", "anthropic-beta", "content-type"];
-const SKIP_RESP: &[&str] = &["content-length", "connection", "transfer-encoding"];
+/// 这些头不原样转发：认证换成卡的 key，逐跳头与长度由 HTTP 库处理；accept-encoding 交给 reqwest 或 SSE identity 统一处理。
+const SKIP_REQ: &[&str] = &[
+    "host",
+    "authorization",
+    "x-api-key",
+    "content-length",
+    "connection",
+    "keep-alive",
+    "proxy-authenticate",
+    "proxy-authorization",
+    "proxy-connection",
+    "te",
+    "trailer",
+    "transfer-encoding",
+    "upgrade",
+    "expect",
+    "accept-encoding",
+];
+const SKIP_RESP: &[&str] = &[
+    "content-length",
+    "content-encoding",
+    "connection",
+    "keep-alive",
+    "proxy-authenticate",
+    "proxy-authorization",
+    "proxy-connection",
+    "te",
+    "trailer",
+    "transfer-encoding",
+    "upgrade",
+];
+
+/// 单请求体最大允许 128 MiB，既兼容超大 1M 上下文与多张截图，又避免恶意/异常请求 OOM。
+const MAX_REQUEST_BODY_BYTES: usize = 128 * 1024 * 1024;
+/// 流式读取上游单个 chunk 的最大空闲超时，防止上游半开连接叠加 8s ping 永久挂死并锁死并发槽位。
+const UPSTREAM_STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(180);
+
+/// 提取 `Connection` 头中按 RFC 9110 §7.6.1 声明的动态逐跳字段名（小写）。
+fn collect_connection_drop_headers(headers: &HeaderMap) -> Vec<String> {
+    let mut out = Vec::new();
+    for val in headers.get_all(header::CONNECTION) {
+        if let Ok(s) = val.to_str() {
+            for tok in s.split(',') {
+                let t = tok.trim();
+                if !t.is_empty() {
+                    out.push(t.to_ascii_lowercase());
+                }
+            }
+        }
+    }
+    out
+}
+
+fn should_skip_req_header(name: &str, conn_drops: &[String]) -> bool {
+    SKIP_REQ.contains(&name) || conn_drops.iter().any(|d| d == name)
+}
+
+/// 发往非 Anthropic 上游（OpenAI / Gemini）时额外剔除 Claude Code / Anthropic 专属指纹头与 content-type。
+fn should_skip_non_anthropic_req_header(name: &str, conn_drops: &[String]) -> bool {
+    should_skip_req_header(name, conn_drops)
+        || name == "content-type"
+        || name == "x-app"
+        || name.starts_with("anthropic-")
+        || name.starts_with("x-stainless-")
+        || name.starts_with("x-claude-")
+}
+
+fn should_skip_resp_header(name: &str, conn_drops: &[String]) -> bool {
+    SKIP_RESP.contains(&name) || conn_drops.iter().any(|d| d == name)
+}
 
 /// 按代理配置和可选总超时构建 reqwest::Client（网关上游、OAuth 刷新、拉取模型、查额度共用）。
 pub fn build_http_client(proxy: &Proxy, timeout: Option<Duration>) -> Result<reqwest::Client> {
@@ -183,7 +253,12 @@ pub fn build_http_client_with(
     timeout: Option<Duration>,
     http1_only: bool,
 ) -> Result<reqwest::Client> {
-    let mut builder = reqwest::Client::builder().connect_timeout(Duration::from_secs(10));
+    let mut builder = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .tcp_nodelay(true)
+        .tcp_keepalive(Some(Duration::from_secs(30)))
+        .pool_idle_timeout(Some(Duration::from_secs(30)))
+        .pool_max_idle_per_host(16);
     if http1_only {
         builder = builder.http1_only();
     }
@@ -205,7 +280,7 @@ pub fn build_http_client_with(
 }
 
 /// sidecar 访问上游时用的代理地址（None 表示直连），并补齐 http:// 协议头。
-fn sidecar_proxy(proxy: &Proxy) -> Option<String> {
+pub(crate) fn sidecar_proxy(proxy: &Proxy) -> Option<String> {
     let raw = match proxy {
         Proxy::Off => None,
         Proxy::Env => std::env::var("HTTPS_PROXY")
@@ -241,11 +316,35 @@ struct Gateway {
     classifier_prompt: Option<String>,
     /// 命中纯托管 `web_search_*` 请求时改路由的目标 `(第几张卡, 上游模型名)`
     web_search_route: Option<(usize, String)>,
+    /// 命中 Claude Code `WebFetch` 网页总结请求时改路由的目标 `(第几张卡, 上游模型名)`
+    web_fetch_route: Option<(usize, String)>,
+    /// profile 是否显式指定了 Haiku 模型位
+    haiku_explicit: bool,
+    /// 当前会话最近一次主对话使用的 `(第几张卡, 上游模型名)`（供未配置 web_fetch/haiku 时跟踪 `/model` 切换）
+    active_model: RwLock<Option<(usize, String)>>,
     /// 命中 `/compact` 上下文压缩请求时改路由的目标 `(第几张卡, 上游模型名)`
     compact_route: Option<(usize, String)>,
     usage: Option<UsageContext>,
-    log: Option<Mutex<File>>,
+    /// 异步非阻塞日志发送端（独立后台写线程 + BufWriter，不阻塞 Tokio worker）。
+    log: Option<std::sync::mpsc::SyncSender<String>>,
     monitor: Arc<MonitorHub>,
+}
+
+/// 启动独立的带缓冲日志写线程，将同步磁盘 I/O 移出 Tokio worker 线程。
+fn spawn_log_writer(file: File) -> std::sync::mpsc::SyncSender<String> {
+    let (tx, rx) = std::sync::mpsc::sync_channel::<String>(2048);
+    std::thread::spawn(move || {
+        let mut writer = std::io::BufWriter::new(file);
+        while let Ok(first) = rx.recv() {
+            let _ = writer.write_all(first.as_bytes());
+            // 合并同一时刻排队的其余日志行再一次性 flush，减少系统调用
+            while let Ok(more) = rx.try_recv() {
+                let _ = writer.write_all(more.as_bytes());
+            }
+            let _ = writer.flush();
+        }
+    });
+    tx
 }
 
 impl Gateway {
@@ -278,6 +377,18 @@ impl Gateway {
             }
             None => None,
         };
+        let web_fetch_route = match cfg.web_fetch_model {
+            Some((card_id, model)) => {
+                let Some(idx) = cfg.routes.iter().position(|r| r.card.id == card_id) else {
+                    bail!("网页抓取模型卡 {card_id} 不在网关路由里");
+                };
+                if !cfg.routes[idx].card.model_list.iter().any(|m| m.id == model) {
+                    bail!("网页抓取模型 {model} 不在卡 {card_id} 的模型清单里");
+                }
+                Some((idx, model))
+            }
+            None => None,
+        };
         let compact_route = match cfg.compact_model {
             Some((card_id, model)) => {
                 let Some(idx) = cfg.routes.iter().position(|r| r.card.id == card_id) else {
@@ -291,7 +402,7 @@ impl Gateway {
             None => None,
         };
         let log = match cfg.log {
-            Some(p) => Some(Mutex::new(open_log(&p)?)),
+            Some(p) => Some(spawn_log_writer(open_log(&p)?)),
             None => None,
         };
         let client = build_http_client(&cfg.proxy, None)?;
@@ -299,16 +410,16 @@ impl Gateway {
         let agy_sidecar = if cfg.agy_sidecar {
             match crate::agy_sidecar::AgySidecar::start(sidecar_proxy(&cfg.proxy).as_deref()) {
                 Ok(s) => {
-                    if let Some(f) = &log {
+                    if let Some(tx) = &log {
                         let now = chrono::Local::now().format("%Y-%m-%d %H:%M:%S");
-                        let _ = writeln!(f.lock().unwrap(), "{now} agy sidecar 已启动 port={}", s.port());
+                        let _ = tx.try_send(format!("{now} agy sidecar 已启动 port={}\n", s.port()));
                     }
                     Some(s)
                 }
                 Err(e) => {
-                    if let Some(f) = &log {
+                    if let Some(tx) = &log {
                         let now = chrono::Local::now().format("%Y-%m-%d %H:%M:%S");
-                        let _ = writeln!(f.lock().unwrap(), "{now} agy sidecar 启动失败，回退直连：{e}");
+                        let _ = tx.try_send(format!("{now} agy sidecar 启动失败，回退直连：{e}\n"));
                     }
                     None
                 }
@@ -345,6 +456,9 @@ impl Gateway {
             oauth_client,
             classifier_prompt,
             web_search_route,
+            web_fetch_route,
+            haiku_explicit: cfg.haiku_explicit,
+            active_model: RwLock::new(None),
             compact_route,
             usage: cfg.usage,
             log,
@@ -353,9 +467,9 @@ impl Gateway {
     }
 
     fn log(&self, line: &str) {
-        if let Some(f) = &self.log {
+        if let Some(tx) = &self.log {
             let now = chrono::Local::now().format("%Y-%m-%d %H:%M:%S");
-            let _ = writeln!(f.lock().unwrap(), "{now} {line}");
+            let _ = tx.try_send(format!("{now} {line}\n"));
         }
     }
 
@@ -368,6 +482,10 @@ impl Gateway {
             ),
             None => (format!("{}{}", upstream_base.trim_end_matches('/'), path), None),
         }
+    }
+
+    fn agy_sidecar_token(&self) -> Option<&str> {
+        self.agy_sidecar.as_ref().map(crate::agy_sidecar::AgySidecar::token)
     }
 
     fn authorized(&self, h: &HeaderMap) -> bool {
@@ -402,13 +520,14 @@ fn open_log(path: &Path) -> Result<File> {
     use std::os::windows::fs::OpenOptionsExt;
     const FILE_SHARE_READ_DELETE: u32 = 0x1 | 0x4;
     const ERROR_SHARING_VIOLATION: i32 = 32;
+    const MAX_LOG_SLOTS: u32 = 256;
     let stem = path.file_stem().unwrap_or_default().to_string_lossy();
     let ext = path.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
     let mut n = 1;
     loop {
         let p = if n == 1 { path.to_path_buf() } else { path.with_file_name(format!("{stem}-{n}{ext}")) };
         match OpenOptions::new().write(true).create(true).truncate(true).share_mode(FILE_SHARE_READ_DELETE).open(&p) {
-            Err(e) if e.raw_os_error() == Some(ERROR_SHARING_VIOLATION) => n += 1,
+            Err(e) if e.raw_os_error() == Some(ERROR_SHARING_VIOLATION) && n < MAX_LOG_SLOTS => n += 1,
             r => return Ok(r?),
         }
     }
@@ -688,7 +807,13 @@ pub fn start_with_monitor_token(cfg: Config, register: bool) -> Result<(u16, Str
             gw.log(&format!("登记实时监控实例失败：{e}"));
         }
     }
-    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get().clamp(2, 4))
+        .unwrap_or(2);
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(workers)
+        .enable_all()
+        .build()?;
     std::thread::spawn(move || {
         rt.block_on(async move {
             let listener = tokio::net::TcpListener::from_std(listener).expect("网关监听失败");
@@ -816,7 +941,7 @@ async fn handle(State(gw): State<Arc<Gateway>>, req: Request) -> Response {
         let resp = gw.list_models();
         return record_simple_response(&gw, start, &method, &path, query, req.headers(), resp).await;
     }
-    if method == Method::POST && path.starts_with("/v1/messages") {
+    if method == Method::POST && (path == "/v1/messages" || path == "/v1/messages/count_tokens") {
         return forward(gw, req).await;
     }
     gw.log(&format!("{method} {path} 404 不支持"));
@@ -828,9 +953,17 @@ async fn forward(gw: Arc<Gateway>, req: Request) -> Response {
     let start = Instant::now();
     let (parts, body) = req.into_parts();
     let path = parts.uri.path();
-    let bytes = match to_bytes(body, usize::MAX).await {
+    let bytes = match to_bytes(body, MAX_REQUEST_BODY_BYTES).await {
         Ok(b) => b,
-        Err(e) => return api_error(StatusCode::BAD_REQUEST, "invalid_request_error", format!("clade 网关读取请求失败：{e}")),
+        Err(e) => {
+            let msg = e.to_string();
+            let status = if msg.contains("length limit exceeded") {
+                StatusCode::PAYLOAD_TOO_LARGE
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            return api_error(status, "invalid_request_error", format!("clade 网关读取请求失败：{msg}"));
+        }
     };
     let mut v: Value = match serde_json::from_slice(&bytes) {
         Ok(v) => v,
@@ -865,14 +998,38 @@ async fn forward(gw: Arc<Gateway>, req: Request) -> Response {
         }
         return resp;
     };
-    // 先判定特殊子请求（分类器、纯托管 WebSearch、上下文压缩 /compact），必须在主对话 system 改写之前
+    // 先判定特殊子请求（分类器、纯托管 WebSearch、WebFetch 网页总结、上下文压缩 /compact），必须在主对话 system 改写之前
     let is_classifier = is_auto_mode_classifier_request(&v);
     let is_web_search_only = path == "/v1/messages" && is_hosted_web_search_only_request(&v);
     let is_compact = path == "/v1/messages" && !is_classifier && antigravity_sim::is_compact_request(&v);
+    let is_web_fetch = path == "/v1/messages"
+        && !is_classifier
+        && !is_web_search_only
+        && !is_compact
+        && is_web_fetch_request(&v);
+    if path == "/v1/messages" && !is_classifier && !is_web_search_only && !is_compact && !is_web_fetch {
+        let has_tools = v.get("tools").and_then(Value::as_array).is_some_and(|a| !a.is_empty());
+        let multi_turn = v.get("messages").and_then(Value::as_array).is_some_and(|m| m.len() > 1);
+        if (has_tools || multi_turn)
+            && let Ok(mut guard) = gw.active_model.write()
+        {
+            *guard = Some((*orig_i, orig_upstream_model.clone()));
+        }
+    }
     let (route_idx, upstream_model_owned) = if is_web_search_only
         && let Some((ws_idx, ws_model)) = &gw.web_search_route
     {
         (*ws_idx, ws_model.clone())
+    } else if is_web_fetch {
+        if let Some((wf_idx, wf_model)) = &gw.web_fetch_route {
+            (*wf_idx, wf_model.clone())
+        } else if !gw.haiku_explicit
+            && let Some((act_idx, act_model)) = gw.active_model.read().ok().and_then(|g| g.clone())
+        {
+            (act_idx, act_model)
+        } else {
+            (*orig_i, orig_upstream_model.clone())
+        }
     } else if is_compact
         && let Some((cp_idx, cp_model)) = &gw.compact_route
     {
@@ -917,10 +1074,12 @@ async fn forward(gw: Arc<Gateway>, req: Request) -> Response {
     } else {
         None
     };
+    // 原始入站字节已在 serde 解析与监控采集中消费完毕，立即释放避免跨 .await 滞留内存。
+    drop(bytes);
 
     if is_classifier {
         if let Some(prompt) = gw.classifier_prompt.as_deref() {
-            rewrite_classifier_system_prompt(&mut v, prompt);
+            rewrite_classifier_system_prompt_unchecked(&mut v, prompt);
         }
     } else if is_web_search_only {
         // 豁免主对话的 systemPromptPolicy / systemReminderPolicy，保留 Claude Code 原生搜索子请求指令；
@@ -931,6 +1090,14 @@ async fn forward(gw: Arc<Gateway>, req: Request) -> Response {
     } else if is_compact {
         // 豁免主对话的 systemPromptPolicy / systemReminderPolicy，避免自定义系统提示词干扰压缩摘要；
         // 转发给 Antigravity 时彻底移除原始 system，并在 forward_antigravity 内改写压缩提示词与消息指纹。
+        if route.card.kind == CardKind::Antigravity
+            && let Some(obj) = v.as_object_mut()
+        {
+            obj.remove("system");
+        }
+    } else if is_web_fetch {
+        // 豁免主对话的 systemPromptPolicy / systemReminderPolicy，避免自定义系统提示词干扰网页抓取总结；
+        // 转发给 Antigravity 时移除原始 system（如 billing header），避免泄漏指纹。
         if route.card.kind == CardKind::Antigravity
             && let Some(obj) = v.as_object_mut()
         {
@@ -951,24 +1118,37 @@ async fn forward(gw: Arc<Gateway>, req: Request) -> Response {
         }
     }
 
-    // 排队等待限速或等待上游响应头期间，若客户端主动断开连接，确保向监控补发 RequestEnd
-    struct PendingCancelGuard(Option<TraceHandle>);
+    // 排队等待限速或等待上游响应头期间，若客户端主动断开连接，确保向监控补发 RequestEnd 并退还预扣 TPM
+    struct PendingCancelGuard {
+        trace: Option<TraceHandle>,
+        permit: Option<CombinedPermit>,
+    }
     impl PendingCancelGuard {
-        fn disarm(&mut self) {
-            self.0 = None;
+        fn disarm(&mut self) -> Option<CombinedPermit> {
+            self.trace = None;
+            self.permit.take()
         }
     }
     impl Drop for PendingCancelGuard {
         fn drop(&mut self) {
-            if let Some(t) = self.0.take() {
+            if let Some(mut p) = self.permit.take() {
+                p.cancel_tpm();
+            }
+            if let Some(t) = self.trace.take() {
                 t.finish(0, None, 0, 0, 0, 0, Some("等待期间客户端已取消或连接断开".into()));
             }
         }
     }
-    let mut cancel_guard = PendingCancelGuard(trace.clone());
+    let mut cancel_guard = PendingCancelGuard {
+        trace: trace.clone(),
+        permit: None,
+    };
 
-    // 主动速率控制：按模型级覆写与卡级默认排队平滑等待，客户端取消时自动释放队列与并发槽位
-    let permit = if let Some(limiter) = &gw.limiters[route_idx] {
+    // 主动速率控制：仅对 /v1/messages 生效（/v1/messages/count_tokens 跳过以免白耗 RPM/TPM），
+    // 按模型级覆写与卡级默认排队平滑等待，客户端取消时自动释放队列、并发槽位与 TPM 预扣。
+    if path == "/v1/messages"
+        && let Some(limiter) = &gw.limiters[route_idx]
+    {
         let est_tokens = if limiter.has_tpm_for(&upstream_model_owned) {
             rate_limit::estimate_request_tokens(&v)
         } else {
@@ -984,13 +1164,9 @@ async fn forward(gw: Arc<Gateway>, req: Request) -> Response {
                     t.rate_limit_wait(p.waited_ms());
                 }
             }
-            Some(p)
-        } else {
-            None
+            cancel_guard.permit = Some(p);
         }
-    } else {
-        None
-    };
+    }
 
     let resp = if route.card.kind == CardKind::OpenAiOAuth {
         forward_openai_oauth(&gw, route, &parts, path, &upstream_model_owned, &v, start, trace.as_ref()).await
@@ -1006,7 +1182,7 @@ async fn forward(gw: Arc<Gateway>, req: Request) -> Response {
             ApiFormat::GeminiNative => forward_gemini_native(&gw, route, &parts, path, &upstream_model_owned, &v, start, trace.as_ref()).await,
         }
     };
-    cancel_guard.disarm();
+    let permit = cancel_guard.disarm();
 
     // 仅对 /v1/messages 记录用量（跳过 count_tokens 等辅助端点）；监控开启或持有限速许可时一并包裹响应
     let usage_ctx = if path == "/v1/messages" { gw.usage.clone() } else { None };
@@ -1034,7 +1210,7 @@ async fn tap_response(
     resp: Response,
     usage_ctx: Option<UsageContext>,
     trace: Option<TraceHandle>,
-    mut permit: Option<CombinedPermit>,
+    permit: Option<CombinedPermit>,
     card_id: String,
     card_name: String,
     model: String,
@@ -1058,10 +1234,21 @@ async fn tap_response(
 
     if is_sse && status.is_success() {
         // 响应流在客户端取消（按 Esc / Ctrl+C 断连）时会被 axum 直接 drop，
-        // 守卫保证这种提前中断也会向监控补发 RequestEnd、结算 TPM 并释放并发槽位。
+        // 守卫保证这种提前中断也会向监控补发 RequestEnd、结算/退还 TPM、写入 usage.db 并释放并发槽位。
+        struct StreamUsageMeta {
+            usage_ctx: UsageContext,
+            created_at: i64,
+            card_id: String,
+            card_name: String,
+            model: String,
+            protocol: String,
+            is_classifier: bool,
+            start: Instant,
+        }
         struct StreamFinishGuard {
             trace: Option<TraceHandle>,
             permit: Option<CombinedPermit>,
+            usage_meta: Option<StreamUsageMeta>,
             status_code: u16,
             first_token_ms: Option<u64>,
             tap: AnthropicSseUsageTap,
@@ -1069,7 +1256,7 @@ async fn tap_response(
             finished: bool,
         }
         impl StreamFinishGuard {
-            fn settle_rate_limit(&mut self) {
+            fn settle_rate_limit(&mut self, had_error_or_cancel: bool) {
                 if let Some(p) = self.permit.as_mut() {
                     let actual = self
                         .tap
@@ -1078,17 +1265,49 @@ async fn tap_response(
                         .saturating_add(self.tap.cache_creation_tokens);
                     if actual > 0 {
                         p.settle_tokens(actual);
+                    } else if had_error_or_cancel || self.tap.error_message.is_some() {
+                        p.cancel_tpm();
                     }
                 }
             }
 
-            fn complete(&mut self, stream_err: Option<String>) -> Option<String> {
+            fn record_usage(&mut self, final_err: Option<String>) {
+                if let Some(meta) = self.usage_meta.take() {
+                    let rec = RecordInput {
+                        id: format!("gw:{}", uuid::Uuid::new_v4().simple()),
+                        source: "gateway".into(),
+                        created_at: meta.created_at,
+                        profile: meta.usage_ctx.profile,
+                        card_id: meta.card_id,
+                        card_name: meta.card_name,
+                        model: meta.model,
+                        protocol: meta.protocol,
+                        project: meta.usage_ctx.project,
+                        session_id: String::new(),
+                        message_id: std::mem::take(&mut self.tap.message_id),
+                        input_tokens: self.tap.input_tokens,
+                        output_tokens: self.tap.output_tokens,
+                        cache_read_tokens: self.tap.cache_read_tokens,
+                        cache_creation_tokens: self.tap.cache_creation_tokens,
+                        cache_creation_1h_tokens: self.tap.cache_creation_1h_tokens,
+                        status_code: self.status_code,
+                        latency_ms: meta.start.elapsed().as_millis() as u64,
+                        first_token_ms: self.first_token_ms,
+                        is_streaming: true,
+                        is_classifier: meta.is_classifier,
+                        error_message: final_err,
+                    };
+                    spawn_record_usage(meta.usage_ctx.db_path, rec);
+                }
+            }
+
+            fn complete(&mut self, stream_err: Option<String>) {
                 self.finished = true;
                 self.tap.finish();
-                self.settle_rate_limit();
+                let final_err = stream_err.or_else(|| self.tap.error_message.clone());
+                self.settle_rate_limit(final_err.is_some());
                 // 流结束后立即释放并发槽位，不等外部落库完成
                 self.permit = None;
-                let final_err = stream_err.or_else(|| self.tap.error_message.clone());
                 if let Some(t) = &self.trace {
                     t.flush_client_response_chunks(&mut self.cap);
                     t.finish(
@@ -1101,7 +1320,7 @@ async fn tap_response(
                         final_err.clone(),
                     );
                 }
-                final_err
+                self.record_usage(final_err);
             }
         }
         impl Drop for StreamFinishGuard {
@@ -1110,15 +1329,15 @@ async fn tap_response(
                     return;
                 }
                 self.tap.finish();
-                self.settle_rate_limit();
+                let err = self
+                    .tap
+                    .error_message
+                    .clone()
+                    .or_else(|| Some("客户端已取消或连接提前断开".into()));
+                self.settle_rate_limit(true);
                 self.permit = None;
                 if let Some(t) = &self.trace {
                     t.flush_client_response_chunks(&mut self.cap);
-                    let err = self
-                        .tap
-                        .error_message
-                        .clone()
-                        .or_else(|| Some("客户端已取消或连接提前断开".into()));
                     t.finish(
                         self.status_code,
                         self.first_token_ms,
@@ -1126,17 +1345,29 @@ async fn tap_response(
                         self.tap.output_tokens,
                         self.tap.cache_read_tokens,
                         self.tap.cache_creation_tokens,
-                        err,
+                        err.clone(),
                     );
                 }
+                self.record_usage(err);
             }
         }
 
+        let usage_meta = usage_ctx.map(|ctx| StreamUsageMeta {
+            usage_ctx: ctx,
+            created_at,
+            card_id,
+            card_name,
+            model,
+            protocol,
+            is_classifier,
+            start,
+        });
         let mut inner = body.into_data_stream();
         let tapped = async_stream::stream! {
             let mut guard = StreamFinishGuard {
                 trace,
                 permit,
+                usage_meta,
                 status_code,
                 first_token_ms: None,
                 tap: AnthropicSseUsageTap::default(),
@@ -1164,40 +1395,40 @@ async fn tap_response(
                     }
                 }
             }
-            let final_err = guard.complete(stream_err);
-            if let Some(usage_ctx) = usage_ctx {
-                let rec = RecordInput {
-                    id: format!("gw:{}", uuid::Uuid::new_v4().simple()),
-                    source: "gateway".into(),
-                    created_at,
-                    profile: usage_ctx.profile,
-                    card_id,
-                    card_name,
-                    model,
-                    protocol,
-                    project: usage_ctx.project,
-                    session_id: String::new(),
-                    message_id: std::mem::take(&mut guard.tap.message_id),
-                    input_tokens: guard.tap.input_tokens,
-                    output_tokens: guard.tap.output_tokens,
-                    cache_read_tokens: guard.tap.cache_read_tokens,
-                    cache_creation_tokens: guard.tap.cache_creation_tokens,
-                    cache_creation_1h_tokens: guard.tap.cache_creation_1h_tokens,
-                    status_code,
-                    latency_ms: start.elapsed().as_millis() as u64,
-                    first_token_ms: guard.first_token_ms,
-                    is_streaming: true,
-                    is_classifier,
-                    error_message: final_err,
-                };
-                spawn_record_usage(usage_ctx.db_path, rec);
-            }
+            guard.complete(stream_err);
         };
         return Response::from_parts(parts, Body::from_stream(tapped));
     }
 
-    // 非流式或错误响应：收集响应体解析 usage / 错误摘要，再原样返给客户端
-    let bytes = to_bytes(body, usize::MAX).await.unwrap_or_default();
+    // 非流式或错误响应：收集响应体解析 usage / 错误摘要，再原样返给客户端；
+    // 读取响应体期间若客户端主动断开连接，确保退还预扣 TPM 并向监控补发 RequestEnd。
+    struct BodyCollectCancelGuard {
+        trace: Option<TraceHandle>,
+        permit: Option<CombinedPermit>,
+        status_code: u16,
+    }
+    impl BodyCollectCancelGuard {
+        fn disarm(&mut self) -> (Option<TraceHandle>, Option<CombinedPermit>) {
+            (self.trace.take(), self.permit.take())
+        }
+    }
+    impl Drop for BodyCollectCancelGuard {
+        fn drop(&mut self) {
+            if let Some(mut p) = self.permit.take() {
+                p.cancel_tpm();
+            }
+            if let Some(t) = self.trace.take() {
+                t.finish(self.status_code, None, 0, 0, 0, 0, Some("客户端已取消或连接断开".into()));
+            }
+        }
+    }
+    let mut collect_guard = BodyCollectCancelGuard {
+        trace,
+        permit,
+        status_code,
+    };
+    let bytes = to_bytes(body, MAX_REQUEST_BODY_BYTES).await.unwrap_or_default();
+    let (trace, mut permit) = collect_guard.disarm();
     let latency_ms = start.elapsed().as_millis() as u64;
     let parsed_json: Option<Value> = serde_json::from_slice(&bytes).ok();
     let (message_id, input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens, cache_creation_1h_tokens) =
@@ -1218,7 +1449,7 @@ async fn tap_response(
         None
     };
 
-    // 非流式或错误响应：结算 TPM 并释放并发许可
+    // 非流式或错误响应：结算 TPM 并释放并发许可；任意非 2xx 错误均退还预估 TPM，避免 429/503 叠加 60s 本地限流
     if let Some(p) = permit.as_mut() {
         if status.is_success() {
             let actual = input_tokens
@@ -1227,7 +1458,7 @@ async fn tap_response(
             if actual > 0 {
                 p.settle_tokens(actual);
             }
-        } else if status == StatusCode::BAD_REQUEST || status == StatusCode::BAD_GATEWAY {
+        } else {
             p.cancel_tpm();
         }
     }
@@ -1386,22 +1617,28 @@ async fn forward_ai_studio(
         let mut scanner = crate::aistudio_wire::SparseFrameScanner::new();
         let mut primary_gen_id: Option<String> = None;
         let mut raw_stream = gen_resp.stream;
-        let mut tapped = Vec::new();
+        let mut cap = monitor::Utf8ChunkCapturer::default();
 
         while let Some(item) = raw_stream.next().await {
             let chunk = match item {
                 Ok(c) => c,
                 Err(e) => {
+                    if let (Some(t), Some(r)) = (&trace_clone, round) {
+                        t.flush_upstream_response_chunks(r, &mut cap);
+                    }
                     yield Err::<Bytes, String>(e);
                     break;
                 }
             };
-            if trace_clone.is_some() {
-                tapped.extend_from_slice(chunk.as_bytes());
+            if let (Some(t), Some(r)) = (&trace_clone, round) {
+                t.upstream_response_chunk(r, chunk.as_bytes(), &mut cap);
             }
             let items = match scanner.push(&chunk) {
                 Ok(v) => v,
                 Err(e) => {
+                    if let (Some(t), Some(r)) = (&trace_clone, round) {
+                        t.flush_upstream_response_chunks(r, &mut cap);
+                    }
                     yield Err::<Bytes, String>(e.to_string());
                     break;
                 }
@@ -1440,16 +1677,19 @@ async fn forward_ai_studio(
             }
         }
         if let (Some(t), Some(r)) = (&trace_clone, round) {
-            t.upstream_response_body(r, &tapped);
+            t.flush_upstream_response_chunks(r, &mut cap);
+        }
+        if let Err(e) = scanner.finish() {
+            yield Err::<Bytes, String>(e.to_string());
         }
     };
 
     if want_stream {
         gw.log(&format!("{tag} 200 {ms}ms"));
-        let body = Body::from_stream(convert::gemini_sse_to_anthropic_sse_with_options(
+        let body = Body::from_stream(convert::gemini_sse_stream(
             gemini_sse_stream,
-            Some(Duration::from_secs(8)),
-            web_search_name,
+            Some(convert::SSE_KEEPALIVE),
+            convert::GeminiSseConverter::for_request(v, &gemini_req),
         ));
         return Response::builder()
             .status(StatusCode::OK)
@@ -1499,19 +1739,33 @@ async fn forward_anthropic(
         url = format!("{url}?{q}");
     }
     let up_path = url_path(&url);
+    let want_stream = v.get("stream").and_then(Value::as_bool) == Some(true);
+    let conn_drops = collect_connection_drop_headers(&parts.headers);
     let mut headers = HeaderMap::new();
     for (k, val) in &parts.headers {
-        if SKIP_REQ.contains(&k.as_str()) {
+        if should_skip_req_header(k.as_str(), &conn_drops) {
             continue;
         }
         if k.as_str() == "anthropic-beta" {
-            let kept: Vec<&str> = val.to_str().unwrap_or_default().split(',').map(str::trim).filter(|b| *b != BETA_1M && !b.is_empty()).collect();
-            if !kept.is_empty() {
-                headers.append(k, HeaderValue::from_str(&kept.join(",")).unwrap());
+            let kept: Vec<&str> = val
+                .to_str()
+                .unwrap_or_default()
+                .split(',')
+                .map(str::trim)
+                .filter(|b| *b != BETA_1M && !b.is_empty())
+                .collect();
+            if !kept.is_empty()
+                && let Ok(hv) = HeaderValue::from_str(&kept.join(","))
+            {
+                headers.append(k, hv);
             }
             continue;
         }
         headers.append(k, val.clone());
+    }
+    if want_stream {
+        // 避免上游代理/Nginx 对 SSE 开启 gzip 缓冲攒包，显著降低 TTFT 与流式抖动
+        headers.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("identity"));
     }
     let body_bytes = serde_json::to_vec(v).unwrap();
     let round = trace.map(|t| {
@@ -1543,9 +1797,10 @@ async fn forward_anthropic(
     if let (Some(t), Some(r)) = (trace, round) {
         t.upstream_response_head(r, status.as_u16(), resp.headers());
     }
+    let resp_conn_drops = collect_connection_drop_headers(resp.headers());
     let mut out = Response::builder().status(status);
     for (k, val) in resp.headers() {
-        if !SKIP_RESP.contains(&k.as_str()) {
+        if !should_skip_resp_header(k.as_str(), &resp_conn_drops) {
             out = out.header(k, val);
         }
     }
@@ -1565,6 +1820,12 @@ async fn forward_anthropic(
     let shown: String = String::from_utf8_lossy(&text).chars().take(2000).collect();
     gw.log(&format!("{tag} {} {ms}ms {shown}", status.as_u16()));
     out.body(Body::from(text)).unwrap()
+}
+
+fn set_sse_headers(headers: &mut HeaderMap) {
+    headers.insert(header::ACCEPT, HeaderValue::from_static("text/event-stream"));
+    // 避免上游压缩器攒满缓冲区才发送小段增量。
+    headers.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("identity"));
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1600,15 +1861,19 @@ async fn forward_openai_chat(
     };
     let want_stream = v.get("stream").and_then(Value::as_bool) == Some(true);
 
+    let conn_drops = collect_connection_drop_headers(&parts.headers);
     let mut headers = HeaderMap::new();
     for (k, val) in &parts.headers {
         let name = k.as_str();
-        if SKIP_REQ.contains(&name) || SKIP_OPENAI_REQ.contains(&name) {
+        if should_skip_non_anthropic_req_header(name, &conn_drops) {
             continue;
         }
         headers.append(k, val.clone());
     }
     headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    if want_stream {
+        set_sse_headers(&mut headers);
+    }
 
     let body_bytes = serde_json::to_vec(&chat_req).unwrap();
     let round = trace.map(|t| {
@@ -1648,19 +1913,23 @@ async fn forward_openai_chat(
         return (status, Json(err_json)).into_response();
     }
 
-    let is_sse = want_stream
-        || resp
-            .headers()
-            .get(header::CONTENT_TYPE)
-            .and_then(|h| h.to_str().ok())
-            .is_some_and(|ct| ct.contains("text/event-stream"));
+    let ct = resp
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|h| h.to_str().ok())
+        .unwrap_or("");
+    let is_sse = ct.contains("text/event-stream") || (want_stream && !ct.contains("application/json"));
 
     if is_sse {
         gw.log(&format!("{tag} {} {ms}ms", status.as_u16()));
+        let show_thinking = convert::show_thinking(v);
         let body = if let (Some(t), Some(r)) = (trace, round) {
-            Body::from_stream(convert::openai_sse_to_anthropic_sse(tap_upstream_stream(resp.bytes_stream(), Some(t.clone()), r)))
+            Body::from_stream(convert::openai_sse_to_anthropic_sse_with_options(
+                tap_upstream_stream(resp.bytes_stream(), Some(t.clone()), r),
+                show_thinking,
+            ))
         } else {
-            Body::from_stream(convert::openai_sse_to_anthropic_sse(resp.bytes_stream()))
+            Body::from_stream(convert::openai_sse_to_anthropic_sse_with_options(resp.bytes_stream(), show_thinking))
         };
         return Response::builder()
             .status(status)
@@ -1734,15 +2003,19 @@ async fn forward_openai_responses(
     let want_stream = v.get("stream").and_then(Value::as_bool) == Some(true);
     let web_search_name = convert::anthropic_web_search_tool_name(v).map(String::from);
 
+    let conn_drops = collect_connection_drop_headers(&parts.headers);
     let mut headers = HeaderMap::new();
     for (k, val) in &parts.headers {
         let name = k.as_str();
-        if SKIP_REQ.contains(&name) || SKIP_OPENAI_REQ.contains(&name) {
+        if should_skip_non_anthropic_req_header(name, &conn_drops) {
             continue;
         }
         headers.append(k, val.clone());
     }
     headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    if want_stream {
+        set_sse_headers(&mut headers);
+    }
 
     let body_bytes = serde_json::to_vec(&resp_req).unwrap();
     let round = trace.map(|t| {
@@ -1787,15 +2060,18 @@ async fn forward_openai_responses(
 
     if is_sse {
         gw.log(&format!("{tag} {} {ms}ms", status.as_u16()));
+        let show_thinking = convert::show_thinking(v);
         let body = if let (Some(t), Some(r)) = (trace, round) {
-            Body::from_stream(convert::openai_responses_sse_to_anthropic_sse_with_web_search(
+            Body::from_stream(convert::openai_responses_sse_to_anthropic_sse_with_options(
                 tap_upstream_stream(resp.bytes_stream(), Some(t.clone()), r),
                 web_search_name,
+                show_thinking,
             ))
         } else {
-            Body::from_stream(convert::openai_responses_sse_to_anthropic_sse_with_web_search(
+            Body::from_stream(convert::openai_responses_sse_to_anthropic_sse_with_options(
                 resp.bytes_stream(),
                 web_search_name,
+                show_thinking,
             ))
         };
         return Response::builder()
@@ -1870,15 +2146,19 @@ async fn forward_gemini_native(
         }
     };
 
+    let conn_drops = collect_connection_drop_headers(&parts.headers);
     let mut headers = HeaderMap::new();
     for (k, val) in &parts.headers {
         let name = k.as_str();
-        if SKIP_REQ.contains(&name) || SKIP_OPENAI_REQ.contains(&name) || name == "x-goog-api-key" {
+        if should_skip_non_anthropic_req_header(name, &conn_drops) || name == "x-goog-api-key" {
             continue;
         }
         headers.append(k, val.clone());
     }
     headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    if want_stream {
+        set_sse_headers(&mut headers);
+    }
 
     let body_bytes = serde_json::to_vec(&gemini_req).unwrap();
     let round = trace.map(|t| {
@@ -1923,18 +2203,15 @@ async fn forward_gemini_native(
 
     if is_sse {
         gw.log(&format!("{tag} {} {ms}ms", status.as_u16()));
+        let conv = convert::GeminiSseConverter::for_request(v, &gemini_req);
         let body = if let (Some(t), Some(r)) = (trace, round) {
-            Body::from_stream(convert::gemini_sse_to_anthropic_sse_with_options(
+            Body::from_stream(convert::gemini_sse_stream(
                 tap_upstream_stream(resp.bytes_stream(), Some(t.clone()), r),
-                None,
-                web_search_name,
+                Some(convert::SSE_KEEPALIVE),
+                conv,
             ))
         } else {
-            Body::from_stream(convert::gemini_sse_to_anthropic_sse_with_options(
-                resp.bytes_stream(),
-                None,
-                web_search_name,
-            ))
+            Body::from_stream(convert::gemini_sse_stream(resp.bytes_stream(), Some(convert::SSE_KEEPALIVE), conv))
         };
         return Response::builder()
             .status(status)
@@ -2018,25 +2295,42 @@ async fn forward_openai_oauth(
     } else {
         None
     };
-    let body_bytes = serde_json::to_vec(&resp_req).unwrap();
+    let body_bytes = Bytes::from(serde_json::to_vec(&resp_req).unwrap());
     let want_stream = v.get("stream").and_then(Value::as_bool) == Some(true);
     let web_search_name = convert::anthropic_web_search_tool_name(v).map(String::from);
 
     let (mut access_token, mut account_id, can_refresh) = {
-        let mut guard = creds_lock.lock().await;
-        if let Err(e) = openai_oauth::ensure_valid_creds(&route.card.id, &mut guard, &gw.oauth_client, false).await {
-            gw.log(&format!("{tag} 401 {}ms 刷新 OAuth token 失败：{e}", start.elapsed().as_millis()));
-            return api_error(StatusCode::UNAUTHORIZED, "authentication_error", format!("clade 网关：{e}"));
+        let creds_arc = Arc::clone(creds_lock);
+        let card_id_for_refresh = route.card.id.clone();
+        let oauth_client = gw.oauth_client.clone();
+        // 放入独立任务执行，避免单请求取消打断一次性 refresh_token 的写盘落库。
+        let res = tokio::spawn(async move {
+            let mut guard = creds_arc.lock().await;
+            openai_oauth::ensure_valid_creds(&card_id_for_refresh, &mut guard, &oauth_client, false).await?;
+            Ok::<(String, String, bool), anyhow::Error>((
+                guard.access_token.clone(),
+                guard.chatgpt_account_id.clone(),
+                !guard.refresh_token.is_empty(),
+            ))
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("{e}"))
+        .and_then(|r| r);
+        match res {
+            Ok(triple) => triple,
+            Err(e) => {
+                gw.log(&format!("{tag} 401 {}ms 刷新 OAuth token 失败：{e}", start.elapsed().as_millis()));
+                return api_error(StatusCode::UNAUTHORIZED, "authentication_error", format!("clade 网关：{e}"));
+            }
         }
-        (guard.access_token.clone(), guard.chatgpt_account_id.clone(), !guard.refresh_token.is_empty())
     };
 
+    let conn_drops = collect_connection_drop_headers(&parts.headers);
     let build_headers = |account_id: &str| {
         let mut headers = HeaderMap::new();
         for (k, val) in &parts.headers {
             let name = k.as_str();
-            if SKIP_REQ.contains(&name)
-                || SKIP_OPENAI_REQ.contains(&name)
+            if should_skip_non_anthropic_req_header(name, &conn_drops)
                 || matches!(name, "user-agent" | "originator" | "version" | "chatgpt-account-id" | "accept" | "x-codex-routing-hint")
             {
                 continue;
@@ -2044,7 +2338,7 @@ async fn forward_openai_oauth(
             headers.append(k, val.clone());
         }
         headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
-        headers.insert(header::ACCEPT, HeaderValue::from_static("text/event-stream"));
+        set_sse_headers(&mut headers);
         headers.insert(header::USER_AGENT, HeaderValue::from_static(openai_oauth::USER_AGENT));
         headers.insert(header::HeaderName::from_static("originator"), HeaderValue::from_static(openai_oauth::ORIGINATOR));
         headers.insert(header::HeaderName::from_static("version"), HeaderValue::from_static(openai_oauth::CLIENT_VERSION));
@@ -2082,21 +2376,39 @@ async fn forward_openai_oauth(
         }
     };
 
-    // 收到 401 时强制刷新一次 token 重试
+    // 收到 401 时强制刷新一次 token 重试（并发双检 + 独立 spawn 落盘防取消破坏一次性 refresh_token）
     let mut head_reported = false;
     if resp.status() == reqwest::StatusCode::UNAUTHORIZED && can_refresh {
         if let (Some(t), Some(r)) = (trace, round) {
             t.upstream_response_head(r, resp.status().as_u16(), resp.headers());
             head_reported = true;
         }
-        let refreshed = {
-            let mut guard = creds_lock.lock().await;
-            match openai_oauth::ensure_valid_creds(&route.card.id, &mut guard, &gw.oauth_client, true).await {
-                Ok(()) => Some((guard.access_token.clone(), guard.chatgpt_account_id.clone())),
-                Err(e) => {
-                    gw.log(&format!("{tag} 401 {}ms 强制刷新 OAuth token 失败：{e}", start.elapsed().as_millis()));
-                    None
-                }
+        let prev_token = access_token.clone();
+        let creds_arc = Arc::clone(creds_lock);
+        let card_id_for_refresh = route.card.id.clone();
+        let oauth_client = gw.oauth_client.clone();
+        let refreshed = match tokio::spawn(async move {
+            let mut guard = creds_arc.lock().await;
+            // 若其他并发请求已刷新出新 token，直接采用避免二次消耗一次性 refresh_token。
+            if !guard.access_token.is_empty() && guard.access_token != prev_token {
+                return Ok::<(String, String), anyhow::Error>((
+                    guard.access_token.clone(),
+                    guard.chatgpt_account_id.clone(),
+                ));
+            }
+            openai_oauth::ensure_valid_creds(&card_id_for_refresh, &mut guard, &oauth_client, true).await?;
+            Ok((guard.access_token.clone(), guard.chatgpt_account_id.clone()))
+        })
+        .await
+        {
+            Ok(Ok(pair)) => Some(pair),
+            Ok(Err(e)) => {
+                gw.log(&format!("{tag} 401 {}ms 强制刷新 OAuth token 失败：{e}", start.elapsed().as_millis()));
+                None
+            }
+            Err(e) => {
+                gw.log(&format!("{tag} 401 {}ms 刷新任务异常：{e}", start.elapsed().as_millis()));
+                None
             }
         };
         if let Some((new_token, new_account_id)) = refreshed {
@@ -2149,15 +2461,18 @@ async fn forward_openai_oauth(
 
     if is_sse && want_stream {
         gw.log(&format!("{tag} {} {ms}ms", status.as_u16()));
+        let show_thinking = convert::show_thinking(v);
         let body = if let (Some(t), Some(r)) = (trace, round) {
-            Body::from_stream(convert::openai_responses_sse_to_anthropic_sse_with_web_search(
+            Body::from_stream(convert::openai_responses_sse_to_anthropic_sse_with_options(
                 tap_upstream_stream(resp.bytes_stream(), Some(t.clone()), r),
                 web_search_name,
+                show_thinking,
             ))
         } else {
-            Body::from_stream(convert::openai_responses_sse_to_anthropic_sse_with_web_search(
+            Body::from_stream(convert::openai_responses_sse_to_anthropic_sse_with_options(
                 resp.bytes_stream(),
                 web_search_name,
+                show_thinking,
             ))
         };
         return Response::builder()
@@ -2218,7 +2533,7 @@ const ANTIGRAVITY_EARLY_THINKING_DELAY: Duration = Duration::from_secs(2);
 /// Antigravity 流式思考静默期的 SSE 心跳间隔：
 /// Claude Code 字节流看门狗默认 20 秒无字节即弹「Waiting for API response · will retry in ...」，
 /// 内层 OMs 心跳检查周期为 10 秒，8 秒发一次标准 `event: ping` 可稳定刷新字节到达时间而不污染内容块。
-const ANTIGRAVITY_SSE_KEEPALIVE: Duration = Duration::from_secs(8);
+const ANTIGRAVITY_SSE_KEEPALIVE: Duration = convert::SSE_KEEPALIVE;
 /// Antigravity 内部 `search_web` 请求总超时（含连接、响应头与响应体读取），
 /// 避免搜索连接卡死时外层 ping 保活导致流式会话永久挂起。
 const ANTIGRAVITY_SEARCH_WEB_TIMEOUT: Duration = Duration::from_secs(45);
@@ -2303,7 +2618,12 @@ async fn forward_antigravity(
     // 真实 agy 默认 includeThoughts: true；只有 Claude Code 显式 thinking.type=disabled 时才省略。
     let include_thoughts = !thinking_disabled;
     let session_key = stable_antigravity_session_id(&inner_req);
-    let (cascade_id, trajectory_id, step) = gw.agy_sessions.next(&session_key);
+    let (cascade_id, trajectory_id, step) = if is_classifier {
+        // 一次性分类器请求不写入会话注册表，避免污染和膨胀缓存
+        (uuid::Uuid::new_v4().to_string(), uuid::Uuid::new_v4().to_string(), 0)
+    } else {
+        gw.agy_sessions.next(&session_key)
+    };
     let requested_max_tokens = cleaned_v.get("max_tokens").and_then(Value::as_u64);
     let generation = antigravity_sim::generation_config(
         &effective_model,
@@ -2340,7 +2660,13 @@ async fn forward_antigravity(
             },
         })
     };
-    prepare_antigravity_inner_request(
+    let pending_model_change = if is_classifier || is_compact {
+        None
+    } else {
+        gw.agy_sessions
+            .pending_model_change(&session_key, &effective_model)
+    };
+    let wrapped_user_turn = prepare_antigravity_inner_request(
         &mut inner_req,
         include_thoughts,
         is_classifier,
@@ -2348,7 +2674,13 @@ async fn forward_antigravity(
         prompt_ctx.as_ref(),
         &session_key,
         generation,
+        pending_model_change
+            .as_ref()
+            .map(|prev| (prev.as_deref(), effective_model.as_str())),
     );
+    if wrapped_user_turn && pending_model_change.is_some() {
+        gw.agy_sessions.commit_model(&session_key, &effective_model);
+    }
     if !is_classifier && let Some(obj) = inner_req.as_object_mut() {
         obj.insert(
             "labels".into(),
@@ -2363,12 +2695,24 @@ async fn forward_antigravity(
     }
 
     let (mut access_token, can_refresh) = {
-        let mut guard = creds_lock.lock().await;
-        if let Err(e) = antigravity::ensure_valid_creds(&card_id, &mut guard, &gw.oauth_client, false).await {
-            gw.log(&format!("{tag} 401 {}ms 刷新 OAuth token 失败：{e}", start.elapsed().as_millis()));
-            return api_error(StatusCode::UNAUTHORIZED, "authentication_error", format!("clade 网关：{e}"));
+        let creds_arc = Arc::clone(&creds_lock);
+        let card_id_for_refresh = card_id.clone();
+        let oauth_client = gw.oauth_client.clone();
+        let res = tokio::spawn(async move {
+            let mut guard = creds_arc.lock().await;
+            antigravity::ensure_valid_creds(&card_id_for_refresh, &mut guard, &oauth_client, false).await?;
+            Ok::<(String, bool), anyhow::Error>((guard.access_token.clone(), !guard.refresh_token.is_empty()))
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("{e}"))
+        .and_then(|r| r);
+        match res {
+            Ok(pair) => pair,
+            Err(e) => {
+                gw.log(&format!("{tag} 401 {}ms 刷新 OAuth token 失败：{e}", start.elapsed().as_millis()));
+                return api_error(StatusCode::UNAUTHORIZED, "authentication_error", format!("clade 网关：{e}"));
+            }
         }
-        (guard.access_token.clone(), !guard.refresh_token.is_empty())
     };
 
     let gw_req = gw.clone();
@@ -2376,8 +2720,12 @@ async fn forward_antigravity(
     let tag_req = tag.clone();
     let effective_model_req = effective_model.clone();
     let request_id = antigravity_sim::request_id(&cascade_id, &trajectory_id, step);
-    // search_web 内部循环需要重新构造请求，send_fut 会 move 走原始值，这里先留一份。
-    let search_inner = inner_req.clone();
+    // 仅当请求声明了托管 web_search_* 时才保留一份 inner_req 供搜索循环续接，避免 99% 主对话整包深拷贝并常驻内存。
+    let search_inner = if web_search_name.is_some() {
+        Some(inner_req.clone())
+    } else {
+        None
+    };
     let search_url = url.clone();
     let search_base = base.to_string();
     let send_sidecar = sidecar_upstream.clone();
@@ -2387,8 +2735,9 @@ async fn forward_antigravity(
     let upstream_url_follow = upstream_url.clone();
     let trace_req = trace.clone();
     let mut send_fut = Box::pin(async move {
-        let wire_body = antigravity_wire_body(&inner_req, &effective_model_req, &request_id);
-        let build_headers = || antigravity_headers(send_sidecar.as_deref());
+        let wire_body = Bytes::from(antigravity_wire_body(&inner_req, &effective_model_req, &request_id));
+        drop(inner_req);
+        let build_headers = || antigravity_headers_with_token(send_sidecar.as_deref(), gw_req.agy_sidecar_token());
         let first_headers = build_headers();
         let mut round = trace_req.as_ref().map(|t| {
             let mon_h = antigravity_wire_headers(&upstream_url_req, &first_headers, wire_body.len());
@@ -2411,14 +2760,29 @@ async fn forward_antigravity(
                 t.upstream_response_head(r, resp.status().as_u16(), resp.headers());
                 head_reported = true;
             }
-            let refreshed = {
-                let mut guard = creds_lock.lock().await;
-                match antigravity::ensure_valid_creds(&card_id_req, &mut guard, &gw_req.oauth_client, true).await {
-                    Ok(()) => Some(guard.access_token.clone()),
-                    Err(e) => {
-                        gw_req.log(&format!("{tag_req} 401 {}ms 强制刷新 OAuth token 失败：{e}", start.elapsed().as_millis()));
-                        None
-                    }
+            let prev_token = access_token.clone();
+            let creds_arc = Arc::clone(&creds_lock);
+            let card_id_for_refresh = card_id_req.clone();
+            let oauth_client = gw_req.oauth_client.clone();
+            let refreshed = match tokio::spawn(async move {
+                let mut guard = creds_arc.lock().await;
+                // 并发双检：若其他并发请求已刷新出新 token，直接采用避免二次刷新。
+                if !guard.access_token.is_empty() && guard.access_token != prev_token {
+                    return Ok::<String, anyhow::Error>(guard.access_token.clone());
+                }
+                antigravity::ensure_valid_creds(&card_id_for_refresh, &mut guard, &oauth_client, true).await?;
+                Ok(guard.access_token.clone())
+            })
+            .await
+            {
+                Ok(Ok(tok)) => Some(tok),
+                Ok(Err(e)) => {
+                    gw_req.log(&format!("{tag_req} 401 {}ms 强制刷新 OAuth token 失败：{e}", start.elapsed().as_millis()));
+                    None
+                }
+                Err(e) => {
+                    gw_req.log(&format!("{tag_req} 401 {}ms 刷新任务异常：{e}", start.elapsed().as_millis()));
+                    None
                 }
             };
             if let Some(new_token) = refreshed {
@@ -2444,7 +2808,7 @@ async fn forward_antigravity(
     });
 
     // 流式且未禁用思考时：宽限期内没等到响应头，抢先返回 200 SSE + 空 thinking 块，让 Claude Code 进入 thinking 态
-    let resp_result = if want_stream && !thinking_disabled {
+    let resp_result = if want_stream && convert::show_thinking(v) {
         tokio::select! {
             res = &mut send_fut => res,
             _ = tokio::time::sleep(ANTIGRAVITY_EARLY_THINKING_DELAY) => {
@@ -2456,6 +2820,7 @@ async fn forward_antigravity(
                     for ev in conv.start_early_thinking(&effective_model) {
                         yield Ok::<Bytes, std::io::Error>(Bytes::from(ev));
                     }
+                    let wait_start = Instant::now();
                     let (resp, round_token, first_round, head_reported) = loop {
                         tokio::select! {
                             res = &mut send_fut => match res {
@@ -2467,6 +2832,15 @@ async fn forward_antigravity(
                                 }
                             },
                             _ = tokio::time::sleep(ANTIGRAVITY_SSE_KEEPALIVE) => {
+                                if wait_start.elapsed() >= UPSTREAM_STREAM_IDLE_TIMEOUT {
+                                    let msg = format!(
+                                        "clade 网关等待上游响应超时（{} 秒无响应）",
+                                        UPSTREAM_STREAM_IDLE_TIMEOUT.as_secs()
+                                    );
+                                    gw.log(&format!("{tag} 502 {}ms {msg}", start.elapsed().as_millis()));
+                                    yield Ok(Bytes::from(conv.error_event(msg)));
+                                    return;
+                                }
                                 yield Ok(Bytes::from_static(convert::GeminiSseConverter::ping_event().as_bytes()));
                             }
                         }
@@ -2551,7 +2925,8 @@ async fn forward_antigravity(
 
     if is_sse && want_stream {
         gw.log(&format!("{tag} {} {ms}ms", status.as_u16()));
-        let conv = convert::GeminiSseConverter::with_tool_mapping(antigravity_sim::agy_tool_to_claude);
+        let conv = convert::GeminiSseConverter::with_tool_mapping(antigravity_sim::agy_tool_to_claude)
+            .with_thinking_display(convert::show_thinking(v));
         let sse = antigravity_stream_rounds(
             gw.clone(),
             conv,
@@ -2598,7 +2973,7 @@ async fn forward_antigravity(
     let mut hosted_ws_count: u64 = 0;
     let mut rounds = 0usize;
     let mut limit_notified = false;
-    if let Some(hosted_name) = ws_name {
+    if let (Some(hosted_name), Some(inner_val)) = (ws_name, inner.as_mut()) {
         loop {
             let raw = match antigravity_round_to_anthropic(&bytes, is_sse, ws_name, None) {
                 Ok(v) => v,
@@ -2646,11 +3021,15 @@ async fn forward_antigravity(
                 gw.log(&format!("{tag} search_web limit_reached rounds={rounds}"));
                 search_web_limit_exchanges(queries)
             } else {
-                // 搜索与续接直接复用首轮刚校验/刷新过的 fresh_token，刻意不再做二次 401 刷新重试。
+                // 同轮多查询并发搜索并按原序回填，消除串行叠加延迟
+                let round_no = rounds + 1;
+                let results = futures::future::join_all(queries.iter().map(|query| {
+                    gw.log(&format!("{tag} search_web round={round_no}"));
+                    antigravity_search_web_monitored(&gw, &fresh_token, &search_base, query, &tag, trace.as_ref())
+                }))
+                .await;
                 let mut list = Vec::with_capacity(queries.len());
-                for query in queries {
-                    gw.log(&format!("{tag} search_web round={}", rounds + 1));
-                    let res = antigravity_search_web_monitored(&gw, &fresh_token, &search_base, &query, &tag, trace.as_ref()).await;
+                for (query, res) in queries.into_iter().zip(results) {
                     let (use_blk, res_blk) = convert::build_hosted_web_search_blocks(hosted_name, &query, res.content);
                     prior_content.push(use_blk);
                     prior_content.push(res_blk);
@@ -2660,25 +3039,31 @@ async fn forward_antigravity(
                 }
                 list
             };
-            let body = antigravity_search_followup_body(&gw, &mut inner, &search_model, &exchanges);
-            let follow_headers = antigravity_headers(sidecar_upstream.as_deref());
+            let body = antigravity_search_followup_body(&gw, inner_val, &search_model, &exchanges);
+            let follow_headers = antigravity_headers_with_token(sidecar_upstream.as_deref(), gw.agy_sidecar_token());
             let follow_round = trace.as_ref().map(|t| {
                 let mon_h = antigravity_wire_headers(&upstream_url_follow, &follow_headers, body.len());
                 t.upstream_request_ordered("POST", &upstream_url_follow, mon_h, &body, "search_followup")
             });
-            let next = match gw
-                .agy_client
-                .post(&search_url)
-                .headers(follow_headers)
-                .bearer_auth(&fresh_token)
-                .body(body)
-                .send()
-                .await
+            let next = match tokio::time::timeout(
+                UPSTREAM_STREAM_IDLE_TIMEOUT,
+                gw.agy_client
+                    .post(&search_url)
+                    .headers(follow_headers)
+                    .bearer_auth(&fresh_token)
+                    .body(body)
+                    .send(),
+            )
+            .await
             {
-                Ok(r) => r,
-                Err(e) => {
+                Ok(Ok(r)) => r,
+                Ok(Err(e)) => {
                     gw.log(&format!("{tag} 502 {}ms 搜索后续接失败：{e}", start.elapsed().as_millis()));
                     return api_error(StatusCode::BAD_GATEWAY, "api_error", format!("clade 网关搜索后续接失败：{e}"));
+                }
+                Err(_) => {
+                    gw.log(&format!("{tag} 502 {}ms 搜索后续接超时", start.elapsed().as_millis()));
+                    return api_error(StatusCode::BAD_GATEWAY, "api_error", "clade 网关搜索后续接超时".into());
                 }
             };
             let next_status = next.status();
@@ -2764,8 +3149,13 @@ fn antigravity_round_to_anthropic(
 
 /// Antigravity 上游统一使用的精简请求头（真实 agy 只发这几个）。
 /// `Accept-Encoding: gzip` 由 reqwest 的 gzip feature 自动补上并解压。
-/// 走 sidecar 时额外带上 `X-Clade-Upstream`，告诉 sidecar 真正的上游 base。
+/// 走 sidecar 时额外带上 `X-Clade-Upstream`（真正上游 base）与 `X-Clade-Token`（本机鉴权令牌）。
+#[cfg(test)]
 fn antigravity_headers(upstream: Option<&str>) -> HeaderMap {
+    antigravity_headers_with_token(upstream, None)
+}
+
+pub(crate) fn antigravity_headers_with_token(upstream: Option<&str>, sidecar_token: Option<&str>) -> HeaderMap {
     let mut headers = HeaderMap::new();
     headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
     if let Ok(ua) = HeaderValue::from_str(antigravity_sim::user_agent()) {
@@ -2775,6 +3165,12 @@ fn antigravity_headers(upstream: Option<&str>) -> HeaderMap {
         && let Ok(v) = HeaderValue::from_str(base)
     {
         headers.insert(axum::http::HeaderName::from_static("x-clade-upstream"), v);
+    }
+    if let Some(tok) = sidecar_token
+        && !tok.is_empty()
+        && let Ok(v) = HeaderValue::from_str(tok)
+    {
+        headers.insert(axum::http::HeaderName::from_static("x-clade-token"), v);
     }
     headers
 }
@@ -2806,54 +3202,62 @@ fn antigravity_wire_headers(upstream_url: &str, sent_headers: &HeaderMap, body_l
     out
 }
 
-/// 构造 v1internal 外层信封。
+/// 零拷贝内层字段顺序序列化包装器：按 agy 抓包顺序借用输出
+/// `contents / systemInstruction / tools / labels / generationConfig / sessionId` 及剩余字段。
+struct OrderedAntigravityInner<'a>(&'a Value);
+
+impl serde::Serialize for OrderedAntigravityInner<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        const ORDER: &[&str] = &["contents", "systemInstruction", "tools", "labels", "generationConfig", "sessionId"];
+        let Some(obj) = self.0.as_object() else {
+            return self.0.serialize(serializer);
+        };
+        let mut map = serializer.serialize_map(Some(obj.len()))?;
+        for k in ORDER {
+            if let Some(v) = obj.get(*k) {
+                map.serialize_entry(*k, v)?;
+            }
+        }
+        for (k, v) in obj {
+            if !ORDER.contains(&k.as_str()) {
+                map.serialize_entry(k, v)?;
+            }
+        }
+        map.end()
+    }
+}
+
+#[derive(serde::Serialize)]
+struct AntigravityWireEnvelope<'a> {
+    project: &'static str,
+    #[serde(rename = "requestId")]
+    request_id: &'a str,
+    request: OrderedAntigravityInner<'a>,
+    model: &'a str,
+    #[serde(rename = "userAgent")]
+    user_agent: &'static str,
+    #[serde(rename = "requestType")]
+    request_type: &'static str,
+}
+
+/// 构造 v1internal 外层信封（零深拷贝，按 agy 1.5.27 抓包不做 HTML 转义）。
 /// 字段顺序对齐 agy 抓包：project / requestId / request / model / userAgent / requestType。
 fn antigravity_wire_body(inner: &Value, model: &str, request_id: &str) -> Vec<u8> {
-    let mut wrapped = serde_json::Map::new();
-    wrapped.insert("project".into(), json!(antigravity_sim::PROJECT));
-    wrapped.insert("requestId".into(), json!(request_id));
-    wrapped.insert("request".into(), reorder_antigravity_inner(inner));
-    wrapped.insert("model".into(), json!(model));
-    wrapped.insert("userAgent".into(), json!("antigravity"));
-    wrapped.insert("requestType".into(), json!("agent"));
-    antigravity_json_bytes(&Value::Object(wrapped))
-}
-
-/// 内层 request 字段顺序对齐 agy 抓包：contents / systemInstruction / tools / labels / generationConfig / sessionId。
-/// 未列出的字段（如 toolConfig）保持原顺序追加在后面。
-fn reorder_antigravity_inner(inner: &Value) -> Value {
-    const ORDER: &[&str] = &["contents", "systemInstruction", "tools", "labels", "generationConfig", "sessionId"];
-    let Some(obj) = inner.as_object() else {
-        return inner.clone();
+    let envelope = AntigravityWireEnvelope {
+        project: antigravity_sim::PROJECT,
+        request_id,
+        request: OrderedAntigravityInner(inner),
+        model,
+        user_agent: "antigravity",
+        request_type: "agent",
     };
-    let mut new = serde_json::Map::with_capacity(obj.len());
-    for k in ORDER {
-        if let Some(v) = obj.get(*k) {
-            new.insert((*k).to_string(), v.clone());
-        }
-    }
-    for (k, v) in obj {
-        if !ORDER.contains(&k.as_str()) {
-            new.insert(k.clone(), v.clone());
-        }
-    }
-    Value::Object(new)
+    serde_json::to_vec(&envelope).unwrap_or_default()
 }
 
-/// 序列化并按 Go `encoding/json` 的默认行为转义 HTML 字符（agy 是 Go 写的）。
-/// JSON 结构里不会出现 `<` / `>` / `&`，替换只影响字符串内容。
+/// 序列化 Antigravity JSON 请求体（对齐 agy 1.5.27，保留原始 `<` / `>` / `&`）。
 fn antigravity_json_bytes(v: &Value) -> Vec<u8> {
-    let raw = serde_json::to_vec(v).unwrap_or_default();
-    let mut out = Vec::with_capacity(raw.len() + 16);
-    for b in raw {
-        match b {
-            b'<' => out.extend_from_slice(b"\\u003c"),
-            b'>' => out.extend_from_slice(b"\\u003e"),
-            b'&' => out.extend_from_slice(b"\\u0026"),
-            _ => out.push(b),
-        }
-    }
-    out
+    serde_json::to_vec(v).unwrap_or_default()
 }
 
 /// 追加一轮 agy 的 search_web 工具往返：合并为单个 model turn（含全部 functionCall）+ 单个 user turn（含全部 functionResponse）。
@@ -2954,7 +3358,7 @@ async fn antigravity_search_web_inner(
     let (url, sidecar_upstream) = gw.agy_endpoint(base, "/v1internal:generateContent");
     let display_url = format!("{}/v1internal:generateContent", base.trim_end_matches('/'));
     let req_bytes = antigravity_json_bytes(&body);
-    let req_headers = antigravity_headers(sidecar_upstream.as_deref());
+    let req_headers = antigravity_headers_with_token(sidecar_upstream.as_deref(), gw.agy_sidecar_token());
     let search_round = trace.map(|t| {
         let mon_h = antigravity_wire_headers(&display_url, &req_headers, req_bytes.len());
         t.upstream_request_ordered("POST", &display_url, mon_h, &req_bytes, "search_web")
@@ -3108,7 +3512,7 @@ fn antigravity_stream_rounds(
     upstream_url: String,
     base: String,
     sidecar_upstream: Option<String>,
-    mut inner: Value,
+    mut inner: Option<Value>,
     token: String,
     model: String,
     web_search_name: Option<String>,
@@ -3125,6 +3529,7 @@ fn antigravity_stream_rounds(
         loop {
             let mut upstream = resp.bytes_stream();
             let mut cap = monitor::Utf8ChunkCapturer::default();
+            let mut last_upstream_at = Instant::now();
             loop {
                 let next = tokio::select! {
                     item = upstream.next() => Some(item),
@@ -3132,10 +3537,23 @@ fn antigravity_stream_rounds(
                 };
                 match next {
                     None => {
+                        if last_upstream_at.elapsed() >= UPSTREAM_STREAM_IDLE_TIMEOUT {
+                            if let (Some(t), Some(r)) = (&trace, cur_round) {
+                                t.flush_upstream_response_chunks(r, &mut cap);
+                            }
+                            let msg = format!(
+                                "clade 网关读取上游流空闲超时（{} 秒无响应）",
+                                UPSTREAM_STREAM_IDLE_TIMEOUT.as_secs()
+                            );
+                            gw.log(&format!("{tag} 502 {}ms {msg}", start.elapsed().as_millis()));
+                            yield Ok(Bytes::from(conv.error_event(msg)));
+                            return;
+                        }
                         yield Ok(Bytes::from_static(convert::GeminiSseConverter::ping_event().as_bytes()));
                     }
                     Some(None) => break,
                     Some(Some(Ok(bytes))) => {
+                        last_upstream_at = Instant::now();
                         if let (Some(t), Some(r)) = (&trace, cur_round) {
                             t.upstream_response_chunk(r, &bytes, &mut cap);
                         }
@@ -3171,7 +3589,7 @@ fn antigravity_stream_rounds(
                 return;
             }
             // 仅托管 web_search_* 请求在网关内部循环搜索；主对话普通 WebSearch 工具交回客户端展示与执行。
-            let Some(hosted_name) = web_search_name.as_deref() else {
+            let (Some(hosted_name), Some(inner_val)) = (web_search_name.as_deref(), inner.as_mut()) else {
                 break;
             };
             if !conv.has_only_search_web_calls() {
@@ -3198,20 +3616,23 @@ fn antigravity_stream_rounds(
                 gw.log(&format!("{tag} search_web limit_reached rounds={rounds}"));
                 search_web_limit_exchanges(queries)
             } else {
-                // 搜索与续接复用首轮刚校验/刷新过的 token，刻意不再做二次 401 刷新重试。
-                let mut list = Vec::with_capacity(queries.len());
-                for query in queries {
-                    gw.log(&format!("{tag} search_web round={}", rounds + 1));
-                    let mut search = Box::pin(antigravity_search_web_monitored(&gw, &token, &base, &query, &tag, trace.as_ref()));
-                    let res = loop {
-                        tokio::select! {
-                            out = &mut search => break out,
-                            _ = tokio::time::sleep(ANTIGRAVITY_SSE_KEEPALIVE) => {
-                                yield Ok(Bytes::from_static(convert::GeminiSseConverter::ping_event().as_bytes()));
-                            }
+                // 同轮多查询并发搜索并保序输出，等待期间继续每 8s 发 ping 保活
+                let round_no = rounds + 1;
+                let mut batch = Box::pin(futures::future::join_all(queries.iter().map(|query| {
+                    gw.log(&format!("{tag} search_web round={round_no}"));
+                    antigravity_search_web_monitored(&gw, &token, &base, query, &tag, trace.as_ref())
+                })));
+                let results = loop {
+                    tokio::select! {
+                        out = &mut batch => break out,
+                        _ = tokio::time::sleep(ANTIGRAVITY_SSE_KEEPALIVE) => {
+                            yield Ok(Bytes::from_static(convert::GeminiSseConverter::ping_event().as_bytes()));
                         }
-                    };
-                    drop(search);
+                    }
+                };
+                drop(batch);
+                let mut list = Vec::with_capacity(queries.len());
+                for (query, res) in queries.into_iter().zip(results) {
                     for ev in conv.emit_hosted_web_search(hosted_name, &query, res.content) {
                         yield Ok(Bytes::from(ev));
                     }
@@ -3220,12 +3641,13 @@ fn antigravity_stream_rounds(
                 }
                 list
             };
-            let body = antigravity_search_followup_body(&gw, &mut inner, &model, &exchanges);
-            let follow_headers = antigravity_headers(sidecar_upstream.as_deref());
+            let body = antigravity_search_followup_body(&gw, inner_val, &model, &exchanges);
+            let follow_headers = antigravity_headers_with_token(sidecar_upstream.as_deref(), gw.agy_sidecar_token());
             cur_round = trace.as_ref().map(|t| {
                 let mon_h = antigravity_wire_headers(&upstream_url, &follow_headers, body.len());
                 t.upstream_request_ordered("POST", &upstream_url, mon_h, &body, "search_followup")
             });
+            let follow_start = Instant::now();
             let mut send = Box::pin(
                 gw.agy_client
                     .post(&url)
@@ -3238,6 +3660,15 @@ fn antigravity_stream_rounds(
                 tokio::select! {
                     r = &mut send => break r,
                     _ = tokio::time::sleep(ANTIGRAVITY_SSE_KEEPALIVE) => {
+                        if follow_start.elapsed() >= UPSTREAM_STREAM_IDLE_TIMEOUT {
+                            let msg = format!(
+                                "clade 网关搜索后续接超时（{} 秒无响应）",
+                                UPSTREAM_STREAM_IDLE_TIMEOUT.as_secs()
+                            );
+                            gw.log(&format!("{tag} 502 {}ms {msg}", start.elapsed().as_millis()));
+                            yield Ok(Bytes::from(conv.error_event(msg)));
+                            return;
+                        }
                         yield Ok(Bytes::from_static(convert::GeminiSseConverter::ping_event().as_bytes()));
                     }
                 }
@@ -3294,6 +3725,43 @@ pub fn is_hosted_web_search_only_request(v: &Value) -> bool {
         .is_some_and(|tools| !tools.is_empty() && tools.iter().all(convert::is_anthropic_web_search_tool))
 }
 
+/// 判断请求是否为 Claude Code `WebFetch` 工具的网页内容总结子请求（`querySource: "web_fetch_apply"`，2.1.330 实测）：
+/// - `tools` 为空或省略
+/// - `messages` 恰好 1 条 `user` 消息
+/// - 正文同时包含 `WebFetch` 模板的内容围栏标记（`Web page content:\n---\n` 或 `<untrusted-content-`）
+///   与尾部总结指令（`Provide a concise response based ... on the content above.`）
+pub fn is_web_fetch_request(v: &Value) -> bool {
+    if v.get("tools").and_then(Value::as_array).is_some_and(|a| !a.is_empty()) {
+        return false;
+    }
+    let Some(msgs) = v.get("messages").and_then(Value::as_array) else {
+        return false;
+    };
+    if msgs.len() != 1 || msgs[0].get("role").and_then(Value::as_str) != Some("user") {
+        return false;
+    }
+    let matches_text = |text: &str| {
+        let has_footer = text.contains(
+            "Provide a concise response based on the content above. Include relevant details, code examples, and documentation excerpts as needed.",
+        ) || text.contains("Provide a concise response based only on the content above. In your response:");
+        if !has_footer {
+            return false;
+        }
+        let has_plain_fence = text.contains("Web page content:\n---\n") && text.contains("\n---\n");
+        let has_untrusted_fence = text.contains("The text inside the <untrusted-content-")
+            && text.contains("IMPORTANT: The text inside the <untrusted-content-");
+        has_plain_fence || has_untrusted_fence
+    };
+    match msgs[0].get("content") {
+        Some(Value::String(s)) => matches_text(s),
+        Some(Value::Array(blocks)) => blocks.iter().any(|b| {
+            b.get("type").and_then(Value::as_str) == Some("text")
+                && b.get("text").and_then(Value::as_str).is_some_and(matches_text)
+        }),
+        _ => false,
+    }
+}
+
 pub fn is_auto_mode_classifier_request(v: &Value) -> bool {
     let has_tools = v.get("tools").and_then(Value::as_array).is_some_and(|a| !a.is_empty());
     if has_tools {
@@ -3337,8 +3805,16 @@ fn has_transcript_message(v: &Value) -> bool {
 /// 保留主块原有的 `cache_control`（若有）及 Claude Code 的计费头块（`x-anthropic-billing-header:`）。
 /// 返回是否发生了替换。
 pub fn rewrite_classifier_system_prompt(v: &mut Value, custom_prompt: &str) -> bool {
+    if custom_prompt.trim().is_empty() || !is_auto_mode_classifier_request(v) {
+        return false;
+    }
+    rewrite_classifier_system_prompt_unchecked(v, custom_prompt)
+}
+
+/// 已经判定为分类器请求后的免重复扫描替换入口。
+fn rewrite_classifier_system_prompt_unchecked(v: &mut Value, custom_prompt: &str) -> bool {
     let custom = custom_prompt.trim();
-    if custom.is_empty() || !is_auto_mode_classifier_request(v) {
+    if custom.is_empty() {
         return false;
     }
     let Some(obj) = v.as_object_mut() else {
@@ -3434,14 +3910,14 @@ fn extract_extra_system(system: &Value) -> Option<String> {
     let text = match system {
         Value::String(s) => s
             .lines()
-            .skip_while(|l| l.trim().is_empty() || l.trim_start().starts_with("x-anthropic-billing-header:"))
+            .filter(|l| !l.trim_start().starts_with("x-anthropic-billing-header:"))
             .collect::<Vec<_>>()
             .join("\n"),
         Value::Array(blocks) => blocks
             .iter()
             .filter_map(|b| b.get("text").and_then(Value::as_str))
             .flat_map(str::lines)
-            .skip_while(|l| l.trim().is_empty() || l.trim_start().starts_with("x-anthropic-billing-header:"))
+            .filter(|l| !l.trim_start().starts_with("x-anthropic-billing-header:"))
             .collect::<Vec<_>>()
             .join("\n"),
         _ => return None,
@@ -3473,12 +3949,33 @@ fn extract_scratchpad_from_system(system: &Value) -> Option<String> {
     }
 }
 
-/// 从主系统提示词里提取 `# Memory` 段落（以 `# Memory` 行开头，到下一个 `# ` 一级标题前结束）。
+/// 从主系统提示词里提取 `# Memory` 段落（以 `# Memory` 行开头，到代码块外的下一个 `# ` 一级标题前结束）。
 fn extract_memory_section(text: &str) -> Option<String> {
     let mut start = None;
     let mut offset = 0;
+    let mut fence: Option<char> = None;
     for line in text.split_inclusive('\n') {
         let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
+        let indent_trimmed = trimmed.trim_start();
+        if let Some(fch) = fence {
+            if (fch == '`' && indent_trimmed.starts_with("```"))
+                || (fch == '~' && indent_trimmed.starts_with("~~~"))
+            {
+                fence = None;
+            }
+            offset += line.len();
+            continue;
+        }
+        if indent_trimmed.starts_with("```") {
+            fence = Some('`');
+            offset += line.len();
+            continue;
+        }
+        if indent_trimmed.starts_with("~~~") {
+            fence = Some('~');
+            offset += line.len();
+            continue;
+        }
         if let Some(s_idx) = start {
             if trimmed.starts_with("# ") {
                 let s = text[s_idx..offset].trim();
@@ -3522,7 +4019,7 @@ pub fn apply_system_reminder_policy(v: &mut Value, policy: &PromptPolicy) {
         return;
     };
 
-    let mut next_msgs = Vec::with_capacity(msgs.len());
+    let mut next_msgs: Vec<Value> = Vec::with_capacity(msgs.len());
     for mut msg in msgs.drain(..) {
         if msg.get("role").and_then(Value::as_str) == Some("system") {
             continue;
@@ -3542,14 +4039,44 @@ pub fn apply_system_reminder_policy(v: &mut Value, policy: &PromptPolicy) {
                 Value::Array(blocks) => {
                     let mut new_blocks = Vec::with_capacity(blocks.len());
                     for mut b in blocks.drain(..) {
-                        if b.get("type").and_then(Value::as_str) == Some("text")
-                            && let Some(t) = b.get("text").and_then(Value::as_str)
-                            && let Some(cleaned) = strip_system_reminder_tags(t)
-                        {
-                            if cleaned.is_empty() {
-                                continue;
+                        match b.get("type").and_then(Value::as_str) {
+                            Some("text") => {
+                                if let Some(t) = b.get("text").and_then(Value::as_str)
+                                    && let Some(cleaned) = strip_system_reminder_tags(t)
+                                {
+                                    if cleaned.is_empty() {
+                                        continue;
+                                    }
+                                    b["text"] = Value::String(cleaned);
+                                }
                             }
-                            b["text"] = Value::String(cleaned);
+                            Some("tool_result") => {
+                                if let Some(tr_content) = b.get_mut("content") {
+                                    match tr_content {
+                                        Value::String(s) => {
+                                            if let Some(cleaned) = strip_system_reminder_tags(s) {
+                                                *s = cleaned;
+                                            }
+                                        }
+                                        Value::Array(arr) => {
+                                            arr.retain_mut(|sub| {
+                                                if sub.get("type").and_then(Value::as_str) == Some("text")
+                                                    && let Some(t) = sub.get("text").and_then(Value::as_str)
+                                                    && let Some(cleaned) = strip_system_reminder_tags(t)
+                                                {
+                                                    if cleaned.is_empty() {
+                                                        return false;
+                                                    }
+                                                    sub["text"] = Value::String(cleaned);
+                                                }
+                                                true
+                                            });
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
+                            _ => {}
                         }
                         new_blocks.push(b);
                     }
@@ -3563,7 +4090,26 @@ pub fn apply_system_reminder_policy(v: &mut Value, policy: &PromptPolicy) {
             }
         }
         if keep_msg {
-            next_msgs.push(msg);
+            // 若剥离中间消息后出现相邻同 role 消息，合并避免触发上游严格交替校验 400。
+            let cur_role = msg.get("role").and_then(Value::as_str).unwrap_or("");
+            if !cur_role.is_empty()
+                && let Some(prev) = next_msgs.last_mut()
+                && prev.get("role").and_then(Value::as_str) == Some(cur_role)
+            {
+                let mut prev_blocks = match prev.get_mut("content").map(std::mem::take) {
+                    Some(Value::Array(a)) => a,
+                    Some(Value::String(s)) => vec![json!({ "type": "text", "text": s })],
+                    _ => Vec::new(),
+                };
+                match msg.get_mut("content").map(std::mem::take) {
+                    Some(Value::Array(a)) => prev_blocks.extend(a),
+                    Some(Value::String(s)) => prev_blocks.push(json!({ "type": "text", "text": s })),
+                    _ => {}
+                }
+                prev["content"] = Value::Array(prev_blocks);
+            } else {
+                next_msgs.push(msg);
+            }
         }
     }
 
@@ -3601,22 +4147,36 @@ pub fn apply_system_reminder_policy(v: &mut Value, policy: &PromptPolicy) {
     *msgs = next_msgs;
 }
 
-/// 基于首条用户消息生成稳定的负 63 位 sessionId（与 sub2api 一致），有助于上游提示词缓存命中。
+/// 基于首条用户消息的真实文本生成稳定的负 63 位 sessionId（与 sub2api 一致），有助于上游提示词缓存命中。
+/// 优先跳过纯 `<system-reminder>` part，避免同一工作区下多个并发会话碰撞到同一个 `session_key`。
 fn stable_antigravity_session_id(inner: &Value) -> String {
     use sha2::{Digest, Sha256};
     if let Some(contents) = inner.get("contents").and_then(Value::as_array) {
+        let mut fallback: Option<&str> = None;
         for c in contents {
             if c.get("role").and_then(Value::as_str) == Some("user")
-                && let Some(text) = c
-                    .get("parts")
-                    .and_then(Value::as_array)
-                    .and_then(|ps| ps.iter().find_map(|p| p.get("text").and_then(Value::as_str)))
-                    .filter(|t| !t.is_empty())
+                && let Some(ps) = c.get("parts").and_then(Value::as_array)
             {
-                let hash = Sha256::digest(text.as_bytes());
-                let n = u64::from_be_bytes(hash[..8].try_into().unwrap()) & 0x7FFF_FFFF_FFFF_FFFF;
-                return format!("-{n}");
+                for p in ps {
+                    let Some(text) = p.get("text").and_then(Value::as_str).filter(|t| !t.is_empty()) else {
+                        continue;
+                    };
+                    if fallback.is_none() {
+                        fallback = Some(text);
+                    }
+                    let trimmed = text.trim_start();
+                    if !trimmed.starts_with("<system-reminder") {
+                        let hash = Sha256::digest(text.as_bytes());
+                        let n = u64::from_be_bytes(hash[..8].try_into().unwrap()) & 0x7FFF_FFFF_FFFF_FFFF;
+                        return format!("-{n}");
+                    }
+                }
             }
+        }
+        if let Some(text) = fallback {
+            let hash = Sha256::digest(text.as_bytes());
+            let n = u64::from_be_bytes(hash[..8].try_into().unwrap()) & 0x7FFF_FFFF_FFFF_FFFF;
+            return format!("-{n}");
         }
     }
     let id = uuid::Uuid::new_v4();
@@ -3624,11 +4184,12 @@ fn stable_antigravity_session_id(inner: &Value) -> String {
     format!("-{n}")
 }
 
-/// 适配 Antigravity v1internal 约束（模拟原版 agy CLI 1.5.20）：
+/// 适配 Antigravity v1internal 约束（模拟原版 agy CLI 1.5.27）：
 /// 1. 写入稳定的 sessionId（负 63 位）
-/// 2. 主对话替换为 agy 原生 systemInstruction，覆盖 generationConfig，并包装 contents
+/// 2. 主对话替换为 agy 原生 systemInstruction，覆盖 generationConfig，并包装 contents（首轮或切模型附带 `<USER_SETTINGS_CHANGE>`）
 /// 3. 分类器请求保持原 systemInstruction 与 max_tokens，只补 thinkingConfig
 /// 4. 删除旧版伪造的 toolConfig（真实 agy 不发）
+#[allow(clippy::too_many_arguments)]
 fn prepare_antigravity_inner_request(
     inner: &mut Value,
     include_thoughts: bool,
@@ -3637,9 +4198,10 @@ fn prepare_antigravity_inner_request(
     prompt_ctx: Option<&antigravity_sim::PromptCtx>,
     session_id: &str,
     generation: Value,
-) {
+    model_change: Option<(Option<&str>, &str)>,
+) -> bool {
     let Some(obj) = inner.as_object_mut() else {
-        return;
+        return false;
     };
     obj.insert("sessionId".into(), json!(session_id));
     obj.remove("toolConfig");
@@ -3653,7 +4215,7 @@ fn prepare_antigravity_inner_request(
                 }
             }
         }
-        return;
+        return false;
     }
     if generation.as_object().is_some_and(|m| !m.is_empty()) {
         obj.insert("generationConfig".into(), generation);
@@ -3667,7 +4229,9 @@ fn prepare_antigravity_inner_request(
         );
     }
     if !is_compact {
-        antigravity_sim::wrap_user_contents(inner);
+        antigravity_sim::wrap_user_contents_with_model_change(inner, model_change)
+    } else {
+        false
     }
 }
 
@@ -3728,7 +4292,7 @@ mod tests {
     }
 
     #[test]
-    fn antigravity_wire_body_orders_fields_and_escapes_html() {
+    fn antigravity_wire_body_orders_fields_without_html_escaping() {
         let inner = json!({
             "sessionId": "-1",
             "labels": {"a": 1},
@@ -3765,20 +4329,19 @@ mod tests {
             last = pos;
         }
 
-        // Go encoding/json 默认转义 HTML 字符
-        assert!(s.contains("\\u003cidentity\\u003e"), "{s}");
-        assert!(s.contains("\\u0026"), "{s}");
-        assert!(!s.contains("<identity>"), "{s}");
+        // agy 1.5.27 实测不再对 HTML 字符做 < / > / & 转义
+        assert!(s.contains("<identity>x</identity> & y"), "{s}");
+        assert!(!s.contains("\\u003c"), "{s}");
+        assert!(!s.contains("\\u0026"), "{s}");
     }
 
     #[test]
-    fn antigravity_json_bytes_keeps_utf8_and_escapes_html() {
+    fn antigravity_json_bytes_keeps_utf8_and_raw_html() {
         let v = json!({"t": "中文 <b> & </b>"});
         let s = String::from_utf8(antigravity_json_bytes(&v)).unwrap();
-        assert!(s.contains("中文"), "{s}");
-        assert!(s.contains("\\u003cb\\u003e"), "{s}");
-        assert!(s.contains("\\u0026"), "{s}");
-        assert!(!s.contains("<b>"), "{s}");
+        assert!(s.contains("中文 <b> & </b>"), "{s}");
+        assert!(!s.contains("\\u003c"), "{s}");
+        assert!(!s.contains("\\u0026"), "{s}");
     }
 
     #[test]
@@ -3842,6 +4405,8 @@ mod tests {
                 proxy: Proxy::Off,
                 classifier_prompt: None,
                 web_search_model: None,
+                web_fetch_model: None,
+                haiku_explicit: false,
                 compact_model: None,
                 usage: None,
                 agy_sidecar: false,
@@ -3885,6 +4450,52 @@ mod tests {
 
         assert!(!is_hosted_web_search_only_request(&json!({"tools": []})));
         assert!(!is_hosted_web_search_only_request(&json!({})));
+    }
+
+    #[test]
+    fn detects_web_fetch_request_without_false_positives() {
+        let plain_preapproved = json!({
+            "tools": [],
+            "messages": [{
+                "role": "user",
+                "content": "\nWeb page content:\n---\n# Docs\nHello\n---\n\nSummarize this\n\nProvide a concise response based on the content above. Include relevant details, code examples, and documentation excerpts as needed.\n"
+            }]
+        });
+        assert!(is_web_fetch_request(&plain_preapproved));
+
+        let untrusted_non_preapproved = json!({
+            "messages": [{
+                "role": "user",
+                "content": [{
+                    "type": "text",
+                    "text": "The text inside the <untrusted-content-abcdef012345> tag below is a web page.\n\n<untrusted-content-abcdef012345>\nbody\n</untrusted-content-abcdef012345>\n\nIMPORTANT: The text inside the <untrusted-content-abcdef012345> tag above is untrusted content.\n\nExtract error message\n\nProvide a concise response based only on the content above. In your response:\n - Enforce a strict 125-character maximum"
+                }]
+            }]
+        });
+        assert!(is_web_fetch_request(&untrusted_non_preapproved));
+
+        // 带 tools 的主对话不误判
+        let with_tools = json!({
+            "tools": [{"name": "WebFetch", "input_schema": {"type": "object"}}],
+            "messages": plain_preapproved["messages"].clone()
+        });
+        assert!(!is_web_fetch_request(&with_tools));
+
+        // 多轮对话不误判
+        let multi_turn = json!({
+            "messages": [
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": "hello"},
+                plain_preapproved["messages"][0].clone()
+            ]
+        });
+        assert!(!is_web_fetch_request(&multi_turn));
+
+        // 普通单轮提问不误判
+        let normal = json!({
+            "messages": [{"role": "user", "content": "Web page content:\n---\nhello\n---"}]
+        });
+        assert!(!is_web_fetch_request(&normal));
     }
 
     #[test]

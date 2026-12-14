@@ -11,7 +11,12 @@ use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::{path::PathBuf, process::Command, sync::OnceLock, time::Duration};
+use std::{
+    path::PathBuf,
+    process::Command,
+    sync::{Arc, Mutex, OnceLock},
+    time::Duration,
+};
 
 /// Antigravity 官方公开安装型 OAuth 客户端凭据（与 cc-switch / sub2api 一致）
 pub const CLIENT_ID: &str = "1071006060591-tmhssin2h21lcre235vtolojh4g403ep.apps.googleusercontent.com";
@@ -35,7 +40,7 @@ pub const SCOPES: &str = "openid \
     https://www.googleapis.com/auth/aicode";
 
 /// 探测不到本机 agy 版本时的兜底版本号
-const FALLBACK_AGY_VERSION: &str = "1.5.20";
+const FALLBACK_AGY_VERSION: &str = "1.5.27";
 
 static CLI_USER_AGENT: OnceLock<String> = OnceLock::new();
 
@@ -247,7 +252,7 @@ pub async fn browser_login(card_id: &str, global: &Global) -> Result<AuthStatus>
         email = fetch_userinfo_email(&client, &tokens.access_token).await.unwrap_or_default();
     }
 
-    let (project_id, plan) = resolve_code_assist(&client, &tokens.access_token).await?;
+    let (project_id, plan) = resolve_code_assist(global, &tokens.access_token).await?;
 
     let creds = AntigravityCreds {
         access_token: tokens.access_token,
@@ -303,21 +308,103 @@ async fn fetch_userinfo_email(client: &reqwest::Client, access_token: &str) -> O
     v.get("email").and_then(Value::as_str).map(String::from)
 }
 
-/// 调用 loadCodeAssist 获取 project_id 与套餐名；若账号无资格直接返回 Google 原因；若未初始化则尝试 onboardUser。
-async fn resolve_code_assist(client: &reqwest::Client, access_token: &str) -> Result<(String, String)> {
-    let metadata = json!({
-        "ideType": "ANTIGRAVITY",
-        "platform": "PLATFORM_UNSPECIFIED",
-        "pluginType": "GEMINI"
+// ---------- v1internal 请求通道（复用 agy-proxy Go sidecar） ----------
+
+struct SharedSidecar {
+    proxy: Option<String>,
+    sidecar: Arc<crate::agy_sidecar::AgySidecar>,
+}
+
+static SHARED_SIDECAR: OnceLock<Mutex<Option<SharedSidecar>>> = OnceLock::new();
+
+fn shared_sidecar(proxy: Option<&str>) -> Option<Arc<crate::agy_sidecar::AgySidecar>> {
+    let cell = SHARED_SIDECAR.get_or_init(|| Mutex::new(None));
+    let mut guard = cell.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(cached) = guard.as_ref()
+        && cached.proxy.as_deref() == proxy
+        && cached.sidecar.is_alive()
+    {
+        return Some(Arc::clone(&cached.sidecar));
+    }
+    *guard = None;
+    let sidecar = Arc::new(crate::agy_sidecar::AgySidecar::start(proxy).ok()?);
+    *guard = Some(SharedSidecar {
+        proxy: proxy.map(String::from),
+        sidecar: Arc::clone(&sidecar),
     });
-    let resp = client
-        .post(format!("{API_BASE_URL}/v1internal:loadCodeAssist"))
-        .bearer_auth(access_token)
-        .header("User-Agent", cli_user_agent())
-        .json(&json!({ "metadata": metadata }))
-        .send()
+    Some(sidecar)
+}
+
+async fn acquire_sidecar(proxy: Option<String>) -> Option<Arc<crate::agy_sidecar::AgySidecar>> {
+    tokio::task::spawn_blocking(move || shared_sidecar(proxy.as_deref()))
         .await
-        .context("调用 loadCodeAssist 失败")?;
+        .ok()
+        .flatten()
+}
+
+/// 经 agy-proxy Go sidecar（找不到时回退 http1_only 直连）向 Cloud Code Assist 发送 v1internal POST 请求，
+/// 与真实 agy CLI 对齐 Go TLS 指纹、ALPN http/1.1 与 HTTP/1.1 请求头顺序（无 Accept）。
+async fn post_v1internal(
+    base_url: &str,
+    path: &str,
+    access_token: &str,
+    body: &Value,
+    global: &Global,
+    timeout: Duration,
+) -> Result<reqwest::Response> {
+    let proxy = crate::core::resolve_proxy(global);
+    let sidecar = acquire_sidecar(crate::gateway::sidecar_proxy(&proxy)).await;
+    post_v1internal_with_sidecar(base_url, path, access_token, body, &proxy, sidecar.as_deref(), timeout).await
+}
+
+async fn post_v1internal_with_sidecar(
+    base_url: &str,
+    path: &str,
+    access_token: &str,
+    body: &Value,
+    proxy: &crate::gateway::Proxy,
+    sidecar: Option<&crate::agy_sidecar::AgySidecar>,
+    timeout: Duration,
+) -> Result<reqwest::Response> {
+    let (url, upstream, token, http_proxy) = match sidecar {
+        Some(s) => (
+            format!("http://127.0.0.1:{}{}", s.port(), path),
+            Some(base_url),
+            Some(s.token()),
+            &crate::gateway::Proxy::Off,
+        ),
+        None => (
+            format!("{}{}", base_url.trim_end_matches('/'), path),
+            None,
+            None,
+            proxy,
+        ),
+    };
+    let client = crate::gateway::build_http_client_with(http_proxy, Some(timeout), true)?;
+    let headers = crate::gateway::antigravity_headers_with_token(upstream, token);
+    let payload = serde_json::to_vec(body)?;
+    Ok(client
+        .post(&url)
+        .headers(headers)
+        .bearer_auth(access_token)
+        .body(payload)
+        .send()
+        .await?)
+}
+
+/// 调用 loadCodeAssist 获取 project_id 与套餐名；若账号无资格直接返回 Google 原因；若未初始化则尝试 onboardUser。
+async fn resolve_code_assist(global: &Global, access_token: &str) -> Result<(String, String)> {
+    let metadata = json!({ "ideType": "ANTIGRAVITY" });
+    let resp = post_v1internal(
+        API_BASE_URL,
+        "/v1internal:loadCodeAssist",
+        access_token,
+        &json!({ "metadata": metadata }),
+        global,
+        OAUTH_HTTP_TIMEOUT,
+    )
+    .await
+    .context("调用 loadCodeAssist 失败")?;
 
     let status = resp.status();
     let text = resp.text().await.unwrap_or_default();
@@ -344,16 +431,18 @@ async fn resolve_code_assist(client: &reqwest::Client, access_token: &str) -> Re
             .and_then(|t| t.get("id").and_then(Value::as_str))
             .unwrap_or("free-tier");
 
-        if let Ok(ob_resp) = client
-            .post(format!("{API_BASE_URL}/v1internal:onboardUser"))
-            .bearer_auth(access_token)
-            .header("User-Agent", cli_user_agent())
-            .json(&json!({
+        if let Ok(ob_resp) = post_v1internal(
+            API_BASE_URL,
+            "/v1internal:onboardUser",
+            access_token,
+            &json!({
                 "tierId": onboard_tier,
                 "metadata": metadata
-            }))
-            .send()
-            .await
+            }),
+            global,
+            OAUTH_HTTP_TIMEOUT,
+        )
+        .await
             && ob_resp.status().is_success()
             && let Ok(ob_v) = ob_resp.json::<Value>().await
             && let Some(pid) = extract_project_id(ob_v.pointer("/response/cloudaicompanionProject"))
@@ -398,19 +487,6 @@ pub async fn refresh_tokens(
     let now_ms = chrono::Utc::now().timestamp_millis();
     let expires_at_ms = now_ms + tokens.expires_in.unwrap_or(3600) * 1000;
 
-    let mut project_id = previous.project_id.clone();
-    let mut plan = previous.plan.clone();
-    if project_id.is_empty()
-        && let Ok((pid, p)) = resolve_code_assist(client, &tokens.access_token).await
-    {
-        if !pid.is_empty() {
-            project_id = pid;
-        }
-        if plan.is_empty() && !p.is_empty() {
-            plan = p;
-        }
-    }
-
     Ok(AntigravityCreds {
         access_token: tokens.access_token,
         refresh_token: tokens
@@ -418,8 +494,8 @@ pub async fn refresh_tokens(
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| previous.refresh_token.clone()),
         email: previous.email.clone(),
-        project_id,
-        plan,
+        project_id: previous.project_id.clone(),
+        plan: previous.plan.clone(),
         expires_at_ms,
         updated_at_ms: now_ms,
     })
@@ -466,41 +542,32 @@ pub async fn ensure_valid_creds(
 pub async fn fetch_models(card_id: &str, global: &Global) -> Result<Vec<String>> {
     let mut creds = load_creds(card_id)?
         .with_context(|| format!("Antigravity 登录卡 {card_id} 还没有登录"))?;
-    let client = build_http_client(global, Duration::from_secs(15))?;
-    ensure_valid_creds(card_id, &mut creds, &client, false).await?;
+    let oauth_client = build_http_client(global, Duration::from_secs(15))?;
+    ensure_valid_creds(card_id, &mut creds, &oauth_client, false).await?;
 
-    if creds.project_id.is_empty()
-        && let Ok((pid, p)) = resolve_code_assist(&client, &creds.access_token).await
-        && !pid.is_empty()
-    {
-        creds.project_id = pid;
-        if creds.plan.is_empty() && !p.is_empty() {
-            creds.plan = p;
-        }
-        let _ = save_creds(card_id, &creds);
-    }
-
-    let send_once = |token: &str, project_id: &str| {
-        let mut body = json!({});
-        if !project_id.is_empty() {
-            body["project"] = json!(project_id);
-        }
-        client
-            .post(format!("{API_BASE_URL}/v1internal:fetchAvailableModels"))
-            .bearer_auth(token)
-            .header("User-Agent", cli_user_agent())
-            .json(&body)
-            .send()
-    };
-
-    let mut resp = send_once(&creds.access_token, &creds.project_id)
+    let body = json!({ "project": crate::antigravity_sim::PROJECT });
+    let mut resp = post_v1internal(
+        API_BASE_URL,
+        "/v1internal:fetchAvailableModels",
+        &creds.access_token,
+        &body,
+        global,
+        Duration::from_secs(15),
+    )
+    .await
+    .context("请求 Antigravity 模型列表失败")?;
+    if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
+        ensure_valid_creds(card_id, &mut creds, &oauth_client, true).await?;
+        resp = post_v1internal(
+            API_BASE_URL,
+            "/v1internal:fetchAvailableModels",
+            &creds.access_token,
+            &body,
+            global,
+            Duration::from_secs(15),
+        )
         .await
         .context("请求 Antigravity 模型列表失败")?;
-    if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
-        ensure_valid_creds(card_id, &mut creds, &client, true).await?;
-        resp = send_once(&creds.access_token, &creds.project_id)
-            .await
-            .context("请求 Antigravity 模型列表失败")?;
     }
 
     let status = resp.status();
@@ -530,46 +597,45 @@ pub fn fetch_usage_blocking(card_id: &str, global: &Global) -> Result<Usage> {
     rt.block_on(fetch_usage(card_id, global))
 }
 
+fn quota_summary_request_body() -> Value {
+    json!({ "project": crate::antigravity_sim::PROJECT })
+}
+
 pub async fn fetch_usage(card_id: &str, global: &Global) -> Result<Usage> {
     let mut creds = load_creds(card_id)?
         .with_context(|| format!("Antigravity 登录卡 {card_id} 还没有登录"))?;
-    let client = build_http_client(global, Duration::from_secs(20))?;
-    ensure_valid_creds(card_id, &mut creds, &client, false).await?;
+    let oauth_client = build_http_client(global, Duration::from_secs(20))?;
+    ensure_valid_creds(card_id, &mut creds, &oauth_client, false).await?;
 
-    if creds.project_id.is_empty() {
-        let (pid, plan) = resolve_code_assist(&client, &creds.access_token).await?;
-        if !pid.is_empty() {
-            creds.project_id = pid;
-        }
-        if !plan.is_empty() {
-            creds.plan = plan;
-        }
-        let _ = save_creds(card_id, &creds);
-    }
-
-    let send_once = |token: &str, project_id: &str| {
-        let mut body = json!({});
-        if !project_id.is_empty() {
-            body["project"] = json!(project_id);
-        }
-        client
-            .post(format!("{API_BASE_URL}/v1internal:retrieveUserQuotaSummary"))
-            .bearer_auth(token)
-            .header("User-Agent", cli_user_agent())
-            .json(&body)
-            .send()
-    };
-
-    let mut resp = send_once(&creds.access_token, &creds.project_id)
+    let body = quota_summary_request_body();
+    let mut resp = post_v1internal(
+        API_BASE_URL,
+        "/v1internal:retrieveUserQuotaSummary",
+        &creds.access_token,
+        &body,
+        global,
+        Duration::from_secs(20),
+    )
+    .await
+    .context("请求 Antigravity 额度接口失败")?;
+    if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
+        ensure_valid_creds(card_id, &mut creds, &oauth_client, true).await?;
+        resp = post_v1internal(
+            API_BASE_URL,
+            "/v1internal:retrieveUserQuotaSummary",
+            &creds.access_token,
+            &body,
+            global,
+            Duration::from_secs(20),
+        )
         .await
         .context("请求 Antigravity 额度接口失败")?;
-    if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
-        ensure_valid_creds(card_id, &mut creds, &client, true).await?;
-        resp = send_once(&creds.access_token, &creds.project_id)
-            .await
-            .context("请求 Antigravity 额度接口失败")?;
     }
 
+    parse_quota_response(resp).await
+}
+
+async fn parse_quota_response(resp: reqwest::Response) -> Result<Usage> {
     let status = resp.status();
     let text = resp.text().await.unwrap_or_default();
     if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
@@ -729,5 +795,138 @@ mod tests {
             }
         });
         assert_eq!(parse_available_models(&v), vec!["claude-sonnet-4-6", "gemini-3.5-flash"]);
+    }
+
+    fn spawn_raw_http_capture(response_body: &'static str) -> (String, std::sync::mpsc::Receiver<String>) {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 4096];
+            let header_end;
+            loop {
+                let n = stream.read(&mut tmp).unwrap();
+                assert!(n > 0, "unexpected EOF before headers");
+                buf.extend_from_slice(&tmp[..n]);
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    header_end = pos + 4;
+                    break;
+                }
+            }
+            let head_str = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+            let content_len: usize = head_str
+                .lines()
+                .find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    k.eq_ignore_ascii_case("content-length").then(|| v.trim().parse().ok()).flatten()
+                })
+                .unwrap_or(0);
+            while buf.len() < header_end + content_len {
+                let n = stream.read(&mut tmp).unwrap();
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&tmp[..n]);
+            }
+            let _ = tx.send(String::from_utf8_lossy(&buf).into_owned());
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                response_body.len(),
+                response_body
+            );
+            let _ = stream.write_all(resp.as_bytes());
+        });
+        (format!("http://{addr}"), rx)
+    }
+
+    #[test]
+    fn quota_request_matches_agy_wire_format_via_sidecar_and_fallback() {
+        let sample_resp = r#"{"groups":[{"buckets":[{"bucketId":"gemini-weekly","remainingFraction":0.75,"resetTime":"2026-12-21T09:49:51Z"}]}]}"#;
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+
+        // 1. 回退直连模式（无 sidecar）：校验路径、HTTP/1.1、UA 与固定 aicode-consumers 请求体
+        let (base_url, rx) = spawn_raw_http_capture(sample_resp);
+        let usage = rt
+            .block_on(async {
+                let resp = post_v1internal_with_sidecar(
+                    &base_url,
+                    "/v1internal:retrieveUserQuotaSummary",
+                    "tok-fallback",
+                    &quota_summary_request_body(),
+                    &crate::gateway::Proxy::Off,
+                    None,
+                    Duration::from_secs(5),
+                )
+                .await?;
+                parse_quota_response(resp).await
+            })
+            .unwrap();
+        let raw = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let (head, body) = raw.split_once("\r\n\r\n").unwrap();
+        assert!(head.starts_with("POST /v1internal:retrieveUserQuotaSummary HTTP/1.1\r\n"), "{head}");
+        assert_eq!(body, r#"{"project":"aicode-consumers"}"#);
+        assert_eq!(usage.windows.len(), 1);
+        assert!((usage.windows[0].percent - 25.0).abs() < 0.01);
+
+        // 2. 经 agy-proxy.exe sidecar 转发：严格校验与 agy 抓包一致的 HTTP/1.1 头顺序、无 Accept、无内部头泄漏
+        let sidecar_exe = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("resources")
+            .join("agy-proxy.exe");
+        if sidecar_exe.is_file() {
+            let sidecar = crate::agy_sidecar::AgySidecar::start_with_exe(sidecar_exe, None).unwrap();
+            assert!(sidecar.is_alive());
+            let (base_url, rx) = spawn_raw_http_capture(sample_resp);
+            let usage = rt
+                .block_on(async {
+                    let resp = post_v1internal_with_sidecar(
+                        &base_url,
+                        "/v1internal:retrieveUserQuotaSummary",
+                        "tok-sidecar",
+                        &quota_summary_request_body(),
+                        &crate::gateway::Proxy::Off,
+                        Some(&sidecar),
+                        Duration::from_secs(5),
+                    )
+                    .await?;
+                    parse_quota_response(resp).await
+                })
+                .unwrap();
+            let raw = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            let (head, body) = raw.split_once("\r\n\r\n").unwrap();
+            let lines: Vec<&str> = head.split("\r\n").collect();
+            assert_eq!(lines[0], "POST /v1internal:retrieveUserQuotaSummary HTTP/1.1");
+            let names: Vec<&str> = lines[1..]
+                .iter()
+                .map(|l| l.split_once(':').unwrap().0)
+                .collect();
+            assert_eq!(
+                names,
+                vec![
+                    "Host",
+                    "User-Agent",
+                    "Content-Length",
+                    "Authorization",
+                    "Content-Type",
+                    "Accept-Encoding",
+                ],
+                "header order mismatch: {head}"
+            );
+            assert!(lines.iter().any(|l| *l == format!("User-Agent: {}", cli_user_agent())));
+            assert!(lines.iter().any(|l| *l == "Authorization: Bearer tok-sidecar"));
+            assert!(lines.iter().any(|l| *l == "Content-Type: application/json"));
+            assert!(lines.iter().any(|l| *l == "Accept-Encoding: gzip"));
+            assert!(!head.to_ascii_lowercase().contains("\r\naccept:"));
+            assert!(!head.to_ascii_lowercase().contains("x-clade-"));
+            assert_eq!(body, r#"{"project":"aicode-consumers"}"#);
+            assert_eq!(usage.windows.len(), 1);
+            assert_eq!(usage.windows[0].label, "Gemini（本周）");
+            assert!((usage.windows[0].percent - 25.0).abs() < 0.01);
+        }
     }
 }

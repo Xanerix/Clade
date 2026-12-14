@@ -4,9 +4,6 @@ Windows 专用的 [Claude Code](https://docs.anthropic.com/en/docs/claude-code) 
 
 核心隔离方式：**每个环境对应一个独立的 `CLAUDE_CONFIG_DIR`**（`~/.clade/Agents/<name>`），避免反复改写全局 `~/.claude/settings.json`，支持多账号 / 多协议模型并行运行，并内置本地聚合网关与可视化管理界面。
 
-> [!WARNING]
-> 目前无法保证Antigravity服务不会封禁，项目作者目前已稳定使用14天
-
 ## 功能特性
 
 - **多类型模型卡（多环境共用）**
@@ -18,6 +15,8 @@ Windows 专用的 [Claude Code](https://docs.anthropic.com/en/docs/claude-code) 
   - **额度与过期提示**：官方账号与 OAuth 登录卡可在界面查看额度进度条与登录到期时间（到期前 7 天标红）；AI Studio 没有额度查询接口，用尽时由上游返回 429。
 - **直连与本地聚合网关**
   - **直连模式**：绑定单张 Anthropic 协议第三方卡、官方卡或全局 `~/.claude` 登录。
+  - **OpenAI 流式输出**：聚合网关将 Chat 兼容服务返回的 `reasoning_content` 或 `reasoning`、Responses 和 Codex 返回的推理摘要分别显示在思考块中。正文和工具参数按增量转发。收到上游响应头后，连续 8 秒没有可转发事件时发送一次 SSE 心跳。思考内容是否可见取决于客户端设置和上游支持。
+  - **Gemini 流式输出**：Gemini Native 和 AI Studio 在普通对话中逐段转发正文，每静默 8 秒发送一次心跳。只有实际启用 `googleSearch` 时才等待搜索来源，以便先显示搜索结果再显示正文。客户端隐藏思考摘要时，网关仍保留后续工具调用所需的签名。
   - **聚合模式**：组合多张非官方卡（第三方 4 协议 / OpenAI OAuth / Antigravity OAuth / AI Studio），由 `clade.exe` 在本机随机端口启动临时 HTTP 网关（随会话退出自动关闭），实现跨卡分配 5 个模型位与 `/model` 实时切换；支持 OpenAI Responses / Codex OAuth 与 Gemini 协议的原生 Web Search 映射；Claude 进程只持有一次性随机 token，真实密钥与 OAuth 凭据均不出网关。
   - **网关提示词改写**（聚合模式，优先级：`环境 > 模型卡 > 全局 > 卡类型默认`）：支持替换 auto 模式分类器提示词（附精简模板）、控制主对话顶层 `system`（保留 / 剥离 / 自定义，自动保留 scratchpad 并可选保留 `# Memory`）以及 `messages` 中的 `<system-reminder>` / `role: "system"` 块。
 - **本地 Token 用量记录与统计分析**

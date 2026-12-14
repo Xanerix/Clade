@@ -283,8 +283,17 @@ fn apply_launch_and_cleanup() {
     assert!(!args.contains(&"--session-id".to_string()), "不选卡不补 scratchpad");
     assert!(args.contains(&format!(
         "--settings={}",
+        serde_json::json!({"claudeMdExcludes": ["C:/zz/CLAUDE.md", global_md], "skipWebFetchPreflight": true})
+    )));
+    store.global.skip_web_fetch_preflight = false;
+    core::save(&store).unwrap();
+    let args_preflight_off = args_of(&core::command(name, &cwd, &["--version".into()]).unwrap());
+    assert!(args_preflight_off.contains(&format!(
+        "--settings={}",
         serde_json::json!({"claudeMdExcludes": ["C:/zz/CLAUDE.md", global_md]})
     )));
+    store.global.skip_web_fetch_preflight = true;
+    core::save(&store).unwrap();
     assert_eq!(args.last().unwrap(), "--version");
     assert_eq!(cmd.get_current_dir(), Some(cwd.as_path()));
     assert!(envs.contains(&("CLAUDE_CONFIG_DIR".into(), Some(dir.display().to_string()))));
@@ -447,6 +456,7 @@ fn apply_launch_and_cleanup() {
         .collect();
     assert_eq!(cli.len(), 1, "--settings 只传一次");
     assert_eq!(cli[0]["claudeMdExcludes"], serde_json::json!(["C:/zz/CLAUDE.md", global_md]));
+    assert_eq!(cli[0]["skipWebFetchPreflight"], true);
     let picker = &cli[0]["modelPicker"];
     assert_eq!(picker["replaceBuiltInOptions"], true, "/model 不显示内置的四档");
     assert_eq!(picker["options"].as_array().unwrap().len(), 4);

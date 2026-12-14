@@ -557,7 +557,7 @@ export default function CardForm({
         : antigravity
           ? "会尝试撤销服务器端授权，并从 Windows 凭据管理器里删掉这张卡的 Antigravity 登录凭据。"
           : aiStudio
-            ? "会从 Windows 凭据管理器里删掉这张卡的 AI Studio Cookie。"
+            ? "会从 Windows 凭据管理器里删掉这张卡绑定的 AI Studio 账号信息。"
             : "会同时从凭据管理器里删掉这张卡的 API key。";
     const ok = await ask(what, { title: `删除模型卡 ${card.id}？`, kind: "warning", okLabel: "删除", cancelLabel: "取消" });
     if (!ok) return;

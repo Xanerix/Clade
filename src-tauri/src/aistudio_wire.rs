@@ -474,13 +474,28 @@ fn encode_schema(schema: &Value) -> Value {
             type_code = 5;
         } else if obj.contains_key("enum") {
             type_code = 1;
-        } else if let Some(first) = obj
-            .get("anyOf")
-            .or_else(|| obj.get("oneOf"))
-            .and_then(Value::as_array)
-            .and_then(|a| a.iter().find(|s| s.get("type").and_then(Value::as_str) != Some("null")))
-        {
-            return encode_schema(first);
+        } else if let Some(variants) = obj.get("anyOf").or_else(|| obj.get("oneOf")).and_then(Value::as_array) {
+            let has_null_variant = variants
+                .iter()
+                .any(|s| s.get("type").and_then(Value::as_str) == Some("null"));
+            if let Some(first) = variants
+                .iter()
+                .find(|s| s.get("type").and_then(Value::as_str) != Some("null"))
+            {
+                let mut encoded = encode_schema(first);
+                if let Some(arr) = encoded.as_array_mut() {
+                    if let Some(desc) = obj.get("description").and_then(Value::as_str).filter(|s| !s.is_empty())
+                        && arr.get(2).is_none_or(Value::is_null)
+                    {
+                        set(arr, 2, Value::String(desc.to_string()));
+                    }
+                    if nullable || has_null_variant {
+                        set(arr, 3, Value::Bool(true));
+                    }
+                }
+                return encoded;
+            }
+            type_code = 1;
         } else {
             // Playground 工具参数不允许 TYPE_UNSPECIFIED (0)，回退为 STRING (1)
             type_code = 1;
@@ -512,7 +527,11 @@ fn encode_schema(schema: &Value) -> Value {
         }
     }
     if let Some(items) = obj.get("items") {
-        set(&mut arr, 5, encode_schema(items));
+        let item_schema = items
+            .as_array()
+            .and_then(|a| a.first())
+            .unwrap_or(items);
+        set(&mut arr, 5, encode_schema(item_schema));
     }
     if let Some(props) = obj.get("properties").and_then(Value::as_object) {
         let pairs: Vec<Value> = props.iter().map(|(k, v)| json!([k, encode_schema(v)])).collect();
@@ -666,55 +685,50 @@ fn sha256_hex(data: &[u8]) -> String {
 
 // ---------- JSPB 稀疏数组补全与流式增量帧扫描 ----------
 
-/// 将完整 JSPB 稀疏 JSON（允许 `[,1]`, `[1,,2]`, `[1,]`）规范化为标准 JSON。
+/// 将完整 JSPB 稀疏 JSON（允许 `[,1]`, `[1,,2]`, `[1,]`）规范化为标准 JSON（单遍字节级快路径）。
 pub fn normalize_sparse_json(input: &str) -> String {
-    let mut norm = Utf8SparseNormalizer::default();
-    let mut out = String::with_capacity(input.len() + 32);
-    norm.push(input, &mut out);
-    out
-}
-
-/// UTF-8 安全的流式 JSPB 稀疏数组规范化器。
-#[derive(Default)]
-struct Utf8SparseNormalizer {
-    in_string: bool,
-    escaped: bool,
-    prev_token: Option<char>,
-}
-
-impl Utf8SparseNormalizer {
-    fn push(&mut self, chunk: &str, out: &mut String) {
-        for ch in chunk.chars() {
-            if self.in_string {
-                out.push(ch);
-                if self.escaped {
-                    self.escaped = false;
-                } else if ch == '\\' {
-                    self.escaped = true;
-                } else if ch == '"' {
-                    self.in_string = false;
-                    self.prev_token = Some('"');
-                }
-                continue;
+    let trimmed = input.trim_start();
+    let trimmed = trimmed.strip_prefix(")]}'").unwrap_or(trimmed);
+    let bytes = trimmed.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len() + 32);
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut prev_token = 0u8;
+    for &b in bytes {
+        if in_string {
+            out.push(b);
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_string = false;
+                prev_token = b'"';
             }
-            if ch.is_whitespace() {
-                out.push(ch);
-                continue;
-            }
-            if ch == ',' && matches!(self.prev_token, Some('[') | Some(',')) {
-                out.push_str("null");
-            } else if ch == ']' && self.prev_token == Some(',') {
-                out.push_str("null");
-            }
-            out.push(ch);
-            if ch == '"' {
-                self.in_string = true;
-            } else {
-                self.prev_token = Some(ch);
-            }
+            continue;
+        }
+        if b.is_ascii_whitespace() {
+            out.push(b);
+            continue;
+        }
+        if (b == b',' && (prev_token == b'[' || prev_token == b',')) || (b == b']' && prev_token == b',') {
+            out.extend_from_slice(b"null");
+        }
+        out.push(b);
+        if b == b'"' {
+            in_string = true;
+        } else {
+            prev_token = b;
         }
     }
+    // 仅向合法 UTF-8 字节流中插入 ASCII `null`，结果必然是合法 UTF-8
+    String::from_utf8(out).unwrap_or_default()
 }
+
+/// 单帧最大允许 32 MiB，防止异常/无闭合响应流打爆内存。
+const MAX_WIRE_FRAME_BYTES: usize = 32 * 1024 * 1024;
+/// 帧缓冲清空后若容量超过此阈值自动收缩。
+const WIRE_BUF_SHRINK_THRESHOLD: usize = 64 * 1024;
 
 /// 流式扫描出的事件：一个完整数据帧，或流尾 `google.rpc.Status` 错误。
 #[derive(Debug, Clone)]
@@ -725,9 +739,9 @@ pub enum WireStreamItem {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ScanPhase {
-    /// 等待最外层 `[`
+    /// 等待最外层 `[`（兼容 Google 常见 XSSI 前缀 `)]}'`）
     WaitOuterOpen,
-    /// 等待 `$[0]` 的 `[`（或直接 `null` 表示无帧只有错误）
+    /// 等待 `$[0]` 的 `[`（或 `null` 表示无帧只有错误，或数字表示顶层一维 `[grpcCode, msg]` 错误）
     WaitListOpen,
     /// 等待帧开头或 `$[0]` 闭合 `]`
     WaitFrameOrEnd,
@@ -744,14 +758,17 @@ enum ScanPhase {
     Done,
 }
 
-/// 增量扫描 `GenerateContent` 响应流 `[[frame_0, frame_1, ...], [grpcCode, msg, ...]?]`。
+/// 单遍字节级增量扫描器：同步完成 JSPB 稀疏数组补 `null` 与帧切分。
+/// 相比旧的两遍 `chars()` 扫描，彻底消除每片中间 `String` 分配与双遍 UTF-8 编解码；
+/// 所有 JSON 语法字节均 `< 0x80`，不会与任何 UTF-8 多字节序列冲突。
 pub struct SparseFrameScanner {
-    norm: Utf8SparseNormalizer,
     phase: ScanPhase,
     depth: usize,
     in_string: bool,
     escaped: bool,
-    buf: String,
+    prev_token: u8,
+    xssi_buf: Vec<u8>,
+    buf: Vec<u8>,
 }
 
 impl Default for SparseFrameScanner {
@@ -763,112 +780,182 @@ impl Default for SparseFrameScanner {
 impl SparseFrameScanner {
     pub fn new() -> Self {
         Self {
-            norm: Utf8SparseNormalizer::default(),
             phase: ScanPhase::WaitOuterOpen,
             depth: 0,
             in_string: false,
             escaped: false,
-            buf: String::new(),
+            prev_token: 0,
+            xssi_buf: Vec::new(),
+            buf: Vec::new(),
         }
+    }
+
+    fn reset_buf(&mut self) {
+        self.buf.clear();
+        if self.buf.capacity() > WIRE_BUF_SHRINK_THRESHOLD {
+            self.buf.shrink_to(8192);
+        }
+    }
+
+    fn push_buf_byte(&mut self, b: u8) -> Result<()> {
+        if self.buf.len() >= MAX_WIRE_FRAME_BYTES {
+            self.reset_buf();
+            bail!("AI Studio 单帧大小超过 32 MiB 上限");
+        }
+        self.buf.push(b);
+        Ok(())
+    }
+
+    fn push_buf_slice(&mut self, s: &[u8]) -> Result<()> {
+        if self.buf.len().saturating_add(s.len()) > MAX_WIRE_FRAME_BYTES {
+            self.reset_buf();
+            bail!("AI Studio 单帧大小超过 32 MiB 上限");
+        }
+        self.buf.extend_from_slice(s);
+        Ok(())
     }
 
     /// 喂入一段新收到的响应文本，返回本次切出的所有完整帧或流尾状态。
     pub fn push(&mut self, chunk: &str) -> Result<Vec<WireStreamItem>> {
-        let mut normalized = String::with_capacity(chunk.len() + 16);
-        self.norm.push(chunk, &mut normalized);
-
         let mut items = Vec::new();
-        for ch in normalized.chars() {
+        for &b in chunk.as_bytes() {
+            // 先执行单遍 JSPB 稀疏数组规范化（字符串内原样透传；仅在帧/trailer 内才需补 null）
+            let insert_null = if self.in_string || b.is_ascii_whitespace() {
+                false
+            } else {
+                (b == b',' && (self.prev_token == b'[' || self.prev_token == b','))
+                    || (b == b']' && self.prev_token == b',')
+            };
+
             match self.phase {
                 ScanPhase::WaitOuterOpen => {
-                    if ch.is_whitespace() {
+                    if b.is_ascii_whitespace() {
                         continue;
                     }
-                    if ch == '[' {
+                    // 跳过 Google 常见 XSSI 前缀 `)]}'`
+                    if matches!(b, b')' | b']' | b'}' | b'\'') && self.xssi_buf.len() < 4 {
+                        self.xssi_buf.push(b);
+                        continue;
+                    }
+                    if b == b'[' {
+                        self.xssi_buf.clear();
+                        self.prev_token = b'[';
                         self.phase = ScanPhase::WaitListOpen;
                     } else {
-                        bail!("AI Studio 响应流不是数组开头：{ch}");
+                        bail!("AI Studio 响应流不是数组开头：{}", b as char);
                     }
                 }
                 ScanPhase::WaitListOpen => {
-                    if ch.is_whitespace() {
+                    if b.is_ascii_whitespace() {
                         continue;
                     }
-                    if ch == '[' {
+                    if b == b'[' {
+                        self.prev_token = b'[';
                         self.phase = ScanPhase::WaitFrameOrEnd;
-                    } else if ch == ']' {
+                    } else if b == b']' {
                         self.phase = ScanPhase::Done;
-                    } else if ch == 'n' {
-                        // `[null, [grpcCode, msg]]` 错误形态：跳过 null 等逗号进入 trailer
-                        self.phase = ScanPhase::AfterList;
-                    }
-                }
-                ScanPhase::WaitFrameOrEnd => {
-                    if ch.is_whitespace() {
-                        continue;
-                    }
-                    if ch == ']' {
-                        self.phase = ScanPhase::AfterList;
-                    } else if ch == '[' || ch == '{' {
-                        self.buf.clear();
-                        self.buf.push(ch);
+                    } else if b == b'n' || b == b',' {
+                        // `[null, [grpcCode, msg]]` 或 `[, [grpcCode, msg]]` 错误形态
+                        self.prev_token = b;
+                        self.phase = if b == b',' { ScanPhase::WaitTrailer } else { ScanPhase::AfterList };
+                    } else if b.is_ascii_digit() || b == b'-' {
+                        // 顶层一维 gRPC 错误数组 `[8, "Quota exceeded", ...]`：补回开头 `[` 转入 InTrailer
+                        self.reset_buf();
+                        self.push_buf_byte(b'[')?;
+                        self.push_buf_byte(b)?;
                         self.depth = 1;
                         self.in_string = false;
                         self.escaped = false;
-                        self.phase = ScanPhase::InFrame;
-                    } else if ch == ',' {
+                        self.prev_token = b;
+                        self.phase = ScanPhase::InTrailer;
+                    }
+                }
+                ScanPhase::WaitFrameOrEnd => {
+                    if b.is_ascii_whitespace() {
                         continue;
+                    }
+                    if b == b']' {
+                        self.prev_token = b']';
+                        self.phase = ScanPhase::AfterList;
+                    } else if b == b'[' || b == b'{' {
+                        self.reset_buf();
+                        self.push_buf_byte(b)?;
+                        self.depth = 1;
+                        self.in_string = false;
+                        self.escaped = false;
+                        self.prev_token = b;
+                        self.phase = ScanPhase::InFrame;
+                    } else if b == b',' {
+                        self.prev_token = b',';
                     }
                 }
                 ScanPhase::InFrame => {
-                    self.buf.push(ch);
-                    if self.step_composite(ch) {
-                        let val: Value = serde_json::from_str(&self.buf)
-                            .with_context(|| format!("解析 AI Studio 响应帧失败：{}", preview(&self.buf, 200)))?;
-                        self.buf.clear();
+                    if insert_null {
+                        self.push_buf_slice(b"null")?;
+                    }
+                    self.push_buf_byte(b)?;
+                    let done = self.step_composite_byte(b);
+                    if done {
+                        let val: Value = serde_json::from_slice(&self.buf).with_context(|| {
+                            let s = String::from_utf8_lossy(&self.buf);
+                            format!("解析 AI Studio 响应帧失败：{}", preview(&s, 200))
+                        })?;
+                        self.reset_buf();
                         items.push(WireStreamItem::Frame(val));
                         self.phase = ScanPhase::AfterFrame;
                     }
                 }
                 ScanPhase::AfterFrame => {
-                    if ch.is_whitespace() {
+                    if b.is_ascii_whitespace() {
                         continue;
                     }
-                    if ch == ',' {
+                    self.prev_token = b;
+                    if b == b',' {
                         self.phase = ScanPhase::WaitFrameOrEnd;
-                    } else if ch == ']' {
+                    } else if b == b']' {
                         self.phase = ScanPhase::AfterList;
                     }
                 }
                 ScanPhase::AfterList => {
-                    if ch == ',' {
+                    if b.is_ascii_whitespace() {
+                        continue;
+                    }
+                    self.prev_token = b;
+                    if b == b',' {
                         self.phase = ScanPhase::WaitTrailer;
-                    } else if ch == ']' {
+                    } else if b == b']' {
                         self.phase = ScanPhase::Done;
                     }
                 }
                 ScanPhase::WaitTrailer => {
-                    if ch.is_whitespace() {
+                    if b.is_ascii_whitespace() {
                         continue;
                     }
-                    if ch == '[' || ch == '{' {
-                        self.buf.clear();
-                        self.buf.push(ch);
+                    if b == b'[' || b == b'{' {
+                        self.reset_buf();
+                        self.push_buf_byte(b)?;
                         self.depth = 1;
                         self.in_string = false;
                         self.escaped = false;
+                        self.prev_token = b;
                         self.phase = ScanPhase::InTrailer;
-                    } else if ch == ']' {
+                    } else if b == b']' {
                         self.phase = ScanPhase::Done;
                     }
                 }
                 ScanPhase::InTrailer => {
-                    self.buf.push(ch);
-                    if self.step_composite(ch) {
-                        if let Ok(val) = serde_json::from_str::<Value>(&self.buf) {
-                            items.push(WireStreamItem::TrailerError(val));
-                        }
-                        self.buf.clear();
+                    if insert_null {
+                        self.push_buf_slice(b"null")?;
+                    }
+                    self.push_buf_byte(b)?;
+                    let done = self.step_composite_byte(b);
+                    if done {
+                        let val: Value = serde_json::from_slice(&self.buf).with_context(|| {
+                            let s = String::from_utf8_lossy(&self.buf);
+                            format!("解析 AI Studio 流尾状态失败：{}", preview(&s, 200))
+                        })?;
+                        self.reset_buf();
+                        items.push(WireStreamItem::TrailerError(val));
                         self.phase = ScanPhase::Done;
                     }
                 }
@@ -878,21 +965,40 @@ impl SparseFrameScanner {
         Ok(items)
     }
 
-    fn step_composite(&mut self, ch: char) -> bool {
+    /// 校验流结束时是否已完整闭合（无截断的半截帧、半截 trailer 或未闭合外层结构）。
+    pub fn finish(&mut self) -> Result<()> {
+        if self.phase != ScanPhase::Done || !self.buf.is_empty() {
+            let snippet = String::from_utf8_lossy(&self.buf);
+            let msg = if snippet.is_empty() {
+                "AI Studio 响应流在中途截断（未收到完整闭合结构）".to_string()
+            } else {
+                format!("AI Studio 响应流在中途截断：{}", preview(&snippet, 120))
+            };
+            self.reset_buf();
+            bail!("{msg}");
+        }
+        Ok(())
+    }
+
+    fn step_composite_byte(&mut self, b: u8) -> bool {
         if self.in_string {
             if self.escaped {
                 self.escaped = false;
-            } else if ch == '\\' {
+            } else if b == b'\\' {
                 self.escaped = true;
-            } else if ch == '"' {
+            } else if b == b'"' {
                 self.in_string = false;
+                self.prev_token = b'"';
             }
             return false;
         }
-        match ch {
-            '"' => self.in_string = true,
-            '[' | '{' => self.depth += 1,
-            ']' | '}' => {
+        if !b.is_ascii_whitespace() {
+            self.prev_token = b;
+        }
+        match b {
+            b'"' => self.in_string = true,
+            b'[' | b'{' => self.depth += 1,
+            b']' | b'}' => {
                 self.depth = self.depth.saturating_sub(1);
                 if self.depth == 0 {
                     return true;
@@ -972,31 +1078,42 @@ pub fn decode_frame_to_gemini_chunk(
         if !cand_obj.is_empty() {
             out.insert("candidates".into(), Value::Array(vec![Value::Object(cand_obj)]));
         }
-    } else if let Some(fb) = arr.get(1).and_then(Value::as_array) {
-        // frame[1]: promptFeedback = [blockReasonCode, safetyRatings, message]
-        if let Some(code) = fb.first().and_then(Value::as_i64)
-            && code != 0
-        {
-            out.insert(
-                "promptFeedback".into(),
-                json!({ "blockReason": block_reason_name(code) }),
-            );
-            has_any = true;
-        }
     }
 
-    // frame[2]: usageMetadata
+    // frame[1]: promptFeedback = [blockReasonCode, safetyRatings, message]（独立检查，不被空 candidate 遮蔽）
+    if let Some(fb) = arr.get(1).and_then(Value::as_array)
+        && let Some(code) = fb.first().and_then(Value::as_i64)
+        && code != 0
+    {
+        out.insert(
+            "promptFeedback".into(),
+            json!({ "blockReason": block_reason_name(code) }),
+        );
+        has_any = true;
+    }
+
+    // frame[2]: usageMetadata（兼容 proto3 省略 0 值字段为 null 的情形）
     if let Some(u) = arr.get(2).and_then(Value::as_array) {
         let prompt = u.first().and_then(Value::as_u64);
-        let total = u.get(2).and_then(Value::as_u64);
-        if let (Some(prompt_tokens), Some(total_tokens)) = (prompt, total) {
+        let cand_opt = u.get(1).and_then(Value::as_u64);
+        let total_opt = u.get(2).and_then(Value::as_u64);
+        let thoughts_opt = u.get(9).and_then(Value::as_u64);
+        if prompt.is_some() || cand_opt.is_some() || total_opt.is_some() || thoughts_opt.is_some() {
+            let prompt_tokens = prompt.unwrap_or(0);
             let cached = u.get(3).and_then(Value::as_u64).unwrap_or(0);
             let tool_tokens = u.get(7).and_then(Value::as_u64).unwrap_or(0);
-            let thoughts = u.get(9).and_then(Value::as_u64).unwrap_or(0);
-            let candidates = u
-                .get(1)
-                .and_then(Value::as_u64)
-                .unwrap_or_else(|| total_tokens.saturating_sub(prompt_tokens + tool_tokens + thoughts));
+            let thoughts = thoughts_opt.unwrap_or(0);
+            let candidates = cand_opt.unwrap_or_else(|| {
+                total_opt
+                    .unwrap_or(0)
+                    .saturating_sub(prompt_tokens.saturating_add(tool_tokens).saturating_add(thoughts))
+            });
+            let total_tokens = total_opt.unwrap_or_else(|| {
+                prompt_tokens
+                    .saturating_add(candidates)
+                    .saturating_add(tool_tokens)
+                    .saturating_add(thoughts)
+            });
             let mut usage = Map::new();
             usage.insert("promptTokenCount".into(), json!(prompt_tokens));
             usage.insert("candidatesTokenCount".into(), json!(candidates));
@@ -1130,10 +1247,12 @@ pub fn decode_rpc_error(body: &[u8]) -> (u16, String) {
 }
 
 /// 从已解析的 JSON 值中提取 `(grpc_code, message)`；若 `grpc_code == 0` 返回 `None`。
+/// 兼容 `[code, msg]`、`[null, [code, msg]]` 以及 `[[], [code, msg]]` 三种形态。
 pub fn extract_grpc_status(v: &Value) -> Option<(i64, String)> {
     let arr = v.as_array()?;
-    let target = if arr.first().is_some_and(Value::is_null)
+    let target = if (arr.first().is_some_and(Value::is_null) || arr.first().is_some_and(Value::is_array))
         && let Some(inner) = arr.get(1).and_then(Value::as_array)
+        && inner.first().and_then(Value::as_i64).is_some_and(|c| c != 0)
     {
         inner
     } else {
@@ -1208,7 +1327,7 @@ pub fn parse_list_models(raw: &str, tier_code: u8) -> Result<Vec<core::CardModel
     for row in rows {
         let Some(cols) = row.as_array() else { continue };
         let Some(full_name) = cols.first().and_then(Value::as_str) else { continue };
-        let id = full_name.trim_start_matches("models/").trim().to_string();
+        let id = full_name.strip_prefix("models/").unwrap_or(full_name).trim().to_string();
         if id.is_empty() || id.ends_with("-build") {
             continue;
         }
@@ -1256,7 +1375,7 @@ pub fn parse_list_models(raw: &str, tier_code: u8) -> Result<Vec<core::CardModel
             }
             let allowed = match tier_code {
                 2 => true,
-                1 => access.contains(&3) || !access.contains(&4),
+                1 | 3 => access.contains(&3) || !access.contains(&4),
                 _ => !access.contains(&3) && !access.contains(&4),
             };
             if !allowed {
@@ -1452,5 +1571,44 @@ mod tests {
 
         let ultra_models = parse_list_models(&raw, 2).unwrap();
         assert_eq!(ultra_models.len(), 3);
+
+        let plus_models = parse_list_models(&raw, 3).unwrap();
+        assert!(plus_models.iter().any(|m| m.id == "gemini-4-neon"));
+    }
+
+    #[test]
+    fn sparse_scanner_handles_xssi_flat_error_truncation_and_anyof_metadata() {
+        // 1. XSSI 前缀 + 顶层一维 gRPC 错误数组（含字符串内的 [）
+        let mut s1 = SparseFrameScanner::new();
+        let items = s1.push(")]}'\n[8, \"Quota [exceeded]\"]").unwrap();
+        assert_eq!(items.len(), 1);
+        match &items[0] {
+            WireStreamItem::TrailerError(v) => {
+                let (code, msg) = extract_grpc_status(v).unwrap();
+                assert_eq!(code, 8);
+                assert_eq!(msg, "Quota [exceeded]");
+            }
+            _ => panic!("期望 TrailerError"),
+        }
+        assert!(s1.finish().is_ok());
+
+        // 2. [[], [8, "Quota"]] 形态错误提取
+        let (code, msg) = extract_grpc_status(&json!([[], [8, "Quota"]])).unwrap();
+        assert_eq!(code, 8);
+        assert_eq!(msg, "Quota");
+
+        // 3. 中途截断的流 finish() 必须报错
+        let mut s2 = SparseFrameScanner::new();
+        let _ = s2.push("[[[[[[,\"half").unwrap();
+        assert!(s2.finish().is_err());
+
+        // 4. anyOf + null 应保留外层 description 和 nullable=true
+        let encoded = encode_schema(&json!({
+            "anyOf": [{"type": "string"}, {"type": "null"}],
+            "description": "可选备注"
+        }));
+        assert_eq!(encoded[0], json!(1));
+        assert_eq!(encoded[2], json!("可选备注"));
+        assert_eq!(encoded[3], json!(true));
     }
 }

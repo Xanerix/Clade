@@ -16,6 +16,35 @@ use std::sync::{Arc, Mutex};
 
 type Seen = Arc<Mutex<Vec<(String, HeaderMap, Value)>>>;
 
+/// 发出指定分片后保持连接打开，验证客户端能在上游尚未结束时读到首段正文。
+fn unfinished_sse(frames: &'static [&'static str]) -> axum::response::Response {
+    let stream = async_stream::stream! {
+        for frame in frames {
+            yield Ok::<_, std::io::Error>(*frame);
+        }
+        std::future::pending::<()>().await;
+    };
+    ([("content-type", "text/event-stream")], axum::body::Body::from_stream(stream)).into_response()
+}
+
+fn read_until_first_text(response: reqwest::blocking::Response) -> Vec<Value> {
+    use std::io::BufRead;
+    assert_eq!(response.status(), 200);
+    let mut deltas = Vec::new();
+    for line in std::io::BufReader::new(response).lines() {
+        let line = line.unwrap();
+        let Some(data) = line.strip_prefix("data: ") else { continue };
+        let frame: Value = serde_json::from_str(data).unwrap();
+        if frame["type"] == "content_block_delta" {
+            deltas.push(frame["delta"].clone());
+            if frame["delta"]["type"] == "text_delta" {
+                break;
+            }
+        }
+    }
+    deltas
+}
+
 /// 假上游：记录收到的路径、头和请求体。
 /// - /api/v1/*：模拟 Anthropic 上游（模型名 bad 返回 400，否则返回一段 SSE）
 /// - /openai/*：模拟 OpenAI Chat Completions 上游（非流式、流式、错误）
@@ -181,7 +210,13 @@ fn fake_upstream(seen: Seen) -> u16 {
                             let path = uri.path().to_string();
                             let stream = path.ends_with(":streamGenerateContent");
                             let is_err = path.contains("err-gem");
+                            let has_functions = v.pointer("/tools/0/functionDeclarations").is_some();
                             seen.lock().unwrap().push((path, h, v));
+                            if stream && has_functions {
+                                return unfinished_sse(&[
+                                    "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"首段\"}]}}]}\n\n",
+                                ]);
+                            }
                             if is_err {
                                 return (
                                     StatusCode::FORBIDDEN,
@@ -192,7 +227,7 @@ fn fake_upstream(seen: Seen) -> u16 {
                             }
                             if stream {
                                 let sse = concat!(
-                                    "data: {\"responseId\":\"gem-s1\",\"modelVersion\":\"gemini-2.5-pro\",\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"来自Gemini\"}]}}]}\n\n",
+                                    "data: {\"responseId\":\"gem-s1\",\"modelVersion\":\"gemini-2.5-pro\",\"candidates\":[{\"content\":{\"parts\":[{\"thought\":true,\"text\":\"整理中\"},{\"text\":\"来自Gemini\"}]}}]}\n\n",
                                     "data: {\"responseId\":\"gem-s1\",\"modelVersion\":\"gemini-2.5-pro\",\"candidates\":[{\"content\":{\"parts\":[{\"functionCall\":{\"id\":\"gc_1\",\"name\":\"read\",\"args\":{\"p\":\"a\"}}}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":14,\"candidatesTokenCount\":6}}\n\n"
                                 );
                                 return ([("content-type", "text/event-stream")], sse).into_response();
@@ -239,6 +274,7 @@ fn fake_upstream(seen: Seen) -> u16 {
                             if stream {
                                 let sse = concat!(
                                     "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_s1\",\"model\":\"gpt-5.4\"}}\n\n",
+                                    "event: response.reasoning_summary_text.delta\ndata: {\"delta\":\"推理摘要\"}\n\n",
                                     "event: response.content_part.added\ndata: {\"type\":\"response.content_part.added\",\"part\":{\"type\":\"output_text\",\"text\":\"\"}}\n\n",
                                     "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"来自Responses\"}\n\n",
                                     "event: response.content_part.done\ndata: {\"type\":\"response.content_part.done\",\"part\":{\"type\":\"output_text\",\"text\":\"来自Responses\"}}\n\n",
@@ -283,9 +319,16 @@ fn fake_upstream(seen: Seen) -> u16 {
                                 )
                                     .into_response();
                             }
+                            if stream && model == "o3-mini" {
+                                return unfinished_sse(&[
+                                    "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"开始\"}}]}\n\n",
+                                    "data: {\"choices\":[{\"delta\":{\"content\":\"首段\"}}]}\n\n",
+                                ]);
+                            }
                             if stream {
                                 let sse = concat!(
-                                    "data: {\"id\":\"chatcmpl-s1\",\"model\":\"gpt-4o\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"你好\"}}]}\n\n",
+                                    "data: {\"id\":\"chatcmpl-s1\",\"model\":\"gpt-4o\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"reasoning_content\":\"思考中\"}}]}\n\n",
+                                    "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"你好\"}}]}\n\n",
                                     "data: {\"id\":\"chatcmpl-s1\",\"model\":\"gpt-4o\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"ls\",\"arguments\":\"{\\\"p\\\":\\\".\\\"}\"}}]}}]}\n\n",
                                     "data: {\"id\":\"chatcmpl-s1\",\"model\":\"gpt-4o\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
                                     "data: {\"id\":\"chatcmpl-s1\",\"model\":\"gpt-4o\",\"choices\":[],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":8}}\n\n",
@@ -373,6 +416,8 @@ fn forward() {
         proxy: Proxy::Env,
         classifier_prompt: None,
         web_search_model: None,
+        web_fetch_model: None,
+        haiku_explicit: false,
         compact_model: None,
         usage: None,
         agy_sidecar: false,
@@ -455,6 +500,8 @@ fn forward() {
         proxy: Proxy::Env,
         classifier_prompt: None,
         web_search_model: None,
+        web_fetch_model: None,
+        haiku_explicit: false,
         compact_model: None,
         usage: None,
         agy_sidecar: false,
@@ -496,6 +543,8 @@ fn openai_chat_forward() {
         proxy: Proxy::Env,
         classifier_prompt: None,
         web_search_model: None,
+        web_fetch_model: None,
+        haiku_explicit: false,
         compact_model: None,
         usage: None,
         agy_sidecar: false,
@@ -574,6 +623,7 @@ fn openai_chat_forward() {
     assert!(r.headers()["content-type"].to_str().unwrap().contains("text/event-stream"));
     let sse_text = r.text().unwrap();
     assert!(sse_text.contains("event: message_start"), "{sse_text}");
+    assert!(sse_text.contains("\"thinking\":\"思考中\""), "{sse_text}");
     assert!(sse_text.contains("\"text\":\"你好\""), "{sse_text}");
     assert!(sse_text.contains("\"type\":\"tool_use\""), "{sse_text}");
     assert!(sse_text.contains("\"type\":\"input_json_delta\""), "{sse_text}");
@@ -582,11 +632,33 @@ fn openai_chat_forward() {
     assert!(sse_text.contains("event: message_stop"), "{sse_text}");
     {
         let s = seen.lock().unwrap();
-        let (_, _, body) = s.last().unwrap();
+        let (_, headers, body) = s.last().unwrap();
+        assert_eq!(headers["accept"], "text/event-stream");
+        assert_eq!(headers["accept-encoding"], "identity");
         assert_eq!(body["stream_options"], json!({"include_usage": true}));
     }
 
-    // 4. 上游 HTTP 错误：状态码保留，错误体转为 Anthropic 格式
+    // 4. 上游尚未结束就能读到首段正文，关闭思考显示时也不影响正文。
+    for thinking in ["enabled", "disabled"] {
+        let response = http.post(format!("{base}/v1/messages"))
+            .bearer_auth("tok-oa")
+            .timeout(std::time::Duration::from_secs(5))
+            .json(&json!({
+                "model": "cl-claude-oa2--o3-mini", "stream": true,
+                "thinking": {"type": thinking, "budget_tokens": 1024},
+                "messages": [{"role":"user", "content":"hi"}]
+            }))
+            .send().unwrap();
+        let deltas = read_until_first_text(response);
+        let mut expected = Vec::new();
+        if thinking == "enabled" {
+            expected.push(json!({"type":"thinking_delta", "thinking":"开始"}));
+        }
+        expected.push(json!({"type":"text_delta", "text":"首段"}));
+        assert_eq!(deltas, expected);
+    }
+
+    // 5. 上游 HTTP 错误：状态码保留，错误体转为 Anthropic 格式
     let r = http
         .post(format!("{base}/v1/messages"))
         .bearer_auth("tok-oa")
@@ -627,6 +699,8 @@ fn openai_responses_forward() {
         proxy: Proxy::Env,
         classifier_prompt: None,
         web_search_model: None,
+        web_fetch_model: None,
+        haiku_explicit: false,
         compact_model: None,
         usage: None,
         agy_sidecar: false,
@@ -670,6 +744,7 @@ fn openai_responses_forward() {
         .json(&json!({
             "model": "cl-claude-resp1--gpt-5.4",
             "messages": [{"role": "user", "content": "hi"}],
+            "thinking": {"type": "adaptive"},
             "stream": true
         }))
         .send()
@@ -677,6 +752,8 @@ fn openai_responses_forward() {
     assert_eq!(r.status(), 200);
     let sse_text = r.text().unwrap();
     assert!(sse_text.contains("event: message_start"), "{sse_text}");
+    assert_eq!(seen.lock().unwrap().last().unwrap().2["reasoning"]["summary"], "auto");
+    assert!(sse_text.contains("\"thinking\":\"推理摘要\""), "{sse_text}");
     assert!(sse_text.contains("\"text\":\"来自Responses\""), "{sse_text}");
     assert!(sse_text.contains("\"type\":\"tool_use\""), "{sse_text}");
     assert!(sse_text.contains("\"stop_reason\":\"tool_use\""), "{sse_text}");
@@ -716,6 +793,8 @@ fn gemini_native_vertex_global_forward() {
         proxy: Proxy::Off,
         classifier_prompt: None,
         web_search_model: None,
+        web_fetch_model: None,
+        haiku_explicit: false,
         compact_model: None,
         usage: None,
         agy_sidecar: false,
@@ -777,6 +856,8 @@ fn gemini_native_forward() {
         proxy: Proxy::Env,
         classifier_prompt: None,
         web_search_model: None,
+        web_fetch_model: None,
+        haiku_explicit: false,
         compact_model: None,
         usage: None,
         agy_sidecar: false,
@@ -821,6 +902,7 @@ fn gemini_native_forward() {
         .json(&json!({
             "model": "cl-claude-gem1--gemini-2.5-pro",
             "messages": [{"role": "user", "content": "hi"}],
+            "thinking": {"type":"adaptive"},
             "stream": true
         }))
         .send()
@@ -828,12 +910,35 @@ fn gemini_native_forward() {
     assert_eq!(r.status(), 200);
     let sse_text = r.text().unwrap();
     assert!(sse_text.contains("event: message_start"), "{sse_text}");
+    assert!(sse_text.contains("\"thinking\":\"整理中\""), "{sse_text}");
     assert!(sse_text.contains("\"text\":\"来自Gemini\""), "{sse_text}");
+    {
+        let s = seen.lock().unwrap();
+        let (_, headers, body) = s.last().unwrap();
+        assert_eq!(headers["accept"], "text/event-stream");
+        assert_eq!(headers["accept-encoding"], "identity");
+        assert_eq!(body["generationConfig"]["thinkingConfig"]["includeThoughts"], true);
+    }
     assert!(sse_text.contains("\"type\":\"tool_use\""), "{sse_text}");
     assert!(sse_text.contains("\"stop_reason\":\"tool_use\""), "{sse_text}");
     assert!(sse_text.contains("event: message_stop"), "{sse_text}");
 
-    // 3. 上游错误
+    // 3. 混合工具只发普通函数，不该为了等待搜索来源而缓冲整轮正文。
+    let response = http.post(format!("{base}/v1/messages"))
+        .bearer_auth("tok-gem")
+        .timeout(std::time::Duration::from_secs(5))
+        .json(&json!({
+            "model": "cl-claude-gem1--gemini-2.5-pro", "stream": true,
+            "messages": [{"role":"user","content":"hi"}],
+            "tools": [
+                {"type":"web_search_20250305","name":"web_search"},
+                {"name":"read","input_schema":{"type":"object","properties":{}}}
+            ]
+        }))
+        .send().unwrap();
+    assert_eq!(read_until_first_text(response), vec![json!({"type":"text_delta","text":"首段"})]);
+
+    // 4. 上游错误
     let r = http
         .post(format!("{base}/v1/messages"))
         .bearer_auth("tok-gem")
@@ -866,6 +971,8 @@ fn log_in_use() {
         proxy: Proxy::Env,
         classifier_prompt: None,
         web_search_model: None,
+        web_fetch_model: None,
+        haiku_explicit: false,
         compact_model: None,
         usage: None,
         agy_sidecar: false,
@@ -895,6 +1002,8 @@ fn id_collision() {
         proxy: Proxy::Env,
         classifier_prompt: None,
         web_search_model: None,
+        web_fetch_model: None,
+        haiku_explicit: false,
         compact_model: None,
         usage: None,
         agy_sidecar: false,
@@ -958,6 +1067,8 @@ fn openai_oauth_card_forwards_codex_responses() {
         proxy: Proxy::Env,
         classifier_prompt: None,
         web_search_model: None,
+        web_fetch_model: None,
+        haiku_explicit: false,
         compact_model: None,
         usage: None,
         agy_sidecar: false,
@@ -974,6 +1085,7 @@ fn openai_oauth_card_forwards_codex_responses() {
         .header("x-codex-routing-hint", "model=other;tier=priority")
         .json(&json!({
             "model": "cl-claude-chatgpt--gpt-5.4",
+            "output_config": {"effort": "high"},
             "service_tier": "priority",
             "max_tokens": 128,
             "temperature": 0.5,
@@ -985,6 +1097,8 @@ fn openai_oauth_card_forwards_codex_responses() {
     assert_eq!(r.status(), 200);
     let sse = r.text().unwrap();
     assert!(sse.contains("event: message_start"), "{sse}");
+    assert!(sse.contains("\"thinking\":\"推理摘要\""), "{sse}");
+    assert_eq!(seen.lock().unwrap().last().unwrap().2["reasoning"], json!({"effort":"high","summary":"auto"}));
     assert!(sse.contains("event: message_stop"), "{sse}");
 
     // 2. 非流式请求：上游仍收到 stream=true，网关把 SSE 聚合为 Anthropic JSON 返回
@@ -1091,6 +1205,8 @@ fn antigravity_card_forwards_code_assist() {
         proxy: Proxy::Env,
         classifier_prompt: None,
         web_search_model: None,
+        web_fetch_model: None,
+        haiku_explicit: false,
         compact_model: None,
         usage: None,
         agy_sidecar: false,
@@ -1133,7 +1249,7 @@ fn antigravity_card_forwards_code_assist() {
     let body: Value = r.json().unwrap();
     assert_eq!(body["content"][0]["text"], "来自CodeAssist");
 
-    // 3. Gemini 4 现代模型应下发 128000 与 thinkingLevel
+    // 3. Gemini 4 现代模型应下发 262144 与 thinkingLevel
     let r = http
         .post(format!("{base}/v1/messages"))
         .bearer_auth("tok-agy")
@@ -1181,9 +1297,9 @@ fn antigravity_card_forwards_code_assist() {
             assert_eq!(req_body["request"]["generationConfig"]["thinkingConfig"]["includeThoughts"], true);
             assert!(req_body["request"]["generationConfig"]["thinkingConfig"].get("thinkingLevel").is_none());
         } else {
-            // gemini-4-neon-high：支持 128000 与 thinkingLevel
+            // gemini-4-neon-high：支持 262144 与 thinkingLevel
             assert_eq!(req_body["model"], "gemini-4-neon-high");
-            assert_eq!(req_body["request"]["generationConfig"]["maxOutputTokens"], 128000);
+            assert_eq!(req_body["request"]["generationConfig"]["maxOutputTokens"], 262144);
             assert_eq!(req_body["request"]["generationConfig"]["thinkingConfig"]["includeThoughts"], true);
             assert_eq!(req_body["request"]["generationConfig"]["thinkingConfig"]["thinkingLevel"], "HIGH");
         }
@@ -1243,6 +1359,8 @@ fn antigravity_maps_tools_and_history() {
         proxy: Proxy::Env,
         classifier_prompt: None,
         web_search_model: None,
+        web_fetch_model: None,
+        haiku_explicit: false,
         compact_model: None,
         usage: None,
         agy_sidecar: false,
@@ -1342,6 +1460,8 @@ fn antigravity_slow_stream_opens_early_thinking() {
         proxy: Proxy::Env,
         classifier_prompt: None,
         web_search_model: None,
+        web_fetch_model: None,
+        haiku_explicit: false,
         compact_model: None,
         usage: None,
         agy_sidecar: false,
@@ -1494,6 +1614,8 @@ fn classifier_prompt_rewrite_unit_and_e2e() {
         proxy: Proxy::Env,
         classifier_prompt: Some("CUSTOM MINI CLASSIFIER".into()),
         web_search_model: None,
+        web_fetch_model: None,
+        haiku_explicit: false,
         compact_model: None,
         usage: None,
         agy_sidecar: false,
@@ -1640,6 +1762,8 @@ fn system_prompt_and_reminder_policies() {
         proxy: Proxy::Env,
         classifier_prompt: None,
         web_search_model: None,
+        web_fetch_model: None,
+        haiku_explicit: false,
         compact_model: None,
         usage: None,
         agy_sidecar: false,
@@ -1753,6 +1877,8 @@ fn web_search_e2e_antigravity_and_codex_oauth() {
         proxy: Proxy::Env,
         classifier_prompt: None,
         web_search_model: None,
+        web_fetch_model: None,
+        haiku_explicit: false,
         compact_model: None,
         usage: None,
         agy_sidecar: false,
@@ -1870,6 +1996,8 @@ fn antigravity_parallel_search_web_merges_turn_and_sets_part_signature() {
         proxy: Proxy::Env,
         classifier_prompt: None,
         web_search_model: None,
+        web_fetch_model: None,
+        haiku_explicit: false,
         compact_model: None,
         usage: None,
         agy_sidecar: false,
@@ -1961,6 +2089,8 @@ fn antigravity_search_web_mixed_round_and_non_stream() {
         proxy: Proxy::Env,
         classifier_prompt: None,
         web_search_model: None,
+        web_fetch_model: None,
+        haiku_explicit: false,
         compact_model: None,
         usage: None,
         agy_sidecar: false,
@@ -2117,6 +2247,8 @@ fn antigravity_search_web_multi_round_and_graceful_limit() {
         proxy: Proxy::Env,
         classifier_prompt: None,
         web_search_model: None,
+        web_fetch_model: None,
+        haiku_explicit: false,
         compact_model: None,
         usage: None,
         agy_sidecar: false,
@@ -2300,6 +2432,8 @@ fn live_openai_oauth_e2e() {
         proxy: Proxy::Env,
         classifier_prompt: None,
         web_search_model: None,
+        web_fetch_model: None,
+        haiku_explicit: false,
         compact_model: None,
         usage: None,
         agy_sidecar: false,
@@ -2420,6 +2554,8 @@ fn gateway_records_realtime_usage_to_sqlite() {
         proxy: Proxy::Env,
         classifier_prompt: None,
         web_search_model: None,
+        web_fetch_model: None,
+        haiku_explicit: false,
         compact_model: None,
         usage: Some(gateway::UsageContext {
             profile: "dev".into(),
@@ -2521,6 +2657,8 @@ fn gateway_monitor_stream_captures_dual_side_and_redacts_secrets() {
             proxy: Proxy::Env,
             classifier_prompt: None,
         web_search_model: None,
+        web_fetch_model: None,
+        haiku_explicit: false,
         compact_model: None,
             usage: Some(gateway::UsageContext {
                 profile: "mon-dev".into(),
@@ -2677,6 +2815,8 @@ fn hosted_web_search_reroutes_and_exempts_system_prompt_policy() {
         proxy: Proxy::Env,
         classifier_prompt: None,
         web_search_model: Some(("missing-card".into(), "ws-resp".into())),
+        web_fetch_model: None,
+        haiku_explicit: false,
         compact_model: None,
         usage: None,
         agy_sidecar: false,
@@ -2701,6 +2841,8 @@ fn hosted_web_search_reroutes_and_exempts_system_prompt_policy() {
         proxy: Proxy::Env,
         classifier_prompt: None,
         web_search_model: Some(("search-resp".into(), "ws-resp".into())),
+        web_fetch_model: None,
+        haiku_explicit: false,
         compact_model: None,
         usage: None,
         agy_sidecar: false,
@@ -2778,6 +2920,8 @@ fn hosted_web_search_reroutes_and_exempts_system_prompt_policy() {
         proxy: Proxy::Env,
         classifier_prompt: None,
         web_search_model: None,
+        web_fetch_model: None,
+        haiku_explicit: false,
         compact_model: None,
         usage: None,
         agy_sidecar: false,
@@ -2852,6 +2996,8 @@ fn compact_request_routes_to_compact_model_and_exempts_custom_system() {
         proxy: Proxy::Env,
         classifier_prompt: None,
         web_search_model: None,
+        web_fetch_model: None,
+        haiku_explicit: false,
         compact_model: Some(("missing-card".into(), "fast-summarizer".into())),
         usage: None,
         agy_sidecar: false,
@@ -2876,6 +3022,8 @@ fn compact_request_routes_to_compact_model_and_exempts_custom_system() {
         proxy: Proxy::Env,
         classifier_prompt: None,
         web_search_model: None,
+        web_fetch_model: None,
+        haiku_explicit: false,
         compact_model: Some(("compact-card".into(), "fast-summarizer".into())),
         usage: None,
         agy_sidecar: false,
@@ -2935,6 +3083,263 @@ fn compact_request_routes_to_compact_model_and_exempts_custom_system() {
 }
 
 #[test]
+fn web_fetch_routing_and_trailing_system_compact() {
+    let seen: Seen = Arc::new(Mutex::new(Vec::new()));
+    let up = fake_upstream(seen.clone());
+
+    let default_card = Card {
+        id: "default-card".into(),
+        name: "Default".into(),
+        kind: CardKind::Api,
+        protocol: ApiFormat::Anthropic,
+        base_url: format!("http://127.0.0.1:{up}/api"),
+        auth: Auth::Bearer,
+        model_list: vec![
+            CardModel { id: "default-main".into(), context: 200_000, rate_limit: None },
+            CardModel { id: "explicit-haiku".into(), context: 200_000, rate_limit: None },
+        ],
+        system_prompt_policy: Some(clade_lib::core::PromptPolicy::Custom { text: "CUSTOM MAIN".into() }),
+        preserve_memory_prompt: Some(false),
+        ..Default::default()
+    };
+    let switched_card = Card {
+        id: "switched-card".into(),
+        name: "Switched".into(),
+        kind: CardKind::Api,
+        protocol: ApiFormat::Anthropic,
+        base_url: format!("http://127.0.0.1:{up}/api"),
+        auth: Auth::Bearer,
+        model_list: vec![CardModel { id: "switched-main".into(), context: 200_000, rate_limit: None }],
+        ..Default::default()
+    };
+    let fetch_card = Card {
+        id: "fetch-card".into(),
+        name: "Fetch".into(),
+        kind: CardKind::Api,
+        protocol: ApiFormat::Anthropic,
+        base_url: format!("http://127.0.0.1:{up}/api"),
+        auth: Auth::Bearer,
+        model_list: vec![CardModel { id: "fast-fetch".into(), context: 200_000, rate_limit: None }],
+        system_prompt_policy: Some(clade_lib::core::PromptPolicy::Custom { text: "SHOULD NOT OVERRIDE FETCH".into() }),
+        preserve_memory_prompt: Some(false),
+        ..Default::default()
+    };
+    let compact_resp_card = Card {
+        id: "subq-compact".into(),
+        name: "SubQ".into(),
+        kind: CardKind::Api,
+        protocol: ApiFormat::OpenAiResponses,
+        base_url: format!("http://127.0.0.1:{up}/openai-resp"),
+        auth: Auth::Bearer,
+        model_list: vec![CardModel { id: "subq-savant-1.4".into(), context: 200_000, rate_limit: None }],
+        ..Default::default()
+    };
+
+    let default_pub = gateway::model_id(&default_card.id, &default_card.model_list[0]);
+    let haiku_pub = gateway::model_id(&default_card.id, &default_card.model_list[1]);
+    let switched_pub = gateway::model_id(&switched_card.id, &switched_card.model_list[0]);
+
+    let make_routes = || {
+        vec![
+            Route { card: default_card.clone(), auth: RouteAuth::ApiKey("k-default".into()), protocol: ApiFormat::Anthropic },
+            Route { card: switched_card.clone(), auth: RouteAuth::ApiKey("k-switched".into()), protocol: ApiFormat::Anthropic },
+            Route { card: fetch_card.clone(), auth: RouteAuth::ApiKey("k-fetch".into()), protocol: ApiFormat::Anthropic },
+            Route { card: compact_resp_card.clone(), auth: RouteAuth::ApiKey("k-subq".into()), protocol: ApiFormat::OpenAiResponses },
+        ]
+    };
+
+    // 1. 无效 web_fetch_model 启动报错
+    assert!(gateway::start(Config {
+        routes: make_routes(),
+        token: "tok-bad-wf".into(),
+        log: None,
+        proxy: Proxy::Env,
+        classifier_prompt: None,
+        web_search_model: None,
+        web_fetch_model: Some(("missing-card".into(), "fast-fetch".into())),
+        haiku_explicit: false,
+        compact_model: None,
+        usage: None,
+        agy_sidecar: false,
+    }).is_err());
+
+    let http = reqwest::blocking::Client::builder().no_proxy().build().unwrap();
+    let web_fetch_body = |model: &str| {
+        json!({
+            "model": model,
+            "max_tokens": 256,
+            "system": [{"type": "text", "text": "x-anthropic-billing-header: cc_version=2.1.330"}],
+            "tools": [],
+            "messages": [{
+                "role": "user",
+                "content": "\nWeb page content:\n---\n# Example\nhello\n---\n\nSummarize\n\nProvide a concise response based on the content above. Include relevant details, code examples, and documentation excerpts as needed.\n"
+            }]
+        })
+    };
+
+    // 2. 配置独立 web_fetch_model：命中 WebFetch 时改路由并豁免 Custom system
+    let port_wf = gateway::start(Config {
+        routes: make_routes(),
+        token: "tok-wf".into(),
+        log: None,
+        proxy: Proxy::Env,
+        classifier_prompt: None,
+        web_search_model: None,
+        web_fetch_model: Some(("fetch-card".into(), "fast-fetch".into())),
+        haiku_explicit: false,
+        compact_model: Some(("subq-compact".into(), "subq-savant-1.4".into())),
+        usage: None,
+        agy_sidecar: false,
+    }).unwrap();
+
+    let r_wf = http
+        .post(format!("http://127.0.0.1:{port_wf}/v1/messages"))
+        .bearer_auth("tok-wf")
+        .json(&web_fetch_body(&default_pub))
+        .send()
+        .unwrap();
+    assert_eq!(r_wf.status(), 200);
+    let _ = r_wf.text().unwrap();
+
+    // 2b. 末尾附带 role: system 的 /compact 请求正确路由到 subq-compact（OpenAI Responses），
+    // 且 tool_result 图片拆出，保证 function_call_output.output 为纯字符串
+    let r_cp = http
+        .post(format!("http://127.0.0.1:{port_wf}/v1/messages"))
+        .bearer_auth("tok-wf")
+        .json(&json!({
+            "model": default_pub,
+            "max_tokens": 512,
+            "tools": [{"name": "Read", "input_schema": {"type": "object"}}],
+            "messages": [
+                {"role": "assistant", "content": [{"type": "tool_use", "id": "call_img", "name": "Read", "input": {"file_path": "a.png"}}]},
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "tool_result",
+                            "tool_use_id": "call_img",
+                            "content": [{"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": "QUJD"}}]
+                        },
+                        {
+                            "type": "text",
+                            "text": "CRITICAL: Respond with TEXT ONLY. Do NOT call any tools.\n\nYour task is to create a detailed summary of the conversation so far.\n\nREMINDER: Do NOT call any tools."
+                        }
+                    ]
+                },
+                {"role": "system", "content": "ToolSearch is no longer available."}
+            ]
+        }))
+        .send()
+        .unwrap();
+    assert_eq!(r_cp.status(), 200);
+    let _ = r_cp.text().unwrap();
+
+    // 3. 未配置 web_fetch_model 且 haiku_explicit = false：/model 切换后，WebFetch 跟随当前活跃模型而非默认主模型
+    let port_follow = gateway::start(Config {
+        routes: make_routes(),
+        token: "tok-follow".into(),
+        log: None,
+        proxy: Proxy::Env,
+        classifier_prompt: None,
+        web_search_model: None,
+        web_fetch_model: None,
+        haiku_explicit: false,
+        compact_model: None,
+        usage: None,
+        agy_sidecar: false,
+    }).unwrap();
+
+    // 主对话切到了 switched-card / switched-main
+    let r_main = http
+        .post(format!("http://127.0.0.1:{port_follow}/v1/messages"))
+        .bearer_auth("tok-follow")
+        .json(&json!({
+            "model": switched_pub,
+            "max_tokens": 64,
+            "tools": [{"name": "WebFetch", "input_schema": {"type": "object"}}],
+            "messages": [{"role": "user", "content": "fetch docs"}]
+        }))
+        .send()
+        .unwrap();
+    assert_eq!(r_main.status(), 200);
+    let _ = r_main.text().unwrap();
+
+    // 客户端 WebFetch 仍带启动默认主模型（ANTHROPIC_DEFAULT_HAIKU_MODEL），网关应改发到 switched-main
+    let r_wf_follow = http
+        .post(format!("http://127.0.0.1:{port_follow}/v1/messages"))
+        .bearer_auth("tok-follow")
+        .json(&web_fetch_body(&default_pub))
+        .send()
+        .unwrap();
+    assert_eq!(r_wf_follow.status(), 200);
+    let _ = r_wf_follow.text().unwrap();
+
+    // 4. 未配置 web_fetch_model 且 haiku_explicit = true：WebFetch 保持走用户显式指定的 Haiku 位
+    let port_haiku = gateway::start(Config {
+        routes: make_routes(),
+        token: "tok-haiku".into(),
+        log: None,
+        proxy: Proxy::Env,
+        classifier_prompt: None,
+        web_search_model: None,
+        web_fetch_model: None,
+        haiku_explicit: true,
+        compact_model: None,
+        usage: None,
+        agy_sidecar: false,
+    }).unwrap();
+
+    let r_main2 = http
+        .post(format!("http://127.0.0.1:{port_haiku}/v1/messages"))
+        .bearer_auth("tok-haiku")
+        .json(&json!({
+            "model": switched_pub,
+            "max_tokens": 64,
+            "tools": [{"name": "WebFetch", "input_schema": {"type": "object"}}],
+            "messages": [{"role": "user", "content": "fetch docs"}]
+        }))
+        .send()
+        .unwrap();
+    assert_eq!(r_main2.status(), 200);
+    let _ = r_main2.text().unwrap();
+
+    let r_wf_haiku = http
+        .post(format!("http://127.0.0.1:{port_haiku}/v1/messages"))
+        .bearer_auth("tok-haiku")
+        .json(&web_fetch_body(&haiku_pub))
+        .send()
+        .unwrap();
+    assert_eq!(r_wf_haiku.status(), 200);
+    let _ = r_wf_haiku.text().unwrap();
+
+    let rec = seen.lock().unwrap();
+    assert_eq!(rec.len(), 6);
+
+    // 断言 2：独立 web_fetch_model
+    assert_eq!(rec[0].1.get("authorization").unwrap(), "Bearer k-fetch");
+    assert_eq!(rec[0].2["model"], "fast-fetch");
+    assert_eq!(rec[0].2["system"][0]["text"], "x-anthropic-billing-header: cc_version=2.1.330");
+
+    // 断言 2b：末尾带 role: system 的 compact 命中 subq-compact，且 function_call_output.output 为纯字符串
+    assert_eq!(rec[1].0, "/openai-resp/v1/responses");
+    assert_eq!(rec[1].1.get("authorization").unwrap(), "Bearer k-subq");
+    assert_eq!(rec[1].2["model"], "subq-savant-1.4");
+    let cp_input = rec[1].2["input"].as_array().unwrap();
+    let fco = cp_input.iter().find(|it| it["type"] == "function_call_output").unwrap();
+    assert!(fco["output"].is_string(), "OpenAI Responses function_call_output.output 应为字符串：{fco}");
+
+    // 断言 3：haiku 留空时跟随当前活跃主模型 switched-main
+    assert_eq!(rec[2].2["model"], "switched-main");
+    assert_eq!(rec[3].1.get("authorization").unwrap(), "Bearer k-switched");
+    assert_eq!(rec[3].2["model"], "switched-main");
+
+    // 断言 4：haiku 显式配置时走 explicit-haiku
+    assert_eq!(rec[4].2["model"], "switched-main");
+    assert_eq!(rec[5].1.get("authorization").unwrap(), "Bearer k-default");
+    assert_eq!(rec[5].2["model"], "explicit-haiku");
+}
+
+#[test]
 fn antigravity_sanitizes_compact_and_continuation_requests() {
     let seen: Seen = Default::default();
     let up = fake_upstream(seen.clone());
@@ -2969,6 +3374,8 @@ fn antigravity_sanitizes_compact_and_continuation_requests() {
         proxy: Proxy::Env,
         classifier_prompt: None,
         web_search_model: None,
+        web_fetch_model: None,
+        haiku_explicit: false,
         compact_model: None,
         usage: None,
         agy_sidecar: false,
@@ -3192,6 +3599,8 @@ fn ai_studio_bridge_e2e_stream_and_non_stream() {
         proxy: Proxy::Env,
         classifier_prompt: None,
         web_search_model: None,
+        web_fetch_model: None,
+        haiku_explicit: false,
         compact_model: None,
         usage: None,
         agy_sidecar: false,
@@ -3326,7 +3735,9 @@ fn card_rate_limit_concurrency_interval_log_and_monitor() {
             proxy: Proxy::Off,
             classifier_prompt: None,
             web_search_model: None,
-            compact_model: None,
+            web_fetch_model: None,
+        haiku_explicit: false,
+        compact_model: None,
             usage: None,
             agy_sidecar: false,
         },
@@ -3428,6 +3839,8 @@ fn per_model_rate_limit_isolates_models_on_same_card() {
         proxy: Proxy::Off,
         classifier_prompt: None,
         web_search_model: None,
+        web_fetch_model: None,
+        haiku_explicit: false,
         compact_model: None,
         usage: None,
         agy_sidecar: false,

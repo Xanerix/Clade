@@ -683,6 +683,14 @@ export default function ProfileForm({
                       )}
                       {!direct && (
                         <div className="slot-card">
+                          <span className="slot-tag">网页抓取</span>
+                          {pickSelect(form.webFetchModel ?? blankPick(), "跟随 Haiku", (p) =>
+                            set("webFetchModel", p),
+                          )}
+                        </div>
+                      )}
+                      {!direct && (
+                        <div className="slot-card">
                           <span className="slot-tag">上下文压缩</span>
                           {pickSelect(form.compactModel ?? blankPick(), "跟随请求模型", (p) =>
                             set("compactModel", p),
