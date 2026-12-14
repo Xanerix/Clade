@@ -175,7 +175,13 @@ export type State = {
   hasWinget: boolean;
 };
 
-export type AuthStatus = { loggedIn: boolean; email: string; orgName: string; subscriptionType: string };
+export type AuthStatus = {
+  loggedIn: boolean;
+  email: string;
+  orgName: string;
+  subscriptionType: string;
+  bridgeReady?: boolean;
+};
 export type DeviceFlowStart = {
   deviceAuthId: string;
   userCode: string;

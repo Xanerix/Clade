@@ -32,6 +32,7 @@ const PROTO_LABEL: Record<string, string> = {
   gemini_native: "Gemini",
   openai_oauth: "OpenAI 登录",
   antigravity: "Antigravity",
+  ai_studio: "AI Studio",
   gateway: "网关",
 };
 

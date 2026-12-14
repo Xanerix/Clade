@@ -22,6 +22,8 @@
   const BRIDGE_URL = "http://127.0.0.1:{{PORT}}";
   const BRIDGE_TOKEN = "{{TOKEN}}";
   const MAKERSUITE_HOST = "alkalimakersuite-pa.clients6.google.com";
+  const GENERATE_CONTENT_URL =
+    "https://alkalimakersuite-pa.clients6.google.com/$rpc/google.internal.alkali.applications.makersuite.v1.MakerSuiteService/GenerateContent";
   const LIST_MODELS_URL =
     "https://alkalimakersuite-pa.clients6.google.com/$rpc/google.internal.alkali.applications.makersuite.v1.MakerSuiteService/ListModels";
   const BENEFIT_TIER_URL =
@@ -642,6 +644,10 @@
     state.busyCount++;
     updateBadge();
     try {
+      const targetUrl = task.url || GENERATE_CONTENT_URL;
+      if (targetUrl !== GENERATE_CONTENT_URL) {
+        throw new Error("拒绝非法的 AI Studio GenerateContent 请求地址");
+      }
       const proof = await computeWaaProof(task.prompt || "", task.digest || "");
       const body = String(task.bodyPrefix || "") + JSON.stringify(proof) + String(task.bodySuffix || "");
       const headers = await buildRpcHeaders(task.g1TierHeader || "");
@@ -663,7 +669,7 @@
         try {
           const hdrObj = {};
           for (const [k, v] of headers) hdrObj[k] = v;
-          const resp = await pageFetch(task.url, {
+          const resp = await pageFetch(targetUrl, {
             method: "POST",
             credentials: "include",
             headers: hdrObj,
@@ -757,7 +763,7 @@
             }
           };
 
-          origOpen.call(xhr, "POST", task.url, true);
+          origOpen.call(xhr, "POST", targetUrl, true);
           xhr.withCredentials = true;
           for (const [k, v] of headers) {
             origSetHeader.call(xhr, k, v);

@@ -3554,6 +3554,8 @@ fn ai_studio_bridge_e2e_stream_and_non_stream() {
                     );
                     post_ev(json!({ "seq": 0, "kind": "head", "status": 200 }));
                     post_ev(json!({ "seq": 1, "kind": "chunk", "text": format!("[[{f0},") }));
+                    // 故意延迟第二块，验证流式日志记录的是全程耗时而非 head 到达耗时
+                    std::thread::sleep(std::time::Duration::from_millis(80));
                     post_ev(json!({ "seq": 2, "kind": "chunk", "text": format!("{f1}]]") }));
                     post_ev(json!({ "seq": 3, "kind": "done", "status": 200 }));
                 }
@@ -3573,6 +3575,11 @@ fn ai_studio_bridge_e2e_stream_and_non_stream() {
             }
         }
     });
+
+    let tmp_dir = std::env::temp_dir().join(format!("clade-ai-e2e-{}", uuid::Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let log_path = tmp_dir.join("clade-gateway.log");
+    let db_path = tmp_dir.join("usage.db");
 
     let ai_card = Card {
         id: "ai-e2e".into(),
@@ -3595,14 +3602,18 @@ fn ai_studio_bridge_e2e_stream_and_non_stream() {
             protocol: ApiFormat::Anthropic,
         }],
         token: "tok-ai-e2e".into(),
-        log: None,
+        log: Some(log_path.clone()),
         proxy: Proxy::Env,
         classifier_prompt: None,
         web_search_model: None,
         web_fetch_model: None,
         haiku_explicit: false,
         compact_model: None,
-        usage: None,
+        usage: Some(gateway::UsageContext {
+            profile: "ai-e2e-prof".into(),
+            project: "C:\\demo".into(),
+            db_path: Some(db_path.clone()),
+        }),
         agy_sidecar: false,
     })
     .unwrap();
@@ -3662,6 +3673,42 @@ fn ai_studio_bridge_e2e_stream_and_non_stream() {
     assert!(body3["error"]["message"].as_str().unwrap().contains("exhausted"));
 
     worker.join().unwrap();
+
+    // 验证流式日志在全程结束后才打 200（耗时包含 chunk 间 80ms 延迟）
+    let log_text = std::fs::read_to_string(&log_path).unwrap();
+    let stream_log_line = log_text
+        .lines()
+        .find(|l| l.contains("proto=ai_studio") && l.contains(" 200 "))
+        .expect(&format!("应存在 AI Studio 200 日志行：{log_text}"));
+    let stream_ms: u64 = stream_log_line
+        .split_whitespace()
+        .find_map(|tok| tok.strip_suffix("ms")?.parse::<u64>().ok())
+        .expect(&format!("日志行缺少耗时：{stream_log_line}"));
+    assert!(stream_ms >= 70, "流式日志耗时应为全程耗时（>=70ms），实际：{stream_log_line}");
+
+    // 验证 AI Studio 请求的流式/非流式/错误均正常写入 usage.db（spawn_blocking 异步落库，轮询等待）
+    let mut recorded = false;
+    for _ in 0..40 {
+        if db_path.exists() {
+            let conn = clade_lib::usage_store::open_db_at(&db_path).unwrap();
+            let dash = clade_lib::usage_store::query_dashboard(&conn, &Default::default()).unwrap();
+            if dash.overview.total_requests == 3 {
+                // 流式：prompt=50, cached=5 -> input=45；cand=12, thoughts=3 -> output=15；非流式：input=10, output=4
+                assert_eq!(dash.overview.input_tokens, 55);
+                assert_eq!(dash.overview.output_tokens, 19);
+                assert_eq!(dash.overview.cache_read_tokens, 5);
+                assert_eq!(dash.overview.success_requests, 2);
+                assert_eq!(dash.overview.error_requests, 1);
+                let logs = clade_lib::usage_store::query_logs(&conn, &Default::default(), 10, 0).unwrap();
+                assert!(logs.items.iter().all(|r| r.protocol == "ai_studio"));
+                recorded = true;
+                break;
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    assert!(recorded, "AI Studio 的 3 条请求应在超时前全部写入 usage.db");
 }
 
 #[test]

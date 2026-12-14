@@ -134,6 +134,7 @@ impl AntigravityCreds {
             email: self.email.clone(),
             org_name: self.project_id.clone(),
             subscription_type: self.plan.clone(),
+            bridge_ready: None,
         }
     }
 }

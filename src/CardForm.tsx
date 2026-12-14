@@ -787,6 +787,31 @@ export default function CardForm({
                           ) : auth?.loggedIn ? (
                             <span className="acct-email" style={{ fontSize: 13, color: "var(--ink)" }}>
                               {auth.email || auth.orgName || (antigravity ? "Google 账号" : aiStudio ? "AI Studio 账户" : "已登录")}
+                              {aiStudio && (() => {
+                                const wantEmail = auth.email.trim().toLowerCase();
+                                let ready: boolean | undefined = auth.bridgeReady;
+                                let connectedNotReady = false;
+                                if (aiBridge) {
+                                  const matched = aiBridge.clients.filter((c) =>
+                                    wantEmail ? c.email.trim().toLowerCase() === wantEmail : true
+                                  );
+                                  ready = matched.some((c) => c.ready);
+                                  connectedNotReady = !ready && matched.length > 0;
+                                }
+                                if (ready === undefined) return null;
+                                return (
+                                  <span
+                                    className="set-sub"
+                                    style={{
+                                      marginLeft: 8,
+                                      fontSize: 12,
+                                      color: ready ? "var(--success)" : "var(--warning)",
+                                    }}
+                                  >
+                                    {ready ? "· 标签页已就绪" : connectedNotReady ? "· 等待 WAA" : "· 标签页未连接"}
+                                  </span>
+                                );
+                              })()}
                             </span>
                           ) : (
                             <span className="set-sub">未登录</span>

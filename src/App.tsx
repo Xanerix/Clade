@@ -523,15 +523,33 @@ export default function App() {
               <div className="book-title">{c.name || c.id}</div>
               <div className="book-id">{c.id}</div>
             </div>
-            {c.kind !== "official" && cardRateLimitSummary(c) && (
-              <span
-                className="book-tag"
-                style={{ flexShrink: 0 }}
-                title={`主动速率控制\n${cardRateLimitSummary(c)}`}
-              >
-                限速
-              </span>
-            )}
+            <div style={{ display: "flex", gap: 4, flexShrink: 0 }}>
+              {c.kind === "ai_studio" && auth?.loggedIn && auth.bridgeReady !== undefined && (
+                <span
+                  className="book-tag"
+                  style={
+                    auth.bridgeReady
+                      ? { color: "var(--success)" }
+                      : { color: "var(--warning)", borderColor: "var(--warning)", background: "var(--warning-wash)" }
+                  }
+                  title={
+                    auth.bridgeReady
+                      ? "匹配的 AI Studio 浏览器标签页已连接且 WAA 就绪"
+                      : "已绑定账号，但未检测到匹配的就绪 AI Studio 标签页"
+                  }
+                >
+                  {auth.bridgeReady ? "已就绪" : "标签页未就绪"}
+                </span>
+              )}
+              {c.kind !== "official" && cardRateLimitSummary(c) && (
+                <span
+                  className="book-tag"
+                  title={`主动速率控制\n${cardRateLimitSummary(c)}`}
+                >
+                  限速
+                </span>
+              )}
+            </div>
           </div>
 
           {loginCard ? (
@@ -547,7 +565,13 @@ export default function App() {
                   ))
                 ) : (
                   <span className="set-sub" style={{ fontSize: 12 }}>
-                    {auth === undefined ? "正在查询状态…" : auth.loggedIn ? "已登录" : "尚未登录"}
+                    {auth === undefined
+                      ? "正在查询状态…"
+                      : auth.loggedIn
+                        ? c.kind === "ai_studio" && auth.bridgeReady === false
+                          ? "已绑定 · 标签页未就绪"
+                          : "已登录"
+                        : "尚未登录"}
                   </span>
                 )}
               </div>

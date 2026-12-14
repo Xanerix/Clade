@@ -1181,7 +1181,7 @@ async fn forward(gw: Arc<Gateway>, req: Request) -> Response {
     } else if route.card.kind == CardKind::Antigravity {
         forward_antigravity(gw.clone(), route_idx, &parts, path, &upstream_model_owned, &v, is_classifier, is_compact, start, trace.clone()).await
     } else if route.card.kind == CardKind::AiStudio {
-        forward_ai_studio(&gw, route, &parts, path, &upstream_model_owned, &v, start, trace.as_ref()).await
+        forward_ai_studio(gw.clone(), route, &parts, path, &upstream_model_owned, &v, start, trace.as_ref()).await
     } else {
         match route.protocol {
             ApiFormat::Anthropic => forward_anthropic(&gw, route, &parts, path, &upstream_model_owned, &v, start, trace.as_ref()).await,
@@ -1533,7 +1533,7 @@ fn spawn_record_usage(db_path: Option<PathBuf>, rec: RecordInput) {
 /// 再把流式 JSPB 响应还原为标准 Gemini SSE 喂给现有的 `convert::GeminiSseConverter`。
 #[allow(clippy::too_many_arguments)]
 async fn forward_ai_studio(
-    gw: &Gateway,
+    gw: Arc<Gateway>,
     route: &Route,
     _parts: &axum::http::request::Parts,
     path: &str,
@@ -1621,19 +1621,61 @@ async fn forward_ai_studio(
     let tool_name_rev = encoded.tool_name_rev;
     let model_name = upstream_model.to_string();
     let trace_clone = trace.cloned();
+    // 仅流式响应由流内守卫在全程结束/出错/客户端断连时写日志，确保耗时反映全程而非仅首包 head
+    struct StreamLogGuard {
+        gw: Arc<Gateway>,
+        tag: String,
+        start: Instant,
+        logged: bool,
+    }
+    impl StreamLogGuard {
+        fn log_once(&mut self, status: u16, detail: Option<&str>) {
+            if self.logged {
+                return;
+            }
+            self.logged = true;
+            let elapsed = self.start.elapsed().as_millis();
+            match detail {
+                Some(msg) if !msg.is_empty() => self.gw.log(&format!("{} {status} {elapsed}ms {msg}", self.tag)),
+                _ => self.gw.log(&format!("{} {status} {elapsed}ms", self.tag)),
+            }
+        }
+    }
+    impl Drop for StreamLogGuard {
+        fn drop(&mut self) {
+            self.log_once(499, Some("客户端断开"));
+        }
+    }
+    let stream_log_guard = if want_stream {
+        Some(StreamLogGuard {
+            gw: gw.clone(),
+            tag: tag.clone(),
+            start,
+            logged: false,
+        })
+    } else {
+        None
+    };
+
     let gemini_sse_stream = async_stream::stream! {
+        let mut log_guard = stream_log_guard;
         let mut scanner = crate::aistudio_wire::SparseFrameScanner::new();
         let mut primary_gen_id: Option<String> = None;
         let mut raw_stream = gen_resp.stream;
         let mut cap = monitor::Utf8ChunkCapturer::default();
+        let mut failed = false;
 
-        while let Some(item) = raw_stream.next().await {
+        'outer: while let Some(item) = raw_stream.next().await {
             let chunk = match item {
                 Ok(c) => c,
                 Err(e) => {
                     if let (Some(t), Some(r)) = (&trace_clone, round) {
                         t.flush_upstream_response_chunks(r, &mut cap);
                     }
+                    if let Some(g) = log_guard.as_mut() {
+                        g.log_once(502, Some(&format!("读取 AI Studio 流失败：{e}")));
+                    }
+                    failed = true;
                     yield Err::<Bytes, String>(e);
                     break;
                 }
@@ -1647,7 +1689,12 @@ async fn forward_ai_studio(
                     if let (Some(t), Some(r)) = (&trace_clone, round) {
                         t.flush_upstream_response_chunks(r, &mut cap);
                     }
-                    yield Err::<Bytes, String>(e.to_string());
+                    let msg = e.to_string();
+                    if let Some(g) = log_guard.as_mut() {
+                        g.log_once(502, Some(&msg));
+                    }
+                    failed = true;
+                    yield Err::<Bytes, String>(msg);
                     break;
                 }
             };
@@ -1667,14 +1714,22 @@ async fn forward_ai_studio(
                             }
                             Ok(None) => {}
                             Err(e) => {
-                                yield Err::<Bytes, String>(e.to_string());
-                                break;
+                                let msg = e.to_string();
+                                if let Some(g) = log_guard.as_mut() {
+                                    g.log_once(502, Some(&msg));
+                                }
+                                failed = true;
+                                yield Err::<Bytes, String>(msg);
+                                break 'outer;
                             }
                         }
                     }
                     crate::aistudio_wire::WireStreamItem::TrailerError(err_val) => {
                         if let Some((code, msg)) = crate::aistudio_wire::extract_grpc_status(&err_val) {
                             let http_code = crate::aistudio_wire::grpc_to_http_status(code);
+                            if let Some(g) = log_guard.as_mut() {
+                                g.log_once(http_code, Some(&msg));
+                            }
                             let err_chunk = json!({ "error": { "code": http_code, "message": msg } });
                             if let Ok(line) = serde_json::to_string(&err_chunk) {
                                 yield Ok(Bytes::from(format!("data: {line}\n\n")));
@@ -1687,13 +1742,20 @@ async fn forward_ai_studio(
         if let (Some(t), Some(r)) = (&trace_clone, round) {
             t.flush_upstream_response_chunks(r, &mut cap);
         }
-        if let Err(e) = scanner.finish() {
-            yield Err::<Bytes, String>(e.to_string());
+        if !failed {
+            if let Err(e) = scanner.finish() {
+                let msg = e.to_string();
+                if let Some(g) = log_guard.as_mut() {
+                    g.log_once(502, Some(&msg));
+                }
+                yield Err::<Bytes, String>(msg);
+            } else if let Some(g) = log_guard.as_mut() {
+                g.log_once(200, None);
+            }
         }
     };
 
     if want_stream {
-        gw.log(&format!("{tag} 200 {ms}ms"));
         let body = Body::from_stream(convert::gemini_sse_stream(
             gemini_sse_stream,
             Some(convert::SSE_KEEPALIVE),

@@ -199,16 +199,15 @@ fn aistudio_userscript() -> Res<String> {
 
 /// AI Studio 卡：将指定在线浏览器账号（邮箱 + authuser + 套餐）绑定到当前模型卡。
 #[tauri::command]
-fn aistudio_bind_account(id: String, email: String, auth_user: Option<u8>, tier: Option<String>) -> Res<AuthStatus> {
+async fn aistudio_bind_account(id: String, email: String, auth_user: Option<u8>, tier: Option<String>) -> Res<AuthStatus> {
     core::validate_name(&id).map_err(err)?;
-    let creds = crate::aistudio::bind_account(&id, &email, auth_user.unwrap_or(0), tier.as_deref().unwrap_or(""))
-        .map_err(err)?;
-    Ok(AuthStatus {
-        logged_in: true,
-        email: creds.email,
-        org_name: String::new(),
-        subscription_type: if creds.tier == "Unknown" { String::new() } else { creds.tier },
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::aistudio::bind_account(&id, &email, auth_user.unwrap_or(0), tier.as_deref().unwrap_or(""))?;
+        crate::aistudio::auth_status(&id)
     })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(err)
 }
 
 /// AI Studio 卡：经本机油猴桥接拉取 Playground 可用聊天模型列表。

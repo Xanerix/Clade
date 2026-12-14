@@ -1948,6 +1948,9 @@ pub struct AuthStatus {
     pub email: String,
     pub org_name: String,
     pub subscription_type: String,
+    /// 可选的实时桥接就绪态（AI Studio 等依赖浏览器标签页的卡填写，避免标签页未打开时被误判为已就绪）
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bridge_ready: Option<bool>,
 }
 
 /// 不弹控制台窗口地运行。
@@ -1980,6 +1983,7 @@ pub fn card_auth_status(id: &str) -> Result<AuthStatus> {
         email: s("email"),
         org_name: s("orgName"),
         subscription_type: s("subscriptionType"),
+        bridge_ready: None,
     })
 }
 

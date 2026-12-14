@@ -67,6 +67,7 @@ impl OpenAiOAuthCreds {
             email: self.email.clone(),
             org_name: self.chatgpt_account_id.clone(),
             subscription_type: plan_label(&self.plan_type),
+            bridge_ready: None,
         }
     }
 }

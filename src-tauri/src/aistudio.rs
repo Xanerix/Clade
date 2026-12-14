@@ -31,8 +31,12 @@ use crate::aistudio_wire::{self, EncodedGenerateRequest};
 use crate::core;
 
 pub const DEFAULT_BRIDGE_PORT: u16 = 47821;
+/// 本机 Bridge 协议版本号；跨进程复用已运行 Host 时用于版本握手，避免新旧进程混用导致协议错位。
+pub const BRIDGE_PROTOCOL_VERSION: u32 = 2;
+const BRIDGE_VERSION_HEADER: &str = "x-clade-bridge-version";
 const USERSCRIPT_TEMPLATE: &str = include_str!("../resources/clade-aistudio-bridge.user.js");
 const CLIENT_STALE_SECS: u64 = 45;
+const PRUNE_INTERVAL_SECS: u64 = 5;
 const POLL_WAIT_SECS: u64 = 15;
 const POLL_WAIT_UNREADY_SECS: u64 = 2;
 
@@ -71,15 +75,59 @@ pub fn bind_account(card_id: &str, email: &str, auth_user: u8, tier: &str) -> Re
     Ok(creds)
 }
 
+/// 判断在线油猴标签页列表中是否存在与卡凭据匹配且 WAA 已就绪的标签页。
+fn has_ready_client_for_creds(clients: &[BridgeClientInfo], creds: &AiStudioCreds) -> bool {
+    let want_email = creds.email.trim();
+    if !want_email.is_empty() {
+        if clients
+            .iter()
+            .any(|c| c.ready && c.email.eq_ignore_ascii_case(want_email))
+        {
+            return true;
+        }
+        return clients.len() == 1
+            && clients[0].ready
+            && clients[0].email.is_empty()
+            && clients[0].auth_user == creds.auth_user;
+    }
+    clients.iter().any(|c| c.ready)
+}
+
+/// 非阻塞短超时探测本机 Bridge 当前是否有匹配该卡且已就绪的标签页（不主动拉起 Bridge）。
+fn probe_client_ready(creds: &AiStudioCreds) -> bool {
+    let port = bridge_port();
+    let Ok(token) = bridge_token() else { return false };
+    let Ok(client) = local_blocking_client() else { return false };
+    let Ok(resp) = client
+        .get(format!("http://127.0.0.1:{port}/bridge/clients"))
+        .header("X-Clade-Token", &token)
+        .timeout(Duration::from_millis(500))
+        .send()
+    else {
+        return false;
+    };
+    if !resp.status().is_success() {
+        return false;
+    }
+    let Ok(v) = resp.json::<Value>() else { return false };
+    let clients: Vec<BridgeClientInfo> = v
+        .get("clients")
+        .and_then(|c| serde_json::from_value(c.clone()).ok())
+        .unwrap_or_default();
+    has_ready_client_for_creds(&clients, creds)
+}
+
 pub fn auth_status(card_id: &str) -> Result<core::AuthStatus> {
     let Some(creds) = load_creds(card_id)? else {
         return Ok(core::AuthStatus::default());
     };
+    let ready = probe_client_ready(&creds);
     Ok(core::AuthStatus {
         logged_in: true,
         email: creds.email,
         org_name: String::new(),
         subscription_type: if creds.tier == "Unknown" { String::new() } else { creds.tier },
+        bridge_ready: Some(ready),
     })
 }
 
@@ -282,6 +330,18 @@ struct BridgeState {
     tasks: Mutex<HashMap<String, TaskEntry>>,
 }
 
+/// 常量时间字节串比较，避免 bridge token 校验受时序侧信道影响。
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    let mut diff = (a.len() ^ b.len()) as u64;
+    let max_len = a.len().max(b.len());
+    for i in 0..max_len {
+        let x = a.get(i).copied().unwrap_or(0);
+        let y = b.get(i).copied().unwrap_or(0);
+        diff |= u64::from(std::hint::black_box(x ^ y));
+    }
+    std::hint::black_box(diff) == 0
+}
+
 impl BridgeState {
     fn new(token: String) -> Arc<Self> {
         Arc::new(Self {
@@ -295,7 +355,7 @@ impl BridgeState {
         headers
             .get("x-clade-token")
             .and_then(|v| v.to_str().ok())
-            .is_some_and(|t| t == self.token)
+            .is_some_and(|t| constant_time_eq(t.as_bytes(), self.token.as_bytes()))
     }
 
     /// 清理超时离线客户端，并立即向其关联的所有活跃/排队任务通知失败，避免网关永久挂死。
@@ -461,11 +521,41 @@ fn unauthorized() -> Response {
     (StatusCode::UNAUTHORIZED, Json(json!({ "error": "invalid bridge token" }))).into_response()
 }
 
+/// 校验本机 Clade 客户端携带的协议版本头（存在但版本不匹配时拒绝，避免跨版本误解协议）。
+fn check_client_protocol_version(headers: &HeaderMap) -> Option<Response> {
+    let raw = headers.get(BRIDGE_VERSION_HEADER)?.to_str().ok()?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    match raw.parse::<u32>() {
+        Ok(v) if v == BRIDGE_PROTOCOL_VERSION => None,
+        Ok(v) => Some((
+            StatusCode::UPGRADE_REQUIRED,
+            Json(json!({
+                "error": format!(
+                    "AI Studio Bridge 协议版本不匹配（请求：v{v}，当前服务端：v{BRIDGE_PROTOCOL_VERSION}），请重启统一 Clade 版本"
+                )
+            })),
+        )
+            .into_response()),
+        Err(_) => Some((
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": format!("无效的 {BRIDGE_VERSION_HEADER} 请求头：{raw}") })),
+        )
+            .into_response()),
+    }
+}
+
 async fn handle_health(State(st): State<Arc<BridgeState>>, headers: HeaderMap) -> Response {
     if !st.auth_ok(&headers) {
         return unauthorized();
     }
-    Json(json!({ "ok": true, "clients": st.list_clients().len() })).into_response()
+    Json(json!({
+        "ok": true,
+        "protocolVersion": BRIDGE_PROTOCOL_VERSION,
+        "clients": st.list_clients().len()
+    }))
+    .into_response()
 }
 
 async fn handle_clients(State(st): State<Arc<BridgeState>>, headers: HeaderMap) -> Response {
@@ -667,6 +757,9 @@ async fn handle_rpc_list_models(
     if !st.auth_ok(&headers) {
         return unauthorized();
     }
+    if let Some(resp) = check_client_protocol_version(&headers) {
+        return resp;
+    }
     let task_id = format!("lm-{}", uuid::Uuid::new_v4().simple());
     let task = BridgeTask {
         task_id: task_id.clone(),
@@ -683,18 +776,28 @@ async fn handle_rpc_list_models(
         Err(msg) => return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({ "error": msg }))).into_response(),
     };
 
-    let waited = tokio::time::timeout(Duration::from_secs(45), async {
-        while let Some(ev) = rx.recv().await {
-            if ev.kind == "error" {
-                return Err(ev.error);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(45);
+    let waited = loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            break Err(());
+        }
+        let step = remaining.min(Duration::from_secs(PRUNE_INTERVAL_SECS));
+        match tokio::time::timeout(step, rx.recv()).await {
+            Ok(Some(ev)) => {
+                if ev.kind == "error" {
+                    break Ok(Err(ev.error));
+                }
+                if ev.kind == "done" {
+                    break Ok(Ok((ev.status, ev.text)));
+                }
             }
-            if ev.kind == "done" {
-                return Ok((ev.status, ev.text));
+            Ok(None) => break Ok(Err("浏览器油猴未返回模型列表结果".into())),
+            Err(_) => {
+                st.prune_stale_and_fail();
             }
         }
-        Err("浏览器油猴未返回模型列表结果".into())
-    })
-    .await;
+    };
 
     st.remove_task(&task_id);
 
@@ -723,11 +826,22 @@ async fn handle_rpc_generate(
     if !st.auth_ok(&headers) {
         return unauthorized();
     }
+    if let Some(resp) = check_client_protocol_version(&headers) {
+        return resp;
+    }
+    // 强制校验目标 URL，防止 bridge token 泄漏时被滥用将 SAPISIDHASH 与 api-key 发送到任意服务器
+    if req.url != aistudio_wire::GENERATE_CONTENT_URL {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "非法的 AI Studio GenerateContent 请求地址" })),
+        )
+            .into_response();
+    }
     let task_id = format!("gen-{}", uuid::Uuid::new_v4().simple());
     let task = BridgeTask {
         task_id: task_id.clone(),
         kind: "generate".into(),
-        url: Some(req.url),
+        url: Some(aistudio_wire::GENERATE_CONTENT_URL.to_string()),
         body_prefix: Some(req.body_prefix),
         body_suffix: Some(req.body_suffix),
         prompt: Some(req.prompt),
@@ -741,6 +855,7 @@ async fn handle_rpc_generate(
 
     let st_cleanup = st.clone();
     let tid_cleanup = task_id.clone();
+    let st_prune = st.clone();
     let stream = async_stream::stream! {
         struct DropGuard { st: Arc<BridgeState>, tid: String }
         impl Drop for DropGuard {
@@ -750,11 +865,13 @@ async fn handle_rpc_generate(
         }
         let _guard = DropGuard { st: st_cleanup, tid: tid_cleanup };
         let mut last_event_at = Instant::now();
+        let mut last_probe_at = Instant::now();
 
         loop {
-            match tokio::time::timeout(Duration::from_secs(15), rx.recv()).await {
+            match tokio::time::timeout(Duration::from_secs(PRUNE_INTERVAL_SECS), rx.recv()).await {
                 Ok(Some(ev)) => {
                     last_event_at = Instant::now();
+                    last_probe_at = Instant::now();
                     let is_end = ev.kind == "done" || ev.kind == "error";
                     if let Ok(mut line) = serde_json::to_string(&ev) {
                         line.push('\n');
@@ -766,6 +883,21 @@ async fn handle_rpc_generate(
                 }
                 Ok(None) => break,
                 Err(_) => {
+                    // 每次等待超时主动检查标签页心跳，标签页崩溃或失联后立即触发错误结束流，不必苦等 180s
+                    st_prune.prune_stale_and_fail();
+                    if let Ok(ev) = rx.try_recv() {
+                        last_event_at = Instant::now();
+                        last_probe_at = Instant::now();
+                        let is_end = ev.kind == "done" || ev.kind == "error";
+                        if let Ok(mut line) = serde_json::to_string(&ev) {
+                            line.push('\n');
+                            yield Ok::<Bytes, std::io::Error>(Bytes::from(line));
+                        }
+                        if is_end {
+                            break;
+                        }
+                        continue;
+                    }
                     if last_event_at.elapsed() >= GENERATE_STREAM_IDLE_TIMEOUT {
                         let ev = TaskEvent {
                             seq: u64::MAX,
@@ -780,8 +912,11 @@ async fn handle_rpc_generate(
                         }
                         break;
                     }
-                    // 定期发送空行探测下游断连，确保客户端取消时及时触发 DropGuard 清理任务
-                    yield Ok::<Bytes, std::io::Error>(Bytes::from_static(b"\n"));
+                    if last_probe_at.elapsed() >= Duration::from_secs(15) {
+                        last_probe_at = Instant::now();
+                        // 定期发送空行探测下游断连，确保客户端取消时及时触发 DropGuard 清理任务
+                        yield Ok::<Bytes, std::io::Error>(Bytes::from_static(b"\n"));
+                    }
                 }
             }
         }
@@ -820,8 +955,12 @@ async fn add_cors_headers(
         return builder.body(Body::empty()).unwrap();
     }
     let mut resp = next.run(req).await;
+    let headers = resp.headers_mut();
+    headers.insert(
+        BRIDGE_VERSION_HEADER,
+        axum::http::HeaderValue::from_str(&BRIDGE_PROTOCOL_VERSION.to_string()).unwrap(),
+    );
     if allow_origin {
-        let headers = resp.headers_mut();
         headers.insert(
             "access-control-allow-origin",
             axum::http::HeaderValue::from_static("https://aistudio.google.com"),
@@ -883,14 +1022,51 @@ fn local_async_client() -> Result<&'static reqwest::Client> {
     Ok(CLIENT.get().unwrap())
 }
 
-fn probe_bridge_health(port: u16, token: &str) -> bool {
-    let Ok(client) = local_blocking_client() else { return false };
-    client
+#[derive(Debug, PartialEq, Eq)]
+enum BridgeProbe {
+    Compatible,
+    VersionMismatch { found: Option<u32> },
+    Unreachable,
+}
+
+fn probe_bridge_health(port: u16, token: &str) -> BridgeProbe {
+    let Ok(client) = local_blocking_client() else { return BridgeProbe::Unreachable };
+    let Ok(resp) = client
         .get(format!("http://127.0.0.1:{port}/bridge/health"))
         .header("X-Clade-Token", token)
         .timeout(Duration::from_secs(2))
         .send()
-        .is_ok_and(|r| r.status().is_success())
+    else {
+        return BridgeProbe::Unreachable;
+    };
+    if !resp.status().is_success() {
+        return BridgeProbe::Unreachable;
+    }
+    let header_ver = resp
+        .headers()
+        .get(BRIDGE_VERSION_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u32>().ok());
+    let body_ver = resp
+        .json::<Value>()
+        .ok()
+        .and_then(|v| v.get("protocolVersion").and_then(Value::as_u64))
+        .and_then(|n| u32::try_from(n).ok());
+    let found = body_ver.or(header_ver);
+    if found == Some(BRIDGE_PROTOCOL_VERSION) {
+        BridgeProbe::Compatible
+    } else {
+        BridgeProbe::VersionMismatch { found }
+    }
+}
+
+fn version_mismatch_err(port: u16, found: Option<u32>) -> anyhow::Error {
+    let found_label = found
+        .map(|v| format!("v{v}"))
+        .unwrap_or_else(|| "旧版（无版本握手）".into());
+    anyhow::anyhow!(
+        "本机 127.0.0.1:{port} 上正在运行的 AI Studio Bridge 协议版本不兼容（运行中：{found_label}，当前需要：v{BRIDGE_PROTOCOL_VERSION}），请先关闭旧版 Clade 进程后重试"
+    )
 }
 
 /// 在独立后台线程中拉起 Bridge Host（GUI 启动时调用，不阻塞调用线程，忽略端口已被其他 clade 进程占用的情况）。
@@ -902,13 +1078,15 @@ pub fn start_bridge_background() {
         });
 }
 
-/// 确保 `127.0.0.1:<port>` 上有健康的 clade AI Studio Bridge（若已有其他 clade 进程在运行则直接复用）。
+/// 确保 `127.0.0.1:<port>` 上有健康且协议版本兼容的 clade AI Studio Bridge（若已有其他 clade 进程在运行则直接复用）。
 pub fn ensure_bridge_running() -> Result<()> {
     let _guard = BRIDGE_START_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let port = bridge_port();
     let token = bridge_token()?;
-    if probe_bridge_health(port, &token) {
-        return Ok(());
+    match probe_bridge_health(port, &token) {
+        BridgeProbe::Compatible => return Ok(()),
+        BridgeProbe::VersionMismatch { found } => return Err(version_mismatch_err(port, found)),
+        BridgeProbe::Unreachable => {}
     }
 
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
@@ -916,8 +1094,10 @@ pub fn ensure_bridge_running() -> Result<()> {
         Ok(l) => l,
         Err(e) => {
             // 并发竞态下可能刚被另一个 clade 进程绑上，再探测一次
-            if probe_bridge_health(port, &token) {
-                return Ok(());
+            match probe_bridge_health(port, &token) {
+                BridgeProbe::Compatible => return Ok(()),
+                BridgeProbe::VersionMismatch { found } => return Err(version_mismatch_err(port, found)),
+                BridgeProbe::Unreachable => {}
             }
             bail!("AI Studio Bridge 端口 127.0.0.1:{port} 已被其他程序占用：{e}");
         }
@@ -938,6 +1118,16 @@ pub fn ensure_bridge_running() -> Result<()> {
             };
             rt.block_on(async move {
                 let Ok(listener) = tokio::net::TcpListener::from_std(std_listener) else { return };
+                // 后台定时清理心跳过期的离线标签页，确保进行中任务在失联后及时失败而非苦等空闲超时
+                let prune_state = state.clone();
+                tokio::spawn(async move {
+                    let mut ticker = tokio::time::interval(Duration::from_secs(PRUNE_INTERVAL_SECS));
+                    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                    loop {
+                        ticker.tick().await;
+                        prune_state.prune_stale_and_fail();
+                    }
+                });
                 let app = build_bridge_router(state);
                 let _ = axum::serve(listener, app).await;
             });
@@ -947,7 +1137,7 @@ pub fn ensure_bridge_running() -> Result<()> {
     // 等待端口就绪
     let deadline = Instant::now() + Duration::from_secs(3);
     while Instant::now() < deadline {
-        if probe_bridge_health(port, &token) {
+        if probe_bridge_health(port, &token) == BridgeProbe::Compatible {
             return Ok(());
         }
         std::thread::sleep(Duration::from_millis(25));
@@ -979,7 +1169,33 @@ pub fn bridge_status() -> Result<BridgeStatus> {
     Ok(BridgeStatus { running: true, port, clients })
 }
 
-/// 通过在线油猴标签页拉取 Playground 聊天模型列表，并顺带更新卡绑定的邮箱与套餐。
+/// 仅在卡原本未绑定邮箱、或拉取结果邮箱与已绑定邮箱一致时更新 `auth_user` 与 `tier`，
+/// 防止不同账号的标签页响应把当前卡的凭据改写到另一个账号上。
+fn merge_fetched_creds(
+    creds: &mut AiStudioCreds,
+    returned_email: &str,
+    auth_user: u8,
+    tier_raw: &str,
+    tier_name: &str,
+) -> bool {
+    let existing = creds.email.trim();
+    let returned = returned_email.trim();
+    let allowed = existing.is_empty()
+        || (!returned.is_empty() && returned.eq_ignore_ascii_case(existing));
+    if !allowed {
+        return false;
+    }
+    if existing.is_empty() && !returned.is_empty() {
+        creds.email = returned.to_string();
+    }
+    creds.auth_user = auth_user.min(9);
+    if !tier_raw.trim().is_empty() {
+        creds.tier = tier_name.to_string();
+    }
+    !creds.email.trim().is_empty()
+}
+
+/// 通过在线油猴标签页拉取 Playground 聊天模型列表，并在邮箱一致或原本为空时顺带更新卡绑定的邮箱与套餐。
 pub fn fetch_models(card_id: &str) -> Result<Vec<core::CardModel>> {
     ensure_bridge_running()?;
     let port = bridge_port();
@@ -990,6 +1206,7 @@ pub fn fetch_models(card_id: &str) -> Result<Vec<core::CardModel>> {
     let resp = client
         .post(format!("http://127.0.0.1:{port}/bridge/rpc/list_models"))
         .header("X-Clade-Token", &token)
+        .header(BRIDGE_VERSION_HEADER, BRIDGE_PROTOCOL_VERSION.to_string())
         .json(&RpcListModelsReq {
             email: creds.email.clone(),
             auth_user: creds.auth_user,
@@ -1015,14 +1232,7 @@ pub fn fetch_models(card_id: &str) -> Result<Vec<core::CardModel>> {
     }
 
     let (tier_code, tier_name) = aistudio_wire::parse_benefit_tier(&data.tier_raw);
-    if !data.email.trim().is_empty() && creds.email.trim().is_empty() {
-        creds.email = data.email.trim().to_string();
-    }
-    creds.auth_user = data.auth_user;
-    if !data.tier_raw.trim().is_empty() {
-        creds.tier = tier_name;
-    }
-    if !creds.email.trim().is_empty() {
+    if merge_fetched_creds(&mut creds, &data.email, data.auth_user, &data.tier_raw, &tier_name) {
         let _ = save_creds(card_id, &creds);
     }
 
@@ -1082,10 +1292,12 @@ pub async fn start_generate(route: &AiStudioRoute, req: &EncodedGenerateRequest)
 
     let client = local_async_client()?;
     let rpc_url = format!("http://127.0.0.1:{port}/bridge/rpc/generate");
+    let ver_str = BRIDGE_PROTOCOL_VERSION.to_string();
     // 热路径直接向本机 Bridge 发请求，免去全局锁与多余 /bridge/health 往返；仅连接失败时才拉起 Bridge 并重试一次。
     let resp = match client
         .post(&rpc_url)
         .header("X-Clade-Token", &token)
+        .header(BRIDGE_VERSION_HEADER, &ver_str)
         .json(&payload)
         .send()
         .await
@@ -1098,6 +1310,7 @@ pub async fn start_generate(route: &AiStudioRoute, req: &EncodedGenerateRequest)
             client
                 .post(&rpc_url)
                 .header("X-Clade-Token", &token)
+                .header(BRIDGE_VERSION_HEADER, &ver_str)
                 .json(&payload)
                 .send()
                 .await
@@ -1113,6 +1326,16 @@ pub async fn start_generate(route: &AiStudioRoute, req: &EncodedGenerateRequest)
             .and_then(|v| v.get("error").and_then(Value::as_str).map(String::from))
             .unwrap_or_else(|| format!("Bridge 返回 HTTP {code}：{text}"));
         bail!("{msg}");
+    }
+
+    // 热路径响应版本握手：避免连上无版本头的旧版 Bridge Host 继续按新协议解析
+    let resp_ver = resp
+        .headers()
+        .get(BRIDGE_VERSION_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u32>().ok());
+    if resp_ver != Some(BRIDGE_PROTOCOL_VERSION) {
+        return Err(version_mismatch_err(port, resp_ver));
     }
 
     // 消费 NDJSON 事件（原始字节切行再 JSON 解析，杜绝多字节 UTF-8 跨片损坏），直到拿到首个 head 或报错
@@ -1334,6 +1557,242 @@ mod tests {
         assert_eq!(lines[2].kind, "done");
 
         worker.await.unwrap();
+        server.abort();
+    }
+
+    #[test]
+    fn constant_time_eq_checks_exact_bytes_and_length() {
+        assert!(constant_time_eq(b"secret-token-123", b"secret-token-123"));
+        assert!(!constant_time_eq(b"secret-token-123", b"secret-token-124"));
+        assert!(!constant_time_eq(b"secret-token-123", b"secret-token-12"));
+        assert!(!constant_time_eq(b"", b"a"));
+        assert!(constant_time_eq(b"", b""));
+    }
+
+    #[test]
+    fn merge_fetched_creds_only_updates_when_email_matches_or_empty() {
+        // 1. 原本为空：绑定邮箱、auth_user、tier
+        let mut c = AiStudioCreds::default();
+        assert!(merge_fetched_creds(&mut c, "alice@gmail.com", 2, "[1]", "Pro"));
+        assert_eq!(c.email, "alice@gmail.com");
+        assert_eq!(c.auth_user, 2);
+        assert_eq!(c.tier, "Pro");
+
+        // 2. 邮箱一致（忽略大小写）：更新 auth_user 和 tier
+        assert!(merge_fetched_creds(&mut c, "Alice@GMAIL.com", 1, "[2]", "Ultra"));
+        assert_eq!(c.email, "alice@gmail.com");
+        assert_eq!(c.auth_user, 1);
+        assert_eq!(c.tier, "Ultra");
+
+        // 3. 邮箱不一致：拒绝覆盖任何字段
+        assert!(!merge_fetched_creds(&mut c, "bob@gmail.com", 3, "[0]", "Free"));
+        assert_eq!(c.email, "alice@gmail.com");
+        assert_eq!(c.auth_user, 1);
+        assert_eq!(c.tier, "Ultra");
+
+        // 4. 已绑定卡但返回空邮箱：拒绝覆盖
+        assert!(!merge_fetched_creds(&mut c, "", 4, "[0]", "Free"));
+        assert_eq!(c.email, "alice@gmail.com");
+        assert_eq!(c.auth_user, 1);
+        assert_eq!(c.tier, "Ultra");
+    }
+
+    #[test]
+    fn has_ready_client_for_creds_distinguishes_ready_vs_offline_tabs() {
+        let creds = AiStudioCreds {
+            email: "alice@gmail.com".into(),
+            auth_user: 0,
+            tier: "Pro".into(),
+        };
+        assert!(!has_ready_client_for_creds(&[], &creds));
+        let unready = BridgeClientInfo {
+            client_id: "t1".into(),
+            email: "alice@gmail.com".into(),
+            auth_user: 0,
+            tier: "Pro".into(),
+            has_api_key: true,
+            has_waa: false,
+            ready: false,
+            page_url: String::new(),
+            last_seen_ms: 0,
+        };
+        assert!(!has_ready_client_for_creds(&[unready.clone()], &creds));
+        let mut other = unready.clone();
+        other.email = "bob@gmail.com".into();
+        other.ready = true;
+        assert!(!has_ready_client_for_creds(&[other], &creds));
+        let mut ready = unready;
+        ready.has_waa = true;
+        ready.ready = true;
+        assert!(has_ready_client_for_creds(&[ready], &creds));
+    }
+
+    #[tokio::test]
+    async fn generate_rejects_arbitrary_url_and_checks_protocol_version() {
+        let token = "test-sec-token".to_string();
+        let state = BridgeState::new(token.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let app = build_bridge_router(state.clone());
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let base = format!("http://127.0.0.1:{port}");
+
+        // 1. /bridge/health 携带 protocolVersion 字段与版本响应头
+        let health = client
+            .get(format!("{base}/bridge/health"))
+            .header("X-Clade-Token", &token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(health.status(), 200);
+        assert_eq!(
+            health.headers().get(BRIDGE_VERSION_HEADER).and_then(|v| v.to_str().ok()),
+            Some(BRIDGE_PROTOCOL_VERSION.to_string().as_str())
+        );
+        let hv: Value = health.json().await.unwrap();
+        assert_eq!(hv["protocolVersion"], json!(BRIDGE_PROTOCOL_VERSION));
+
+        // 2. 任意第三方 URL 必须被 400 拒绝，防止窃取 SAPISIDHASH 与 api-key
+        let bad_url = client
+            .post(format!("{base}/bridge/rpc/generate"))
+            .header("X-Clade-Token", &token)
+            .header(BRIDGE_VERSION_HEADER, BRIDGE_PROTOCOL_VERSION.to_string())
+            .json(&RpcGenerateReq {
+                email: "tester@example.com".into(),
+                auth_user: 0,
+                url: "https://evil.example.com/steal".into(),
+                body_prefix: "[".into(),
+                body_suffix: "]".into(),
+                prompt: "hi".into(),
+                digest: "abc".into(),
+                g1_tier_header: String::new(),
+            })
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_url.status(), 400);
+
+        // 3. 协议版本头不匹配必须返回 426
+        let bad_ver = client
+            .post(format!("{base}/bridge/rpc/generate"))
+            .header("X-Clade-Token", &token)
+            .header(BRIDGE_VERSION_HEADER, "999")
+            .json(&RpcGenerateReq {
+                email: "tester@example.com".into(),
+                auth_user: 0,
+                url: aistudio_wire::GENERATE_CONTENT_URL.into(),
+                body_prefix: "[".into(),
+                body_suffix: "]".into(),
+                prompt: "hi".into(),
+                digest: "abc".into(),
+                g1_tier_header: String::new(),
+            })
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_ver.status(), 426);
+
+        // 4. 模拟旧版无版本头的 Bridge Host，probe_bridge_health 应识别为 VersionMismatch
+        let legacy_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let legacy_port = legacy_listener.local_addr().unwrap().port();
+        let legacy_app = Router::new().route(
+            "/bridge/health",
+            get(|| async { Json(json!({ "ok": true, "clients": 0 })) }),
+        );
+        let legacy_server = tokio::spawn(async move {
+            let _ = axum::serve(legacy_listener, legacy_app).await;
+        });
+        let tok_clone = token.clone();
+        let probe = tokio::task::spawn_blocking(move || probe_bridge_health(legacy_port, &tok_clone))
+            .await
+            .unwrap();
+        assert_eq!(probe, BridgeProbe::VersionMismatch { found: None });
+
+        legacy_server.abort();
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn stale_tab_during_generate_fails_promptly_without_waiting_idle_timeout() {
+        let token = "test-stale-token".to_string();
+        let state = BridgeState::new(token.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let app = build_bridge_router(state.clone());
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let base = format!("http://127.0.0.1:{port}");
+
+        // 注册一个就绪标签页
+        let r = client
+            .post(format!("{base}/bridge/register"))
+            .header("X-Clade-Token", &token)
+            .json(&RegisterPayload {
+                client_id: "tab-dying".into(),
+                email: "dying@example.com".into(),
+                auth_user: 0,
+                tier: "Pro".into(),
+                has_api_key: true,
+                has_waa: true,
+                ready: true,
+                page_url: "https://aistudio.google.com/prompts/new_chat".into(),
+            })
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+
+        // 模拟标签页刚领完任务（发完 head 后）就崩溃失联，将 last_seen 回拨到超期时间点
+        let st_killer = state.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            let mut map = st_killer.clients.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(slot) = map.get_mut("tab-dying") {
+                slot.last_seen = Instant::now() - Duration::from_secs(CLIENT_STALE_SECS + 10);
+            }
+        });
+
+        let started = Instant::now();
+        let resp = client
+            .post(format!("{base}/bridge/rpc/generate"))
+            .header("X-Clade-Token", &token)
+            .header(BRIDGE_VERSION_HEADER, BRIDGE_PROTOCOL_VERSION.to_string())
+            .json(&RpcGenerateReq {
+                email: "dying@example.com".into(),
+                auth_user: 0,
+                url: aistudio_wire::GENERATE_CONTENT_URL.into(),
+                body_prefix: "[".into(),
+                body_suffix: "]".into(),
+                prompt: "hi".into(),
+                digest: "abc".into(),
+                g1_tier_header: String::new(),
+            })
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        let body = tokio::time::timeout(Duration::from_secs(PRUNE_INTERVAL_SECS + 5), resp.text())
+            .await
+            .expect("标签页失联后应在一个心跳检查周期内结束流，而不是等 180 秒")
+            .unwrap();
+        assert!(started.elapsed() < Duration::from_secs(PRUNE_INTERVAL_SECS + 5));
+        let evs: Vec<TaskEvent> = body
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert!(
+            evs.iter().any(|e| e.kind == "error" && e.error.contains("心跳超时")),
+            "应收到心跳超时错误事件，实际：{evs:?}"
+        );
+
         server.abort();
     }
 }
