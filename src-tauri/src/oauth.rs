@@ -213,13 +213,14 @@ pub fn open_browser(url: &str) -> Result<()> {
 #[derive(Clone)]
 struct CallbackState {
     expected_state: String,
+    success_redirect: Option<String>,
     result_tx: Arc<Mutex<Option<oneshot::Sender<Result<String>>>>>,
 }
 
 async fn handle_browser_callback(
     State(st): State<CallbackState>,
     RawQuery(query): RawQuery,
-) -> impl IntoResponse {
+) -> axum::response::Response {
     let headers = [
         (header::CONTENT_TYPE, "text/html; charset=utf-8"),
         (header::CACHE_CONTROL, "no-store"),
@@ -231,24 +232,39 @@ async fn handle_browser_callback(
             StatusCode::BAD_REQUEST,
             headers,
             format!("<html><body><h3>登录回调无效</h3><p>{msg}</p></body></html>"),
-        ),
+        )
+            .into_response(),
         Ok(res) => {
             let ok = res.is_ok();
             if let Some(tx) = st.result_tx.lock().unwrap().take() {
                 let _ = tx.send(res);
             }
             if ok {
+                if let Some(target) = &st.success_redirect {
+                    return (
+                        StatusCode::FOUND,
+                        [
+                            (header::LOCATION, target.as_str()),
+                            (header::CACHE_CONTROL, "no-store"),
+                            (header::REFERRER_POLICY, "no-referrer"),
+                        ],
+                        "",
+                    )
+                        .into_response();
+                }
                 (
                     StatusCode::OK,
                     headers,
                     "<html><body><h3>授权成功</h3><p>可以关闭此页面，返回 clade 查看登录状态。</p></body></html>".to_string(),
                 )
+                    .into_response()
             } else {
                 (
                     StatusCode::OK,
                     headers,
                     "<html><body><h3>授权被拒绝</h3><p>请返回 clade 重试。</p></body></html>".to_string(),
                 )
+                    .into_response()
             }
         }
     }
@@ -262,31 +278,60 @@ pub async fn wait_browser_callback(
     expected_state: String,
     cancel: &CancelSlot,
 ) -> Result<String> {
+    wait_browser_callback_multi(
+        vec![listener],
+        callback_path,
+        authorize_url,
+        expected_state,
+        None,
+        cancel,
+    )
+    .await
+}
+
+/// 在一个或多个本地 TcpListener（如 IPv4 + IPv6 双栈 loopback）上启动临时回调服务，
+/// 可选在授权成功后 302 重定向到指定页面。
+pub async fn wait_browser_callback_multi(
+    listeners: Vec<tokio::net::TcpListener>,
+    callback_path: &str,
+    authorize_url: &str,
+    expected_state: String,
+    success_redirect: Option<&str>,
+    cancel: &CancelSlot,
+) -> Result<String> {
     let (result_tx, result_rx) = oneshot::channel::<Result<String>>();
     let (cancel_tx, mut cancel_rx) = oneshot::channel::<()>();
-    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let (shutdown_tx, _) = tokio::sync::broadcast::channel::<()>(1);
 
     cancel.set(cancel_tx);
 
     let cb_state = CallbackState {
         expected_state,
+        success_redirect: success_redirect.map(String::from),
         result_tx: Arc::new(Mutex::new(Some(result_tx))),
     };
     let app = Router::new()
         .route(callback_path, get(handle_browser_callback))
         .with_state(cb_state);
 
-    let server_handle = tokio::spawn(async move {
-        let _ = axum::serve(listener, app)
-            .with_graceful_shutdown(async move {
-                let _ = shutdown_rx.await;
-            })
-            .await;
-    });
+    let mut server_handles = Vec::with_capacity(listeners.len());
+    for listener in listeners {
+        let app_clone = app.clone();
+        let mut rx = shutdown_tx.subscribe();
+        server_handles.push(tokio::spawn(async move {
+            let _ = axum::serve(listener, app_clone)
+                .with_graceful_shutdown(async move {
+                    let _ = rx.recv().await;
+                })
+                .await;
+        }));
+    }
 
     if let Err(e) = open_browser(authorize_url) {
         let _ = shutdown_tx.send(());
-        let _ = server_handle.await;
+        for h in server_handles {
+            let _ = h.await;
+        }
         cancel.clear();
         return Err(e);
     }
@@ -301,7 +346,9 @@ pub async fn wait_browser_callback(
     };
 
     let _ = shutdown_tx.send(());
-    let _ = tokio::time::timeout(Duration::from_secs(2), server_handle).await;
+    for h in server_handles {
+        let _ = tokio::time::timeout(Duration::from_secs(2), h).await;
+    }
     cancel.clear();
 
     code_res
@@ -343,6 +390,32 @@ pub fn percent_encode(s: &str) -> String {
         }
     }
     out
+}
+
+/// 按 Go `net/url.QueryEscape` 规则编码（空格编码为 `+`，其余同 `percent_encode`）。
+pub fn query_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b == b' ' {
+            out.push('+');
+        } else if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+/// 按 Go `net/url.Values.Encode()` 规则编码：按 key 字典序排列并用 `query_escape` 编码。
+pub fn encode_url_values_sorted(params: &[(&str, &str)]) -> String {
+    let mut sorted: Vec<(&str, &str)> = params.to_vec();
+    sorted.sort_by_key(|(k, _)| *k);
+    sorted
+        .into_iter()
+        .map(|(k, v)| format!("{}={}", query_escape(k), query_escape(v)))
+        .collect::<Vec<_>>()
+        .join("&")
 }
 
 fn percent_decode(s: &str) -> Result<String, ()> {

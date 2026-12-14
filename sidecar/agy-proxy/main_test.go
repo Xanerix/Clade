@@ -352,14 +352,14 @@ func TestValidationTokenAndHopByHopHeaders(t *testing.T) {
 		t.Fatalf("无 token 期望 403，实际 %d", rr.Code)
 	}
 
-	// GET -> 405
-	req = httptest.NewRequest(http.MethodGet, "/x", nil)
+	// PUT -> 405
+	req = httptest.NewRequest(http.MethodPut, "/x", nil)
 	req.Header.Set(tokenHeader, "tok-123")
 	req.Header.Set(upstreamHeader, upstream.URL)
 	rr = httptest.NewRecorder()
 	h.ServeHTTP(rr, req)
 	if rr.Code != http.StatusMethodNotAllowed {
-		t.Fatalf("GET 期望 405，实际 %d", rr.Code)
+		t.Fatalf("PUT 期望 405，实际 %d", rr.Code)
 	}
 
 	// 无协议头 -> 400
@@ -388,3 +388,100 @@ func TestValidationTokenAndHopByHopHeaders(t *testing.T) {
 		t.Fatalf("普通响应头丢失：%v", rr.Header())
 	}
 }
+
+func TestOAuthFormPostAndGetHeaderOrder(t *testing.T) {
+	captureOne := func(send func(base string)) string {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ln.Close()
+		rawCh := make(chan string, 1)
+		go func() {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			defer conn.Close()
+			buf := make([]byte, 8192)
+			n, _ := conn.Read(buf)
+			rawCh <- string(buf[:n])
+			_, _ = conn.Write([]byte("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}"))
+		}()
+		send("http://" + ln.Addr().String())
+		return <-rawCh
+	}
+
+	h := newHandler(nil, "")
+
+	// 1. OAuth token POST form：保留 application/x-www-form-urlencoded，不写 Authorization，严格 Go net/http 头顺序
+	rawPost := captureOne(func(base string) {
+		body := "client_id=cid&grant_type=refresh_token&refresh_token=rt"
+		req := httptest.NewRequest(http.MethodPost, "/token", strings.NewReader(body))
+		req.Header.Set(upstreamHeader, base)
+		req.Header.Set("User-Agent", "Go-http-client/1.1")
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		req.Header.Set("Accept", "*/*")
+		rr := httptest.NewRecorder()
+		h.ServeHTTP(rr, req)
+		if rr.Code != http.StatusOK {
+			t.Fatalf("POST form 状态码 = %d", rr.Code)
+		}
+	})
+	headPost, bodyPost, _ := strings.Cut(rawPost, "\r\n\r\n")
+	linesPost := strings.Split(headPost, "\r\n")
+	wantPost := []string{
+		"POST /token HTTP/1.1",
+		"Host: ",
+		"User-Agent: Go-http-client/1.1",
+		"Content-Length: 55",
+		"Content-Type: application/x-www-form-urlencoded",
+		"Accept-Encoding: gzip",
+	}
+	if len(linesPost) != len(wantPost) {
+		t.Fatalf("POST 头行数不匹配：got %d (%v)", len(linesPost), linesPost)
+	}
+	for i, prefix := range wantPost {
+		if !strings.HasPrefix(linesPost[i], prefix) {
+			t.Fatalf("POST 第 %d 行 = %q，期望前缀 %q", i, linesPost[i], prefix)
+		}
+	}
+	if bodyPost != "client_id=cid&grant_type=refresh_token&refresh_token=rt" {
+		t.Fatalf("POST body = %q", bodyPost)
+	}
+
+	// 2. OAuth userinfo GET：无 Content-Length/Content-Type/Accept，有 Authorization
+	rawGet := captureOne(func(base string) {
+		req := httptest.NewRequest(http.MethodGet, "/oauth2/v2/userinfo", nil)
+		req.Header.Set(upstreamHeader, base)
+		req.Header.Set("User-Agent", "Go-http-client/1.1")
+		req.Header.Set("Authorization", "Bearer tok")
+		req.Header.Set("Accept", "*/*")
+		rr := httptest.NewRecorder()
+		h.ServeHTTP(rr, req)
+		if rr.Code != http.StatusOK {
+			t.Fatalf("GET 状态码 = %d", rr.Code)
+		}
+	})
+	headGet, bodyGet, _ := strings.Cut(rawGet, "\r\n\r\n")
+	linesGet := strings.Split(headGet, "\r\n")
+	wantGet := []string{
+		"GET /oauth2/v2/userinfo HTTP/1.1",
+		"Host: ",
+		"User-Agent: Go-http-client/1.1",
+		"Authorization: Bearer tok",
+		"Accept-Encoding: gzip",
+	}
+	if len(linesGet) != len(wantGet) {
+		t.Fatalf("GET 头行数不匹配：got %d (%v)", len(linesGet), linesGet)
+	}
+	for i, prefix := range wantGet {
+		if !strings.HasPrefix(linesGet[i], prefix) {
+			t.Fatalf("GET 第 %d 行 = %q，期望前缀 %q", i, linesGet[i], prefix)
+		}
+	}
+	if bodyGet != "" {
+		t.Fatalf("GET 不应有 body：%q", bodyGet)
+	}
+}
+

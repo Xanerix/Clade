@@ -35,7 +35,7 @@ const COMPACT_RESUME_END: &str = "Pick up the last task as if the break never ha
 const COMPACT_TRANSCRIPT_NOTE: &str = " (the full transcript mentioned above still has it)";
 const POWERED_BY_CLAUDE_PREFIX: &str = "You are powered by the model cl-claude-";
 
-/// 与 OAuth 请求共用的 User-Agent；`antigravity::cli_user_agent()` 会动态探测本机 agy 版本。
+/// 与 v1internal 请求共用的 User-Agent；`antigravity::cli_user_agent()` 会动态探测本机 agy 版本。
 pub fn user_agent() -> &'static str {
     crate::antigravity::cli_user_agent()
 }

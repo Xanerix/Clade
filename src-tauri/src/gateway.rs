@@ -306,6 +306,8 @@ struct Gateway {
     client: reqwest::Client,
     /// Antigravity 上游专用：只走 HTTP/1.1（真实 agy 的 ALPN 只协商 http/1.1）
     agy_client: reqwest::Client,
+    /// Antigravity OAuth 刷新专用：启用 sidecar 时直连本机 sidecar，否则按 http1_only 走代理，带 30 秒总超时
+    agy_oauth_client: reqwest::Client,
     /// Antigravity 上游的 Go 转发进程；None 时回退为 reqwest 直连
     agy_sidecar: Option<crate::agy_sidecar::AgySidecar>,
     /// Antigravity 会话级 cascade / trajectory / step
@@ -427,9 +429,10 @@ impl Gateway {
         } else {
             None
         };
-        // 启用本机 sidecar 时 agy_client 直连 127.0.0.1（不走外部代理，避免回环或双重代理），由 sidecar 自己走代理连上游。
+        // 启用本机 sidecar 时 agy_client / agy_oauth_client 直连 127.0.0.1（不走外部代理，避免回环或双重代理），由 sidecar 自己走代理连上游。
         let agy_proxy = if agy_sidecar.is_some() { &Proxy::Off } else { &cfg.proxy };
         let agy_client = build_http_client_with(agy_proxy, None, true)?;
+        let agy_oauth_client = build_http_client_with(agy_proxy, Some(oauth::OAUTH_HTTP_TIMEOUT), true)?;
         let classifier_prompt = cfg
             .classifier_prompt
             .map(|s| s.trim().to_string())
@@ -451,6 +454,7 @@ impl Gateway {
             token: cfg.token,
             client,
             agy_client,
+            agy_oauth_client,
             agy_sidecar,
             agy_sessions: antigravity_sim::SessionRegistry::default(),
             oauth_client,
@@ -486,6 +490,10 @@ impl Gateway {
 
     fn agy_sidecar_token(&self) -> Option<&str> {
         self.agy_sidecar.as_ref().map(crate::agy_sidecar::AgySidecar::token)
+    }
+
+    fn agy_sidecar_target(&self) -> Option<antigravity::SidecarTarget> {
+        self.agy_sidecar.as_ref().map(antigravity::SidecarTarget::from_sidecar)
     }
 
     fn authorized(&self, h: &HeaderMap) -> bool {
@@ -2697,10 +2705,18 @@ async fn forward_antigravity(
     let (mut access_token, can_refresh) = {
         let creds_arc = Arc::clone(&creds_lock);
         let card_id_for_refresh = card_id.clone();
-        let oauth_client = gw.oauth_client.clone();
+        let oauth_client = gw.agy_oauth_client.clone();
+        let sidecar_target = gw.agy_sidecar_target();
         let res = tokio::spawn(async move {
             let mut guard = creds_arc.lock().await;
-            antigravity::ensure_valid_creds(&card_id_for_refresh, &mut guard, &oauth_client, false).await?;
+            antigravity::ensure_valid_creds(
+                &card_id_for_refresh,
+                &mut guard,
+                &oauth_client,
+                sidecar_target.as_ref(),
+                false,
+            )
+            .await?;
             Ok::<(String, bool), anyhow::Error>((guard.access_token.clone(), !guard.refresh_token.is_empty()))
         })
         .await
@@ -2763,14 +2779,22 @@ async fn forward_antigravity(
             let prev_token = access_token.clone();
             let creds_arc = Arc::clone(&creds_lock);
             let card_id_for_refresh = card_id_req.clone();
-            let oauth_client = gw_req.oauth_client.clone();
+            let oauth_client = gw_req.agy_oauth_client.clone();
+            let sidecar_target = gw_req.agy_sidecar_target();
             let refreshed = match tokio::spawn(async move {
                 let mut guard = creds_arc.lock().await;
                 // 并发双检：若其他并发请求已刷新出新 token，直接采用避免二次刷新。
                 if !guard.access_token.is_empty() && guard.access_token != prev_token {
                     return Ok::<String, anyhow::Error>(guard.access_token.clone());
                 }
-                antigravity::ensure_valid_creds(&card_id_for_refresh, &mut guard, &oauth_client, true).await?;
+                antigravity::ensure_valid_creds(
+                    &card_id_for_refresh,
+                    &mut guard,
+                    &oauth_client,
+                    sidecar_target.as_ref(),
+                    true,
+                )
+                .await?;
                 Ok(guard.access_token.clone())
             })
             .await

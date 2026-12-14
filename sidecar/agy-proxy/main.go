@@ -222,8 +222,8 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if r.Method != http.MethodPost {
-		http.Error(w, "仅支持 POST 请求", http.StatusMethodNotAllowed)
+	if r.Method != http.MethodPost && r.Method != http.MethodGet {
+		http.Error(w, "仅支持 GET/POST 请求", http.StatusMethodNotAllowed)
 		return
 	}
 
@@ -262,10 +262,13 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	target.RawQuery = r.URL.RawQuery
 
 	// 若 Content-Length 未知或不超过可重放上限，读入单份内存（零二次拷贝）以支持空闲连接半关自动重拨；
-	// 超大请求体且已知长度时直接流式转发，避免高内存占用。
+	// 超大请求体且已知长度时直接流式转发，避免高内存占用。GET 请求无请求体，使用空切片标记可重放。
 	var bufferedBody []byte
 	var contentLength int64
-	if r.ContentLength < 0 || r.ContentLength <= replayableBodyLimit {
+	if r.Method == http.MethodGet {
+		bufferedBody = []byte{}
+		contentLength = 0
+	} else if r.ContentLength < 0 || r.ContentLength <= replayableBodyLimit {
 		bufferedBody, err = io.ReadAll(r.Body)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
@@ -276,20 +279,29 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		contentLength = r.ContentLength
 	}
 
-	// 手写请求行与头，顺序严格对齐 agy 抓包：
-	// Host / User-Agent / Content-Length / Authorization / Content-Type / Accept-Encoding
+	// 手写请求行与头，顺序严格对齐 Go net/http 与 agy 抓包：
+	// POST: Host / User-Agent / Content-Length / [Authorization] / Content-Type / Accept-Encoding
+	// GET:  Host / User-Agent / [Authorization] / Accept-Encoding
 	var reqHead bytes.Buffer
 	reqHead.Grow(256)
-	fmt.Fprintf(&reqHead, "POST %s HTTP/1.1\r\n", target.RequestURI())
+	fmt.Fprintf(&reqHead, "%s %s HTTP/1.1\r\n", r.Method, target.RequestURI())
 	fmt.Fprintf(&reqHead, "Host: %s\r\n", target.Host)
 	if ua := r.Header.Get("User-Agent"); ua != "" {
 		fmt.Fprintf(&reqHead, "User-Agent: %s\r\n", ua)
 	}
-	fmt.Fprintf(&reqHead, "Content-Length: %d\r\n", contentLength)
+	if r.Method == http.MethodPost {
+		fmt.Fprintf(&reqHead, "Content-Length: %d\r\n", contentLength)
+	}
 	if auth := r.Header.Get("Authorization"); auth != "" {
 		fmt.Fprintf(&reqHead, "Authorization: %s\r\n", auth)
 	}
-	reqHead.WriteString("Content-Type: application/json\r\n")
+	if r.Method == http.MethodPost {
+		ct := strings.TrimSpace(r.Header.Get("Content-Type"))
+		if ct == "" {
+			ct = "application/json"
+		}
+		fmt.Fprintf(&reqHead, "Content-Type: %s\r\n", ct)
+	}
 	reqHead.WriteString("Accept-Encoding: gzip\r\n")
 	reqHead.WriteString("\r\n")
 	headBytes := reqHead.Bytes()
@@ -340,7 +352,7 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 
 		_ = pc.conn.SetReadDeadline(time.Now().Add(h.effectiveReadTimeout()))
-		resp, err = http.ReadResponse(pc.br, &http.Request{Method: http.MethodPost})
+		resp, err = http.ReadResponse(pc.br, &http.Request{Method: r.Method})
 		if err != nil {
 			stop()
 			_ = pc.conn.Close()
