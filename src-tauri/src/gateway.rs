@@ -1,6 +1,8 @@
 //! 聚合模式的本地网关：在 clade 进程里起一个 HTTP 服务（127.0.0.1 随机端口），和 claude 同生同死。
 //! /v1/models 发布所选各卡的模型（ID 是 cl-claude-<卡id>--<模型>），/v1/messages 按 ID 找到对应的卡，
-//! 把模型名换回原名、换上这张卡的真 key 转发，响应原样流式返回。不重试，只设连接超时。
+//! 把模型名换回原名、换上这张卡的真 key 转发，默认实时转发。可按卡启用完整响应缓冲和有限重试。
+
+mod buffered;
 
 use crate::antigravity::{self, AntigravityCreds};
 use crate::antigravity_sim;
@@ -1126,74 +1128,27 @@ async fn forward(gw: Arc<Gateway>, req: Request) -> Response {
         }
     }
 
-    // 排队等待限速或等待上游响应头期间，若客户端主动断开连接，确保向监控补发 RequestEnd 并退还预扣 TPM
-    struct PendingCancelGuard {
-        trace: Option<TraceHandle>,
-        permit: Option<CombinedPermit>,
-    }
-    impl PendingCancelGuard {
-        fn disarm(&mut self) -> Option<CombinedPermit> {
-            self.trace = None;
-            self.permit.take()
-        }
-    }
-    impl Drop for PendingCancelGuard {
-        fn drop(&mut self) {
-            if let Some(mut p) = self.permit.take() {
-                p.cancel_tpm();
-            }
-            if let Some(t) = self.trace.take() {
-                t.finish(0, None, 0, 0, 0, 0, Some("等待期间客户端已取消或连接断开".into()));
-            }
-        }
-    }
-    let mut cancel_guard = PendingCancelGuard {
-        trace: trace.clone(),
-        permit: None,
-    };
-
-    // 主动速率控制：仅对 /v1/messages 生效（/v1/messages/count_tokens 跳过以免白耗 RPM/TPM），
-    // 按模型级覆写与卡级默认排队平滑等待，客户端取消时自动释放队列、并发槽位与 TPM 预扣。
-    if path == "/v1/messages"
-        && let Some(limiter) = &gw.limiters[route_idx]
-    {
-        let est_tokens = if limiter.has_tpm_for(&upstream_model_owned) {
-            rate_limit::estimate_request_tokens(&v)
-        } else {
-            0
+    let is_message = path == "/v1/messages";
+    let buffered = is_message && route.card.buffered_responses;
+    let (resp, permit) = if buffered {
+        // 首次排队也在响应流内进行，避免等到上游返回响应头才开始保活。
+        let request = buffered::Request {
+            gw: gw.clone(), route_idx, parts, model: upstream_model_owned.clone(),
+            body: v, is_classifier, is_compact, trace: trace.clone(), proto: proto_label,
         };
-        if let Some(p) = limiter.acquire(&upstream_model_owned, est_tokens).await {
-            if p.waited_ms() > 0 {
-                gw.log(&format!(
-                    "POST {path} proto={proto_label} model={upstream_model_owned} card={card_id} rate_limit waited={}ms",
-                    p.waited_ms()
-                ));
-                if let Some(t) = &trace {
-                    t.rate_limit_wait(p.waited_ms());
-                }
-            }
-            cancel_guard.permit = Some(p);
-        }
-    }
-
-    let resp = if route.card.kind == CardKind::OpenAiOAuth {
-        forward_openai_oauth(&gw, route, &parts, path, &upstream_model_owned, &v, start, trace.as_ref()).await
-    } else if route.card.kind == CardKind::Antigravity {
-        forward_antigravity(gw.clone(), route_idx, &parts, path, &upstream_model_owned, &v, is_classifier, is_compact, start, trace.clone()).await
-    } else if route.card.kind == CardKind::AiStudio {
-        forward_ai_studio(gw.clone(), route, &parts, path, &upstream_model_owned, &v, start, trace.as_ref()).await
+        (request.respond(want_stream).await, None)
     } else {
-        match route.protocol {
-            ApiFormat::Anthropic => forward_anthropic(&gw, route, &parts, path, &upstream_model_owned, &v, start, trace.as_ref()).await,
-            ApiFormat::OpenAiChat => forward_openai_chat(&gw, route, &parts, path, &upstream_model_owned, &v, start, trace.as_ref()).await,
-            ApiFormat::OpenAiResponses => forward_openai_responses(&gw, route, &parts, path, &upstream_model_owned, &v, start, trace.as_ref()).await,
-            ApiFormat::GeminiNative => forward_gemini_native(&gw, route, &parts, path, &upstream_model_owned, &v, start, trace.as_ref()).await,
+        let mut guard = PendingCancelGuard { trace: trace.clone(), permit: None };
+        if path == "/v1/messages" {
+            guard.permit = acquire_limit(&gw, route_idx, &upstream_model_owned, &v, proto_label, trace.as_ref()).await;
         }
+        let resp = dispatch(&gw, route_idx, &parts, &upstream_model_owned, &v, is_classifier, is_compact, start, trace.as_ref()).await;
+        guard.trace = None;
+        (resp, guard.permit.take())
     };
-    let permit = cancel_guard.disarm();
 
     // 仅对 /v1/messages 记录用量（跳过 count_tokens 等辅助端点）；监控开启或持有限速许可时一并包裹响应
-    let usage_ctx = if path == "/v1/messages" { gw.usage.clone() } else { None };
+    let usage_ctx = if is_message { gw.usage.clone() } else { None };
     if usage_ctx.is_some() || trace.is_some() || permit.is_some() {
         return tap_response(
             resp,
@@ -1211,6 +1166,63 @@ async fn forward(gw: Arc<Gateway>, req: Request) -> Response {
     }
 
     resp
+}
+
+/// 单次尝试被取消时退还预扣；缓冲模式由外层 tap_response 统一通知客户端结束。
+struct PendingCancelGuard {
+    trace: Option<TraceHandle>,
+    permit: Option<CombinedPermit>,
+}
+
+impl Drop for PendingCancelGuard {
+    fn drop(&mut self) {
+        if let Some(mut p) = self.permit.take() {
+            p.cancel_tpm();
+        }
+        if let Some(t) = self.trace.take() {
+            t.finish(0, None, 0, 0, 0, 0, Some("等待期间客户端已取消或连接断开".into()));
+        }
+    }
+}
+
+async fn acquire_limit(
+    gw: &Gateway, idx: usize, model: &str, v: &Value, proto: &str, trace: Option<&TraceHandle>,
+) -> Option<CombinedPermit> {
+    let limiter = gw.limiters[idx].as_ref()?;
+    let est = if limiter.has_tpm_for(model) { rate_limit::estimate_request_tokens(v) } else { 0 };
+    let permit = limiter.acquire(model, est).await?;
+    let waited = permit.waited_ms();
+    if waited > 0 {
+        let card = &gw.routes[idx].card.id;
+        gw.log(&format!("POST /v1/messages proto={proto} model={model} card={card} rate_limit waited={waited}ms"));
+        if let Some(t) = trace {
+            t.rate_limit_wait(waited);
+        }
+    }
+    Some(permit)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn dispatch(
+    gw: &Arc<Gateway>, route_idx: usize, parts: &axum::http::request::Parts,
+    upstream_model: &str, v: &Value, is_classifier: bool, is_compact: bool, start: Instant, trace: Option<&TraceHandle>,
+) -> Response {
+    let path = parts.uri.path();
+    let route = &gw.routes[route_idx];
+    if route.card.kind == CardKind::OpenAiOAuth {
+        forward_openai_oauth(gw, route, parts, path, upstream_model, v, start, trace).await
+    } else if route.card.kind == CardKind::Antigravity {
+        forward_antigravity(gw.clone(), route_idx, parts, path, upstream_model, v, is_classifier, is_compact, start, trace.cloned()).await
+    } else if route.card.kind == CardKind::AiStudio {
+        forward_ai_studio(gw.clone(), route, parts, path, upstream_model, v, start, trace).await
+    } else {
+        match route.protocol {
+            ApiFormat::Anthropic => forward_anthropic(gw, route, parts, path, upstream_model, v, start, trace).await,
+            ApiFormat::OpenAiChat => forward_openai_chat(gw, route, parts, path, upstream_model, v, start, trace).await,
+            ApiFormat::OpenAiResponses => forward_openai_responses(gw, route, parts, path, upstream_model, v, start, trace).await,
+            ApiFormat::GeminiNative => forward_gemini_native(gw, route, parts, path, upstream_model, v, start, trace).await,
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1759,7 +1771,7 @@ async fn forward_ai_studio(
         let body = Body::from_stream(convert::gemini_sse_stream(
             gemini_sse_stream,
             Some(convert::SSE_KEEPALIVE),
-            convert::GeminiSseConverter::for_request(v, &gemini_req),
+            convert::GeminiSseConverter::for_request(v, &gemini_req).strict_completion(route.card.buffered_responses),
         ));
         return Response::builder()
             .status(StatusCode::OK)
@@ -1994,12 +2006,13 @@ async fn forward_openai_chat(
         gw.log(&format!("{tag} {} {ms}ms", status.as_u16()));
         let show_thinking = convert::show_thinking(v);
         let body = if let (Some(t), Some(r)) = (trace, round) {
-            Body::from_stream(convert::openai_sse_to_anthropic_sse_with_options(
+            Body::from_stream(convert::openai_chat_sse_bufferable(
                 tap_upstream_stream(resp.bytes_stream(), Some(t.clone()), r),
                 show_thinking,
+                route.card.buffered_responses,
             ))
         } else {
-            Body::from_stream(convert::openai_sse_to_anthropic_sse_with_options(resp.bytes_stream(), show_thinking))
+            Body::from_stream(convert::openai_chat_sse_bufferable(resp.bytes_stream(), show_thinking, route.card.buffered_responses))
         };
         return Response::builder()
             .status(status)
@@ -2132,16 +2145,18 @@ async fn forward_openai_responses(
         gw.log(&format!("{tag} {} {ms}ms", status.as_u16()));
         let show_thinking = convert::show_thinking(v);
         let body = if let (Some(t), Some(r)) = (trace, round) {
-            Body::from_stream(convert::openai_responses_sse_to_anthropic_sse_with_options(
+            Body::from_stream(convert::openai_responses_sse_bufferable(
                 tap_upstream_stream(resp.bytes_stream(), Some(t.clone()), r),
                 web_search_name,
                 show_thinking,
+                route.card.buffered_responses,
             ))
         } else {
-            Body::from_stream(convert::openai_responses_sse_to_anthropic_sse_with_options(
+            Body::from_stream(convert::openai_responses_sse_bufferable(
                 resp.bytes_stream(),
                 web_search_name,
                 show_thinking,
+                route.card.buffered_responses,
             ))
         };
         return Response::builder()
@@ -2273,7 +2288,7 @@ async fn forward_gemini_native(
 
     if is_sse {
         gw.log(&format!("{tag} {} {ms}ms", status.as_u16()));
-        let conv = convert::GeminiSseConverter::for_request(v, &gemini_req);
+        let conv = convert::GeminiSseConverter::for_request(v, &gemini_req).strict_completion(route.card.buffered_responses);
         let body = if let (Some(t), Some(r)) = (trace, round) {
             Body::from_stream(convert::gemini_sse_stream(
                 tap_upstream_stream(resp.bytes_stream(), Some(t.clone()), r),
@@ -2533,16 +2548,18 @@ async fn forward_openai_oauth(
         gw.log(&format!("{tag} {} {ms}ms", status.as_u16()));
         let show_thinking = convert::show_thinking(v);
         let body = if let (Some(t), Some(r)) = (trace, round) {
-            Body::from_stream(convert::openai_responses_sse_to_anthropic_sse_with_options(
+            Body::from_stream(convert::openai_responses_sse_bufferable(
                 tap_upstream_stream(resp.bytes_stream(), Some(t.clone()), r),
                 web_search_name,
                 show_thinking,
+                route.card.buffered_responses,
             ))
         } else {
-            Body::from_stream(convert::openai_responses_sse_to_anthropic_sse_with_options(
+            Body::from_stream(convert::openai_responses_sse_bufferable(
                 resp.bytes_stream(),
                 web_search_name,
                 show_thinking,
+                route.card.buffered_responses,
             ))
         };
         return Response::builder()
@@ -2894,7 +2911,7 @@ async fn forward_antigravity(
     });
 
     // 流式且未禁用思考时：宽限期内没等到响应头，抢先返回 200 SSE + 空 thinking 块，让 Claude Code 进入 thinking 态
-    let resp_result = if want_stream && convert::show_thinking(v) {
+    let resp_result = if want_stream && !route.card.buffered_responses && convert::show_thinking(v) {
         tokio::select! {
             res = &mut send_fut => res,
             _ = tokio::time::sleep(ANTIGRAVITY_EARLY_THINKING_DELAY) => {
@@ -3012,6 +3029,7 @@ async fn forward_antigravity(
     if is_sse && want_stream {
         gw.log(&format!("{tag} {} {ms}ms", status.as_u16()));
         let conv = convert::GeminiSseConverter::with_tool_mapping(antigravity_sim::agy_tool_to_claude)
+            .strict_completion(route.card.buffered_responses)
             .with_thinking_display(convert::show_thinking(v));
         let sse = antigravity_stream_rounds(
             gw.clone(),
@@ -3632,7 +3650,7 @@ fn antigravity_stream_rounds(
                                 UPSTREAM_STREAM_IDLE_TIMEOUT.as_secs()
                             );
                             gw.log(&format!("{tag} 502 {}ms {msg}", start.elapsed().as_millis()));
-                            yield Ok(Bytes::from(conv.error_event(msg)));
+                            yield Ok(Bytes::from(conv.upstream_error_event(msg)));
                             return;
                         }
                         yield Ok(Bytes::from_static(convert::GeminiSseConverter::ping_event().as_bytes()));
@@ -3658,7 +3676,7 @@ fn antigravity_stream_rounds(
                             t.flush_upstream_response_chunks(r, &mut cap);
                         }
                         gw.log(&format!("{tag} 502 {}ms 上游流读取失败：{e}", start.elapsed().as_millis()));
-                        yield Ok(Bytes::from(conv.error_event(format!("clade 网关读取上游流失败：{e}"))));
+                        yield Ok(Bytes::from(conv.upstream_error_event(format!("clade 网关读取上游流失败：{e}"))));
                         return;
                     }
                 }
@@ -3752,7 +3770,7 @@ fn antigravity_stream_rounds(
                                 UPSTREAM_STREAM_IDLE_TIMEOUT.as_secs()
                             );
                             gw.log(&format!("{tag} 502 {}ms {msg}", start.elapsed().as_millis()));
-                            yield Ok(Bytes::from(conv.error_event(msg)));
+                            yield Ok(Bytes::from(conv.upstream_error_event(msg)));
                             return;
                         }
                         yield Ok(Bytes::from_static(convert::GeminiSseConverter::ping_event().as_bytes()));
@@ -3786,7 +3804,7 @@ fn antigravity_stream_rounds(
                 }
                 Err(e) => {
                     gw.log(&format!("{tag} 502 {}ms 搜索后续接失败：{e}", start.elapsed().as_millis()));
-                    yield Ok(Bytes::from(conv.error_event(format!("clade 网关搜索后续接失败：{e}"))));
+                    yield Ok(Bytes::from(conv.upstream_error_event(format!("clade 网关搜索后续接失败：{e}"))));
                     return;
                 }
             }

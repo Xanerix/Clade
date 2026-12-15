@@ -116,6 +116,7 @@ export type Card = {
   preserveMemoryPrompt?: boolean | null;
   systemReminderPolicy?: PromptPolicy | null;
   rateLimit?: RateLimit | null;
+  bufferedResponses?: boolean;
 };
 
 export type Mode = "direct" | "aggregate";

@@ -322,6 +322,9 @@ pub struct Card {
     /// 聚合模式本地网关对本卡的主动速率控制（官方卡忽略）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rate_limit: Option<RateLimit>,
+    /// 聚合模式下收齐流式响应后再转发，交付前遇到短暂失败时自动重试。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub buffered_responses: bool,
 }
 
 impl Card {
@@ -3360,6 +3363,19 @@ mod tests {
             }
         }
         assert_eq!(serde_json::to_value(&global).unwrap()["skipPermissions"], true);
+    }
+
+    #[test]
+    fn buffered_responses_defaults_off_and_roundtrips() {
+        let mut card: Card = serde_json::from_str("{}").unwrap();
+        assert!(!card.buffered_responses);
+        assert!(serde_json::to_value(&card).unwrap().get("bufferedResponses").is_none());
+
+        card.buffered_responses = true;
+        let json = serde_json::to_value(&card).unwrap();
+        assert_eq!(json["bufferedResponses"], true);
+        let decoded: Card = serde_json::from_value(json).unwrap();
+        assert!(decoded.buffered_responses);
     }
 
     #[test]

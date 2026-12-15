@@ -24,7 +24,7 @@ import {
   type Usage,
 } from "./types";
 import { CheckIcon, CloseIcon } from "./icons";
-import { CollapseBox, ModalDialog, MsgLine, UsagePanel, type Msg } from "./ui";
+import { CollapseBox, ModalDialog, MsgLine, SettingRow, ToggleSwitch, UsagePanel, type Msg } from "./ui";
 
 type Props = {
   state: State;
@@ -1004,6 +1004,25 @@ export default function CardForm({
                       />
                     </div>
                   )}
+                </motion.div>
+              )}
+
+              {!official && (
+                <motion.div className="set-card" variants={tabMotion.card}>
+                  <SettingRow
+                    title="完整响应后转发（失败自动重试）"
+                    control={
+                      <ToggleSwitch
+                        checked={form.bufferedResponses ?? false}
+                        onChange={(v) => set("bufferedResponses", v || undefined)}
+                        label="完整响应后转发（失败自动重试）"
+                      />
+                    }
+                  >
+                    <span className="set-sub">
+                      仅对聚合模式生效，直连不受影响。流式请求收到完整响应后才显示内容，不再逐字输出。重试可能额外计费。保存后请重启会话。
+                    </span>
+                  </SettingRow>
                 </motion.div>
               )}
 

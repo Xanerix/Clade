@@ -897,7 +897,7 @@ const SSE_BUF_SHRINK_THRESHOLD: usize = 64 * 1024;
 /// - 单行合法 JSON（或 `[DONE]`）零延迟立即分发，多行拆分的 `data:` 缓冲并在空行或 EOF 拼接分发；
 /// - 若整个流无任何 SSE `data:` 帧但有原始 JSON 错误体，EOF 时可提取用于兜底报错。
 #[derive(Default)]
-struct SseLineBuffer {
+pub(crate) struct SseLineBuffer {
     buf: Vec<u8>,
     bom_checked: bool,
     current_event: String,
@@ -907,7 +907,7 @@ struct SseLineBuffer {
 }
 
 impl SseLineBuffer {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self::default()
     }
 
@@ -928,7 +928,7 @@ impl SseLineBuffer {
     }
 
     /// 喂入新字节，逐帧回调 `on_data(event_name, data)`；若超过最大行长限制返回 `Err(msg)`。
-    fn push<F>(&mut self, bytes: &[u8], mut on_data: F) -> Result<(), String>
+    pub(crate) fn push<F>(&mut self, bytes: &[u8], mut on_data: F) -> Result<(), String>
     where
         F: FnMut(&str, &str) -> bool, // 返回 true 表示转换器已完成，立即停止处理
     {
@@ -980,7 +980,7 @@ impl SseLineBuffer {
     }
 
     /// 刷新残留行缓冲及未闭合的多行 `data:`。
-    fn flush<F>(&mut self, mut on_data: F)
+    pub(crate) fn flush<F>(&mut self, mut on_data: F)
     where
         F: FnMut(&str, &str) -> bool,
     {
@@ -1005,7 +1005,7 @@ impl SseLineBuffer {
     }
 
     /// 如果流结束时从未收到过任何 `data:` 帧，但收集到非空原始文本（如 HTTP 200 返回纯 JSON 错误），返回该文本。
-    fn take_non_sse_fallback(&mut self) -> Option<String> {
+    pub(crate) fn take_non_sse_fallback(&mut self) -> Option<String> {
         if self.seen_any_data {
             return None;
         }
@@ -1121,9 +1121,58 @@ fn is_complete_json_container(s: &str) -> bool {
     false
 }
 
+/// 只有传输失败和缺少终态才由转换器标为可重试，不能把所有 api_error 都视为断流。
+fn stream_failure_event(msg: &str, strict: bool) -> String {
+    let mut error = json!({"type": "api_error", "message": msg});
+    if strict {
+        error["code"] = json!("upstream_failed");
+    }
+    format_sse("error", &json!({"type": "error", "error": error}))
+}
+
+/// 严格模式下保留上游的错误分类（包括 Responses 扁平 error 和嵌套 response.error）。
+fn strict_sse_error(event: &str, data: &Value) -> Option<String> {
+    let response = data.get("response").unwrap_or(data);
+    let error = response.get("error").filter(|e| !e.is_null())
+        .or_else(|| data.get("error").filter(|e| !e.is_null()));
+    let failed = |name: &str| matches!(name, "error" | "response.failed" | "response.cancelled" | "response.canceled");
+    if error.is_none() && !failed(event) && !data["type"].as_str().is_some_and(failed) {
+        return None;
+    }
+    Some(upstream_sse_error(error.unwrap_or(response)))
+}
+
+fn upstream_sse_error(err: &Value) -> String {
+    let kind = err["type"].as_str().or_else(|| err["status"].as_str()).unwrap_or("api_error");
+    let message = err["message"].as_str().or_else(|| err.as_str()).unwrap_or("上游返回错误");
+    let mut out = json!({"type": kind, "message": message});
+    if let Some(code) = err.get("code").filter(|c| !c.is_null()) {
+        out["code"] = code.clone();
+    }
+    format_sse("error", &json!({"type": "error", "error": out}))
+}
+
+/// 默认模式仍跳过无法解析的帧；严格模式不能在丢失正文后仅凭尾帧宣告成功。
+fn parse_sse_data(event: &str, data: &str, strict: bool) -> Result<Option<Value>, String> {
+    match serde_json::from_str(data) {
+        Ok(v) => {
+            if strict && let Some(error) = strict_sse_error(event, &v) {
+                return Err(error);
+            }
+            Ok(Some(v))
+        }
+        Err(_) if !strict => Ok(None),
+        Err(_) if event == "error" => Err(stream_failure_event(data, false)),
+        Err(e) => Err(stream_failure_event("上游 SSE 数据帧不完整或格式错误", e.is_eof())),
+    }
+}
+
 /// 若流中完全没有 SSE `data:` 帧，尝试从原始 HTTP 200 body 中提取上游 JSON 错误信息。
-fn extract_non_sse_error_event(raw: &str) -> Option<String> {
+fn extract_non_sse_error_event(raw: &str, strict: bool) -> Option<String> {
     let v: Value = serde_json::from_str(raw).ok()?;
+    if strict {
+        return strict_sse_error("", &v);
+    }
     let err = v.get("error").filter(|e| !e.is_null())?;
     let (err_type, err_msg) = if let Some(obj) = err.as_object() {
         (
@@ -1151,12 +1200,24 @@ fn extract_non_sse_error_event(raw: &str) -> Option<String> {
 // 按下游可见事件计时，上游的注释、空帧和进度事件不能重置心跳；
 // 当配置了 `idle_timeout` 时，超过上限仍未收到可见事件会输出 Anthropic SSE `error` 事件并结束流，
 // 防止上游半开断连或静默卡死后无限发送 `ping` 导致客户端看门狗失效与限速并发槽位锁死。
-fn with_sse_keepalive(
+pub(crate) fn with_sse_keepalive(
     events: impl Stream<Item = std::io::Result<Bytes>> + Send,
     interval: Option<std::time::Duration>,
     idle_timeout: Option<std::time::Duration>,
 ) -> impl Stream<Item = std::io::Result<Bytes>> + Send {
+    sse_keepalive_inner(events, interval, idle_timeout, true)
+}
+
+fn sse_keepalive_inner(
+    events: impl Stream<Item = std::io::Result<Bytes>> + Send,
+    interval: Option<std::time::Duration>,
+    idle_timeout: Option<std::time::Duration>,
+    strict: bool,
+) -> impl Stream<Item = std::io::Result<Bytes>> + Send {
     async_stream::stream! {
+        let timeout_event = |limit: std::time::Duration| Bytes::from(stream_failure_event(
+            &format!("clade 网关读取上游流空闲超时（{} 秒无响应）", limit.as_secs()), strict,
+        ));
         tokio::pin!(events);
         let mut last_event_at = std::time::Instant::now();
         loop {
@@ -1164,16 +1225,7 @@ fn with_sse_keepalive(
                 (Some(iv), Some(limit)) => {
                     let rem = limit.saturating_sub(last_event_at.elapsed());
                     if rem.is_zero() {
-                        yield Ok(Bytes::from(format_sse(
-                            "error",
-                            &json!({
-                                "type": "error",
-                                "error": {
-                                    "type": "api_error",
-                                    "message": format!("clade 网关读取上游流空闲超时（{} 秒无响应）", limit.as_secs())
-                                }
-                            }),
-                        )));
+                        yield Ok(timeout_event(limit));
                         break;
                     }
                     Some(iv.min(rem))
@@ -1182,16 +1234,7 @@ fn with_sse_keepalive(
                 (None, Some(limit)) => {
                     let rem = limit.saturating_sub(last_event_at.elapsed());
                     if rem.is_zero() {
-                        yield Ok(Bytes::from(format_sse(
-                            "error",
-                            &json!({
-                                "type": "error",
-                                "error": {
-                                    "type": "api_error",
-                                    "message": format!("clade 网关读取上游流空闲超时（{} 秒无响应）", limit.as_secs())
-                                }
-                            }),
-                        )));
+                        yield Ok(timeout_event(limit));
                         break;
                     }
                     Some(rem)
@@ -1212,16 +1255,7 @@ fn with_sse_keepalive(
                     if let Some(limit) = idle_timeout
                         && last_event_at.elapsed() >= limit
                     {
-                        yield Ok(Bytes::from(format_sse(
-                            "error",
-                            &json!({
-                                "type": "error",
-                                "error": {
-                                    "type": "api_error",
-                                    "message": format!("clade 网关读取上游流空闲超时（{} 秒无响应）", limit.as_secs())
-                                }
-                            }),
-                        )));
+                        yield Ok(timeout_event(limit));
                         break;
                     }
                     yield Ok(Bytes::from_static(SSE_PING.as_bytes()));
@@ -1453,6 +1487,7 @@ struct ToolState {
 /// 增量 OpenAI SSE → Anthropic SSE 状态机，支持任意 TCP 字节分块。
 pub struct SseConverter {
     lines: SseLineBuffer,
+    strict: bool,
     show_thinking: bool,
     message_id: String,
     model: String,
@@ -1478,6 +1513,7 @@ impl SseConverter {
     pub fn new() -> Self {
         Self {
             lines: SseLineBuffer::new(),
+            strict: false,
             show_thinking: true,
             message_id: String::new(),
             model: String::new(),
@@ -1501,8 +1537,8 @@ impl SseConverter {
         }
         let mut out = Vec::new();
         let mut lines = std::mem::take(&mut self.lines);
-        let res = lines.push(bytes, |_ev, data| {
-            self.process_data(data, &mut out);
+        let res = lines.push(bytes, |ev, data| {
+            self.process_data(ev, data, &mut out);
             self.finished
         });
         if self.finished {
@@ -1522,13 +1558,13 @@ impl SseConverter {
             return out;
         }
         let mut lines = std::mem::take(&mut self.lines);
-        lines.flush(|_ev, data| {
-            self.process_data(data, &mut out);
+        lines.flush(|ev, data| {
+            self.process_data(ev, data, &mut out);
             self.finished
         });
         if !self.finished && !self.ended_with_error {
             if let Some(raw) = lines.take_non_sse_fallback()
-                && let Some(err_ev) = extract_non_sse_error_event(&raw)
+                && let Some(err_ev) = extract_non_sse_error_event(&raw, self.strict)
             {
                 self.ended_with_error = true;
                 self.finished = true;
@@ -1546,16 +1582,10 @@ impl SseConverter {
     pub fn error_event(&mut self, msg: String) -> String {
         self.finished = true;
         self.ended_with_error = true;
-        format_sse(
-            "error",
-            &json!({
-                "type": "error",
-                "error": { "type": "api_error", "message": msg }
-            }),
-        )
+        stream_failure_event(&msg, false)
     }
 
-    fn process_data(&mut self, data: &str, out: &mut Vec<String>) {
+    fn process_data(&mut self, current_event: &str, data: &str, out: &mut Vec<String>) {
         if data.is_empty() {
             return;
         }
@@ -1563,8 +1593,15 @@ impl SseConverter {
             self.emit_final(out);
             return;
         }
-        let Ok(chunk) = serde_json::from_str::<Value>(data) else {
-            return;
+        let chunk = match parse_sse_data(current_event, data, self.strict) {
+            Ok(Some(chunk)) => chunk,
+            Ok(None) => return,
+            Err(error) => {
+                self.finished = true;
+                self.ended_with_error = true;
+                out.push(error);
+                return;
+            }
         };
 
         // 上游在 SSE 内返回错误对象
@@ -1656,6 +1693,10 @@ impl SseConverter {
         if let Some(fr) = choice.get("finish_reason").and_then(Value::as_str).filter(|s| !s.is_empty())
             && self.stop_reason.is_none()
         {
+            if self.strict && !matches!(fr, "stop" | "length" | "tool_calls" | "function_call" | "content_filter") {
+                out.push(self.error_event(format!("上游 Chat 返回无效的 finish_reason：{fr}")));
+                return;
+            }
             self.stop_reason = Some(map_stop_reason(Some(fr)));
         }
     }
@@ -1849,6 +1890,11 @@ impl SseConverter {
             return;
         }
         self.finished = true;
+        if self.strict && self.stop_reason.is_none() {
+            self.ended_with_error = true;
+            out.push(stream_failure_event("上游 Chat 流提前结束，未收到 finish_reason", true));
+            return;
+        }
 
         // 一直没内容的流也要发 message_start / message_delta / message_stop
         if !self.sent_message_start {
@@ -1925,8 +1971,17 @@ pub fn openai_sse_to_anthropic_sse_with_options<E: std::fmt::Display + Send + 's
     upstream: impl Stream<Item = std::result::Result<Bytes, E>> + Send + 'static,
     show_thinking: bool,
 ) -> impl Stream<Item = std::io::Result<Bytes>> + Send {
+    openai_chat_sse_bufferable(upstream, show_thinking, false)
+}
+
+pub(crate) fn openai_chat_sse_bufferable<E: std::fmt::Display + Send + 'static>(
+    upstream: impl Stream<Item = std::result::Result<Bytes, E>> + Send + 'static,
+    show_thinking: bool,
+    strict: bool,
+) -> impl Stream<Item = std::io::Result<Bytes>> + Send {
     let events = async_stream::stream! {
         let mut conv = SseConverter::new();
+        conv.strict = strict;
         conv.show_thinking = show_thinking;
         tokio::pin!(upstream);
 
@@ -1941,7 +1996,7 @@ pub fn openai_sse_to_anthropic_sse_with_options<E: std::fmt::Display + Send + 's
                     }
                 }
                 Err(e) => {
-                    yield Ok(Bytes::from(conv.error_event(format!("上游流读取失败：{e}"))));
+                    yield Ok(Bytes::from(stream_failure_event(&format!("上游流读取失败：{e}"), strict)));
                     return;
                 }
             }
@@ -1951,7 +2006,7 @@ pub fn openai_sse_to_anthropic_sse_with_options<E: std::fmt::Display + Send + 's
             yield Ok(chunk);
         }
     };
-    with_sse_keepalive(events, Some(SSE_KEEPALIVE), Some(SSE_STREAM_IDLE_TIMEOUT))
+    sse_keepalive_inner(events, Some(SSE_KEEPALIVE), Some(SSE_STREAM_IDLE_TIMEOUT), strict)
 }
 
 // ---------- OpenAI Responses API 转换 ----------
@@ -2965,6 +3020,7 @@ struct RespToolBuf {
 /// 增量 OpenAI Responses SSE → Anthropic SSE 状态机，支持任意 TCP 字节分块。
 pub struct ResponsesSseConverter {
     lines: SseLineBuffer,
+    strict: bool,
     show_thinking: bool,
     // 当前 reasoning 项中已发送的各段摘要，用于去重多级 done 快照。
     summary_parts: HashMap<u64, String>,
@@ -3004,6 +3060,7 @@ impl ResponsesSseConverter {
     pub fn with_web_search_name(web_search_name: Option<String>) -> Self {
         Self {
             lines: SseLineBuffer::new(),
+            strict: false,
             show_thinking: true,
             summary_parts: HashMap::new(),
             emitted_text_parts: HashSet::new(),
@@ -3061,7 +3118,7 @@ impl ResponsesSseConverter {
         });
         if !self.finished && !self.ended_with_error {
             if let Some(raw) = lines.take_non_sse_fallback()
-                && let Some(err_ev) = extract_non_sse_error_event(&raw)
+                && let Some(err_ev) = extract_non_sse_error_event(&raw, self.strict)
             {
                 self.ended_with_error = true;
                 self.finished = true;
@@ -3078,13 +3135,7 @@ impl ResponsesSseConverter {
     pub fn error_event(&mut self, msg: String) -> String {
         self.finished = true;
         self.ended_with_error = true;
-        format_sse(
-            "error",
-            &json!({
-                "type": "error",
-                "error": { "type": "api_error", "message": msg }
-            }),
-        )
+        stream_failure_event(&msg, false)
     }
 
     fn process_data(&mut self, current_event: &str, data: &str, out: &mut Vec<String>) {
@@ -3095,8 +3146,15 @@ impl ResponsesSseConverter {
             self.emit_final(out);
             return;
         }
-        let Ok(v) = serde_json::from_str::<Value>(data) else {
-            return;
+        let v = match parse_sse_data(current_event, data, self.strict) {
+            Ok(Some(v)) => v,
+            Ok(None) => return,
+            Err(error) => {
+                self.finished = true;
+                self.ended_with_error = true;
+                out.push(error);
+                return;
+            }
         };
         let event_name = v
             .get("type")
@@ -3518,6 +3576,28 @@ impl ResponsesSseConverter {
 
             "response.completed" | "response.done" | "response.incomplete" => {
                 let resp = data.get("response").unwrap_or(data);
+                let incomplete = event_name == "response.incomplete";
+                let default_status = if incomplete { "incomplete" } else { "completed" };
+                let status = resp.get("status").and_then(Value::as_str).unwrap_or(default_status);
+                let mut reason = resp.pointer("/incomplete_details/reason").and_then(Value::as_str);
+                if self.strict {
+                    // 兼容省略 status 的具名终帧；显式失败、未知状态和不明原因的 incomplete 不能兜底成成功。
+                    let valid = resp.is_object() && resp.get("status").is_none_or(Value::is_string)
+                        && match status {
+                            "completed" => !incomplete,
+                            "incomplete" => matches!(reason, Some("max_output_tokens" | "max_tokens" | "content_filter" | "refusal")),
+                            _ => false,
+                        };
+                    if !valid {
+                        self.finished = true;
+                        self.ended_with_error = true;
+                        out.push(upstream_sse_error(resp));
+                        return;
+                    }
+                    if reason == Some("refusal") {
+                        reason = Some("content_filter");
+                    }
+                }
                 if let Some(output) = resp.get("output").and_then(Value::as_array) {
                     // 收集终态 output 中可能补齐的 url_citation，以及未在 item.done 出现的 web_search_call
                     let mut final_citations = std::mem::take(&mut self.pending_web_search_annotations);
@@ -3621,12 +3701,7 @@ impl ResponsesSseConverter {
                 if let Some(u) = resp.get("usage").filter(|u| u.as_object().is_some_and(|o| !o.is_empty())) {
                     merge_anthropic_usage(&mut self.latest_usage, map_responses_usage(Some(u)));
                 }
-                let status = resp
-                    .get("status")
-                    .and_then(Value::as_str)
-                    .or(if event_name == "response.incomplete" { Some("incomplete") } else { Some("completed") });
-                let incomplete_reason = resp.pointer("/incomplete_details/reason").and_then(Value::as_str);
-                self.stop_reason = Some(map_responses_stop_reason(status, self.has_tool_use, incomplete_reason));
+                self.stop_reason = Some(map_responses_stop_reason(Some(status), self.has_tool_use, reason));
                 self.emit_final(out);
             }
 
@@ -3813,6 +3888,11 @@ impl ResponsesSseConverter {
             return;
         }
         self.finished = true;
+        if self.strict && self.stop_reason.is_none() {
+            self.ended_with_error = true;
+            out.push(stream_failure_event("上游 Responses 流提前结束，未收到有效终态事件", true));
+            return;
+        }
         if !self.sent_message_start {
             self.emit_message_start(None, out);
         }
@@ -3855,8 +3935,18 @@ pub fn openai_responses_sse_to_anthropic_sse_with_options<E: std::fmt::Display +
     web_search_name: Option<String>,
     show_thinking: bool,
 ) -> impl Stream<Item = std::io::Result<Bytes>> + Send {
+    openai_responses_sse_bufferable(upstream, web_search_name, show_thinking, false)
+}
+
+pub(crate) fn openai_responses_sse_bufferable<E: std::fmt::Display + Send + 'static>(
+    upstream: impl Stream<Item = std::result::Result<Bytes, E>> + Send + 'static,
+    web_search_name: Option<String>,
+    show_thinking: bool,
+    strict: bool,
+) -> impl Stream<Item = std::io::Result<Bytes>> + Send {
     let events = async_stream::stream! {
         let mut conv = ResponsesSseConverter::with_web_search_name(web_search_name);
+        conv.strict = strict;
         conv.show_thinking = show_thinking;
         tokio::pin!(upstream);
 
@@ -3871,7 +3961,7 @@ pub fn openai_responses_sse_to_anthropic_sse_with_options<E: std::fmt::Display +
                     }
                 }
                 Err(e) => {
-                    yield Ok(Bytes::from(conv.error_event(format!("上游流读取失败：{e}"))));
+                    yield Ok(Bytes::from(stream_failure_event(&format!("上游流读取失败：{e}"), strict)));
                     return;
                 }
             }
@@ -3881,7 +3971,7 @@ pub fn openai_responses_sse_to_anthropic_sse_with_options<E: std::fmt::Display +
             yield Ok(chunk);
         }
     };
-    with_sse_keepalive(events, Some(SSE_KEEPALIVE), Some(SSE_STREAM_IDLE_TIMEOUT))
+    sse_keepalive_inner(events, Some(SSE_KEEPALIVE), Some(SSE_STREAM_IDLE_TIMEOUT), strict)
 }
 
 // ---------- Google Gemini Native API 转换 ----------
@@ -4875,6 +4965,7 @@ fn gemini_snapshot_prefix(parts: &[Value], thought: bool, history: &str) -> usiz
 /// 增量 Google Gemini SSE → Anthropic SSE 状态机，支持任意字节分块、思考块、grounding 联网搜索与增量/累积文本。
 pub struct GeminiSseConverter {
     lines: SseLineBuffer,
+    strict: bool,
     show_thinking: bool,
     message_id: String,
     model: String,
@@ -4928,6 +5019,11 @@ impl GeminiSseConverter {
         Self::with_web_search_name(name).with_thinking_display(show_thinking(body))
     }
 
+    pub(crate) fn strict_completion(mut self, strict: bool) -> Self {
+        self.strict = strict;
+        self
+    }
+
     pub(crate) fn with_thinking_display(mut self, show: bool) -> Self {
         self.show_thinking = show;
         self
@@ -4936,6 +5032,7 @@ impl GeminiSseConverter {
     pub fn with_web_search_name(web_search_name: Option<String>) -> Self {
         Self {
             lines: SseLineBuffer::new(),
+            strict: false,
             show_thinking: true,
             message_id: String::new(),
             model: String::new(),
@@ -4998,8 +5095,8 @@ impl GeminiSseConverter {
             return out;
         }
         let mut lines = std::mem::take(&mut self.lines);
-        lines.flush(|_ev, data| {
-            self.process_data(data, &mut out);
+        lines.flush(|ev, data| {
+            self.process_data(ev, data, &mut out);
             self.finished
         });
         self.lines = lines;
@@ -5110,6 +5207,13 @@ impl GeminiSseConverter {
         self.finished
     }
 
+    /// 网关自行驱动多轮流时，仅连接、读取和超时错误使用这个入口。
+    pub(crate) fn upstream_error_event(&mut self, msg: String) -> String {
+        self.finished = true;
+        self.ended_with_error = true;
+        stream_failure_event(&msg, self.strict)
+    }
+
     /// 供已抢先开启 SSE 流后上报上游错误使用（保留 Anthropic 错误结构）。
     pub fn error_event_from_payload(&mut self, payload: &Value) -> String {
         self.finished = true;
@@ -5128,8 +5232,8 @@ impl GeminiSseConverter {
         }
         let mut out = Vec::new();
         let mut lines = std::mem::take(&mut self.lines);
-        let res = lines.push(bytes, |_ev, data| {
-            self.process_data(data, &mut out);
+        let res = lines.push(bytes, |ev, data| {
+            self.process_data(ev, data, &mut out);
             self.finished
         });
         if self.finished {
@@ -5150,7 +5254,7 @@ impl GeminiSseConverter {
         out.extend(self.flush_buf());
         if !self.finished && !self.ended_with_error {
             if let Some(raw) = self.lines.take_non_sse_fallback()
-                && let Some(err_ev) = extract_non_sse_error_event(&raw)
+                && let Some(err_ev) = extract_non_sse_error_event(&raw, self.strict)
             {
                 self.ended_with_error = true;
                 self.finished = true;
@@ -5165,16 +5269,10 @@ impl GeminiSseConverter {
     pub fn error_event(&mut self, msg: String) -> String {
         self.finished = true;
         self.ended_with_error = true;
-        format_sse(
-            "error",
-            &json!({
-                "type": "error",
-                "error": { "type": "api_error", "message": msg }
-            }),
-        )
+        stream_failure_event(&msg, false)
     }
 
-    fn process_data(&mut self, data: &str, out: &mut Vec<String>) {
+    fn process_data(&mut self, current_event: &str, data: &str, out: &mut Vec<String>) {
         if data.is_empty() {
             return;
         }
@@ -5185,8 +5283,15 @@ impl GeminiSseConverter {
             }
             return;
         }
-        let Ok(chunk) = serde_json::from_str::<Value>(data) else {
-            return;
+        let chunk = match parse_sse_data(current_event, data, self.strict) {
+            Ok(Some(chunk)) => chunk,
+            Ok(None) => return,
+            Err(error) => {
+                self.finished = true;
+                self.ended_with_error = true;
+                out.push(error);
+                return;
+            }
         };
 
         if let Some(err) = chunk.get("error").filter(|e| !e.is_null()) {
@@ -5222,7 +5327,9 @@ impl GeminiSseConverter {
             self.emit_message_start(chunk.get("usageMetadata").filter(|u| u.is_object()), out);
         }
 
-        if let Some(reason) = chunk.pointer("/promptFeedback/blockReason").and_then(Value::as_str) {
+        if let Some(reason) = chunk.pointer("/promptFeedback/blockReason").and_then(Value::as_str)
+            && (!self.strict || (!reason.trim().is_empty() && !reason.ends_with("UNSPECIFIED")))
+        {
             self.blocked_text = Some(format!("请求被 Gemini 安全策略拦截：{reason}"));
         }
 
@@ -5230,7 +5337,9 @@ impl GeminiSseConverter {
             return;
         };
         extract_gemini_grounding(candidate, &mut self.grounding_queries, &mut self.grounding_results);
-        if let Some(fr) = candidate.get("finishReason").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+        if let Some(fr) = candidate.get("finishReason").and_then(Value::as_str).filter(|s| !s.is_empty())
+            && (!self.strict || (!fr.trim().is_empty() && !fr.ends_with("UNSPECIFIED")))
+        {
             self.finish_reason = Some(fr.to_string());
         }
         let Some(parts) = candidate.pointer("/content/parts").and_then(Value::as_array) else {
@@ -5430,6 +5539,10 @@ impl GeminiSseConverter {
         if self.finished {
             return;
         }
+        if self.strict && self.finish_reason.is_none() && self.blocked_text.is_none() {
+            out.push(self.upstream_error_event("上游 Gemini 流提前结束，未收到 finishReason 或拦截信息".into()));
+            return;
+        }
         self.finished = true;
         if !self.sent_message_start {
             self.emit_message_start(None, out);
@@ -5610,6 +5723,7 @@ pub(crate) fn gemini_sse_stream<E: std::fmt::Display + Send + 'static>(
     keepalive: Option<std::time::Duration>,
     mut conv: GeminiSseConverter,
 ) -> impl Stream<Item = std::io::Result<Bytes>> + Send {
+    let strict = conv.strict;
     let events = async_stream::stream! {
         tokio::pin!(upstream);
 
@@ -5624,7 +5738,7 @@ pub(crate) fn gemini_sse_stream<E: std::fmt::Display + Send + 'static>(
                     }
                 }
                 Err(e) => {
-                    yield Ok(Bytes::from(conv.error_event(format!("上游流读取失败：{e}"))));
+                    yield Ok(Bytes::from(stream_failure_event(&format!("上游流读取失败：{e}"), strict)));
                     return;
                 }
             }
@@ -5634,7 +5748,8 @@ pub(crate) fn gemini_sse_stream<E: std::fmt::Display + Send + 'static>(
             yield Ok(chunk);
         }
     };
-    with_sse_keepalive(events, keepalive, keepalive.map(|_| SSE_STREAM_IDLE_TIMEOUT))
+    let idle = (strict || keepalive.is_some()).then_some(SSE_STREAM_IDLE_TIMEOUT);
+    sse_keepalive_inner(events, keepalive, idle, strict)
 }
 
 #[cfg(test)]
@@ -7588,5 +7703,158 @@ mod tests {
         let model_parts = g25["contents"][1]["parts"].as_array().unwrap();
         assert_eq!(model_parts[0]["thought"], true);
         assert_eq!(model_parts[1]["thoughtSignature"], "SIG25");
+    }
+
+    #[test]
+    fn strict_chat_sse_requires_valid_finish_reason_and_preserves_usage() {
+        // 1. 提前 EOF（无 finish_reason）与仅有 [DONE] 必须报错且标记 upstream_failed，不能伪造 message_stop
+        for payload in [
+            "data: {\"id\":\"c1\",\"model\":\"m\",\"choices\":[{\"delta\":{\"content\":\"半截\"}}]}\n\n",
+            "data: {\"id\":\"c1\",\"model\":\"m\",\"choices\":[{\"delta\":{\"content\":\"半截\"}}]}\n\ndata: [DONE]\n\n",
+        ] {
+            let mut conv = SseConverter::new();
+            conv.strict = true;
+            let mut raw = conv.push_bytes(payload.as_bytes()).concat();
+            raw.push_str(&conv.finish().concat());
+            let events = parse_sse(&raw);
+            assert!(!events.iter().any(|(e, _)| e == "message_stop"), "{raw}");
+            let err = events.iter().find(|(e, _)| e == "error").expect("应发出 error");
+            assert_eq!(err.1["error"]["code"], "upstream_failed", "{raw}");
+        }
+
+        // 2. 截断 JSON 帧标记可重试，非法非截断 JSON 与未知 finish_reason 报错但不标记可重试
+        let mut trunc = SseConverter::new();
+        trunc.strict = true;
+        let mut raw = trunc.push_bytes(b"data: {\"choices\":[{\"delta\":\n\n").concat();
+        raw.push_str(&trunc.finish().concat());
+        let events = parse_sse(&raw);
+        assert_eq!(events.iter().find(|(e, _)| e == "error").unwrap().1["error"]["code"], "upstream_failed");
+
+        let mut bad_fr = SseConverter::new();
+        bad_fr.strict = true;
+        let mut raw = bad_fr
+            .push_bytes(b"data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"mystery\"}]}\n\ndata: [DONE]\n\n")
+            .concat();
+        raw.push_str(&bad_fr.finish().concat());
+        let events = parse_sse(&raw);
+        let err = events.iter().find(|(e, _)| e == "error").expect("无效 finish_reason 应报错");
+        assert!(err.1["error"].get("code").is_none(), "{raw}");
+
+        // 3. 合法 finish_reason + 尾部 usage 块 + [DONE] 正常完成并保留 usage
+        let mut ok = SseConverter::new();
+        ok.strict = true;
+        let sse = concat!(
+            "data: {\"id\":\"c3\",\"model\":\"m\",\"choices\":[{\"delta\":{\"content\":\"你好\"}}]}\n\n",
+            "data: {\"id\":\"c3\",\"model\":\"m\",\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: {\"id\":\"c3\",\"model\":\"m\",\"choices\":[],\"usage\":{\"prompt_tokens\":21,\"completion_tokens\":9}}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let mut raw = ok.push_bytes(sse.as_bytes()).concat();
+        raw.push_str(&ok.finish().concat());
+        let events = parse_sse(&raw);
+        assert!(events.iter().any(|(e, _)| e == "message_stop"), "{raw}");
+        assert!(raw.contains("\"output_tokens\":9"), "{raw}");
+        assert!(!events.iter().any(|(e, _)| e == "error"), "{raw}");
+    }
+
+    #[test]
+    fn strict_responses_sse_validates_terminal_status_and_error_codes() {
+        // 1. 仅有正文与 [DONE]、缺少 response.completed 必须标记 upstream_failed
+        let mut eof_conv = ResponsesSseConverter::new();
+        eof_conv.strict = true;
+        let mut raw = eof_conv
+            .push_bytes(concat!(
+                "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"r1\"}}\n\n",
+                "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"半段\"}\n\n",
+                "data: [DONE]\n\n"
+            ).as_bytes())
+            .concat();
+        raw.push_str(&eof_conv.finish().concat());
+        let events = parse_sse(&raw);
+        assert!(!events.iter().any(|(e, _)| e == "message_stop"), "{raw}");
+        assert_eq!(events.iter().find(|(e, _)| e == "error").unwrap().1["error"]["code"], "upstream_failed");
+
+        // 2. response.failed 保留上游 error.code；response.cancelled 保留 cancelled 分类（非瞬时）
+        let mut fail_conv = ResponsesSseConverter::new();
+        fail_conv.strict = true;
+        let raw = fail_conv
+            .push_bytes(
+                b"event: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"status\":\"failed\",\"error\":{\"code\":\"upstream_failed\",\"message\":\"boom\"}}}\n\n",
+            )
+            .concat();
+        let err = parse_sse(&raw).into_iter().find(|(e, _)| e == "error").unwrap().1;
+        assert_eq!(err["error"]["code"], "upstream_failed");
+
+        let mut cancel_conv = ResponsesSseConverter::new();
+        cancel_conv.strict = true;
+        let raw = cancel_conv
+            .push_bytes(
+                b"event: response.cancelled\ndata: {\"type\":\"response.cancelled\",\"response\":{\"status\":\"cancelled\"}}\n\n",
+            )
+            .concat();
+        let err = parse_sse(&raw).into_iter().find(|(e, _)| e == "error").unwrap().1;
+        assert_eq!(err["error"]["type"], "cancelled");
+
+        // 3. 合法 incomplete（max_output_tokens / refusal）正常交付；未知原因报错
+        for (reason, expected_stop) in [("max_output_tokens", "max_tokens"), ("refusal", "refusal")] {
+            let mut inc = ResponsesSseConverter::new();
+            inc.strict = true;
+            let sse = format!(
+                "event: response.incomplete\ndata: {{\"type\":\"response.incomplete\",\"response\":{{\"id\":\"r2\",\"status\":\"incomplete\",\"incomplete_details\":{{\"reason\":\"{reason}\"}}}}}}\n\n"
+            );
+            let mut raw = inc.push_bytes(sse.as_bytes()).concat();
+            raw.push_str(&inc.finish().concat());
+            let events = parse_sse(&raw);
+            assert!(events.iter().any(|(e, _)| e == "message_stop"), "{raw}");
+            assert!(raw.contains(&format!("\"stop_reason\":\"{expected_stop}\"")), "{raw}");
+        }
+
+        let mut bad_inc = ResponsesSseConverter::new();
+        bad_inc.strict = true;
+        let raw = bad_inc
+            .push_bytes(
+                b"event: response.incomplete\ndata: {\"type\":\"response.incomplete\",\"response\":{\"id\":\"r3\",\"status\":\"incomplete\",\"incomplete_details\":{\"reason\":\"network_drop\"}}}\n\n",
+            )
+            .concat();
+        assert!(parse_sse(&raw).iter().any(|(e, _)| e == "error"), "{raw}");
+    }
+
+    #[test]
+    fn strict_gemini_sse_requires_real_finish_or_block_reason() {
+        // 1. 缺少 finishReason 或 FINISH_REASON_UNSPECIFIED 均判定提前结束
+        for payload in [
+            "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"半截\"}]}}]}\n\n",
+            "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"半截\"}]},\"finishReason\":\"FINISH_REASON_UNSPECIFIED\"}]}\n\n",
+        ] {
+            let mut conv = GeminiSseConverter::new().strict_completion(true);
+            let mut raw = conv.push_bytes(payload.as_bytes()).concat();
+            raw.push_str(&conv.finish().concat());
+            let events = parse_sse(&raw);
+            assert!(!events.iter().any(|(e, _)| e == "message_stop"), "{raw}");
+            assert_eq!(events.iter().find(|(e, _)| e == "error").unwrap().1["error"]["code"], "upstream_failed");
+        }
+
+        // 2. 有效 STOP 与 promptFeedback.blockReason 均正常交付
+        let mut ok = GeminiSseConverter::new().strict_completion(true);
+        let mut raw = ok
+            .push_bytes("data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"完成\"}]},\"finishReason\":\"STOP\"}]}\n\n".as_bytes())
+            .concat();
+        raw.push_str(&ok.finish().concat());
+        assert!(parse_sse(&raw).iter().any(|(e, _)| e == "message_stop"), "{raw}");
+
+        let mut blocked = GeminiSseConverter::new().strict_completion(true);
+        let mut raw = blocked
+            .push_bytes(b"data: {\"promptFeedback\":{\"blockReason\":\"SAFETY\"}}\n\n")
+            .concat();
+        raw.push_str(&blocked.finish().concat());
+        assert!(parse_sse(&raw).iter().any(|(e, _)| e == "message_stop"), "{raw}");
+
+        // 3. upstream_error_event 仅在 strict=true 时标记 upstream_failed
+        let mut strict_c = GeminiSseConverter::new().strict_completion(true);
+        let err = parse_sse(&strict_c.upstream_error_event("读取失败".into())).pop().unwrap().1;
+        assert_eq!(err["error"]["code"], "upstream_failed");
+        let mut loose_c = GeminiSseConverter::new().strict_completion(false);
+        let err = parse_sse(&loose_c.upstream_error_event("读取失败".into())).pop().unwrap().1;
+        assert!(err["error"].get("code").is_none());
     }
 }

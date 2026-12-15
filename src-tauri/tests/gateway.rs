@@ -49,6 +49,10 @@ fn read_until_first_text(response: reqwest::blocking::Response) -> Vec<Value> {
 /// - /api/v1/*：模拟 Anthropic 上游（模型名 bad 返回 400，否则返回一段 SSE）
 /// - /openai/*：模拟 OpenAI Chat Completions 上游（非流式、流式、错误）
 fn fake_upstream(seen: Seen) -> u16 {
+    fake_upstream_with_gate(seen, Default::default())
+}
+
+fn fake_upstream_with_gate(seen: Seen, gate: Arc<tokio::sync::Notify>) -> u16 {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -190,11 +194,22 @@ fn fake_upstream(seen: Seen) -> u16 {
                     "/api/v1/{*rest}",
                     post(move |uri: Uri, h: HeaderMap, body: Bytes| {
                         let seen = seen_ant.clone();
+                        let gate = gate.clone();
                         async move {
                             let v: Value = serde_json::from_slice(&body).unwrap();
-                            let bad = v["model"] == "bad";
-                            seen.lock().unwrap().push((uri.path().to_string(), h, v));
-                            if bad {
+                            let model = v["model"].as_str().unwrap_or_default().to_owned();
+                            let attempt = {
+                                let mut requests = seen.lock().unwrap();
+                                requests.push((uri.path().to_string(), h, v));
+                                requests.len()
+                            };
+                            if model.starts_with("buffer-") {
+                                if model == "buffer-slow" {
+                                    gate.notified().await;
+                                }
+                                return buffered::anthropic_reply(&model, attempt, gate);
+                            }
+                            if model == "bad" {
                                 return (StatusCode::BAD_REQUEST, r#"{"type":"error","error":{"type":"invalid_request_error","message":"nope"}}"#).into_response();
                             }
                             ([("content-type", "text/event-stream")], "event: message_stop\ndata: {}\n\n").into_response()
@@ -211,7 +226,14 @@ fn fake_upstream(seen: Seen) -> u16 {
                             let stream = path.ends_with(":streamGenerateContent");
                             let is_err = path.contains("err-gem");
                             let has_functions = v.pointer("/tools/0/functionDeclarations").is_some();
-                            seen.lock().unwrap().push((path, h, v));
+                            let attempt = {
+                                let mut requests = seen.lock().unwrap();
+                                requests.push((path.clone(), h, v));
+                                requests.len()
+                            };
+                            if stream && attempt == 1 && path.contains("buffer-eof") {
+                                return ([("content-type", "text/event-stream")], "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"废弃Gemini\"}]}}]}\n\n").into_response();
+                            }
                             if stream && has_functions {
                                 return unfinished_sse(&[
                                     "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"首段\"}]}}]}\n\n",
@@ -253,7 +275,24 @@ fn fake_upstream(seen: Seen) -> u16 {
                             let v: Value = serde_json::from_slice(&body).unwrap();
                             let model = v["model"].as_str().unwrap_or("").to_string();
                             let stream = v["stream"].as_bool().unwrap_or(false);
-                            seen.lock().unwrap().push((uri.path().to_string(), h, v));
+                            let attempt = {
+                                let mut requests = seen.lock().unwrap();
+                                requests.push((uri.path().to_string(), h, v));
+                                requests.len()
+                            };
+                            if attempt == 1 && model == "buffer-502" {
+                                return (StatusCode::BAD_GATEWAY, axum::Json(json!({
+                                    "error": {"type": "server_error", "message": "失败轮次"}
+                                }))).into_response();
+                            }
+                            if attempt == 1 && model == "buffer-failed" {
+                                let sse = concat!(
+                                    "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"discarded\"}}\n\n",
+                                    "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"废弃正文\"}\n\n",
+                                    "event: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"status\":\"failed\",\"error\":{\"code\":\"upstream_failed\",\"message\":\"失败轮次\"}}}\n\n"
+                                );
+                                return ([("content-type", "text/event-stream")], sse).into_response();
+                            }
                             if model == "err-resp" {
                                 return (
                                     StatusCode::BAD_REQUEST,
@@ -310,7 +349,14 @@ fn fake_upstream(seen: Seen) -> u16 {
                             let v: Value = serde_json::from_slice(&body).unwrap();
                             let model = v["model"].as_str().unwrap_or("").to_string();
                             let stream = v["stream"].as_bool().unwrap_or(false);
-                            seen.lock().unwrap().push((uri.path().to_string(), h, v));
+                            let attempt = {
+                                let mut requests = seen.lock().unwrap();
+                                requests.push((uri.path().to_string(), h, v));
+                                requests.len()
+                            };
+                            if stream && attempt == 1 && model == "buffer-eof" {
+                                return ([("content-type", "text/event-stream")], "data: {\"id\":\"chat-bad\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"废弃Chat\"}}]}\n\n").into_response();
+                            }
                             if model == "err-model" {
                                 return (
                                     StatusCode::TOO_MANY_REQUESTS,
@@ -3932,6 +3978,473 @@ fn per_model_rate_limit_isolates_models_on_same_card() {
         "slow-m 应受卡级 250ms 间隔限制，实际 {:?}",
         t_slow.elapsed()
     );
+}
+
+mod buffered {
+    use super::*;
+    use std::io::BufRead;
+    use std::time::{Duration, Instant};
+
+    fn ok_sse(id: &str, text: &str, tool: Option<(&str, &str, &str)>) -> String {
+        let mut s = format!(
+            "event: message_start\ndata: {{\"type\":\"message_start\",\"message\":{{\"id\":\"{id}\",\"role\":\"assistant\",\"content\":[],\"usage\":{{\"input_tokens\":18,\"output_tokens\":1}}}}}}\n\n\
+             event: content_block_start\ndata: {{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{{\"type\":\"text\",\"text\":\"\"}}}}\n\n\
+             event: content_block_delta\ndata: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"text_delta\",\"text\":\"{text}\"}}}}\n\n\
+             event: content_block_stop\ndata: {{\"type\":\"content_block_stop\",\"index\":0}}\n\n"
+        );
+        let stop_reason = if let Some((tid, name, args)) = tool {
+            s.push_str(&format!(
+                "event: content_block_start\ndata: {{\"type\":\"content_block_start\",\"index\":1,\"content_block\":{{\"type\":\"tool_use\",\"id\":\"{tid}\",\"name\":\"{name}\",\"input\":{{}}}}}}\n\n\
+                 event: content_block_delta\ndata: {{\"type\":\"content_block_delta\",\"index\":1,\"delta\":{{\"type\":\"input_json_delta\",\"partial_json\":{}}}}}\n\n\
+                 event: content_block_stop\ndata: {{\"type\":\"content_block_stop\",\"index\":1}}\n\n",
+                serde_json::to_string(args).unwrap()
+            ));
+            "tool_use"
+        } else {
+            "end_turn"
+        };
+        s.push_str(&format!(
+            "event: message_delta\ndata: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"{stop_reason}\"}},\"usage\":{{\"output_tokens\":7}}}}\n\n\
+             event: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n"
+        ));
+        s
+    }
+
+    pub(super) fn anthropic_reply(model: &str, attempt: usize, _gate: Arc<tokio::sync::Notify>) -> axum::response::Response {
+        match model {
+            "buffer-err" => {
+                if attempt == 1 {
+                    let partial = concat!(
+                        "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_discard\",\"role\":\"assistant\",\"content\":[]}}\n\n",
+                        "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+                        "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"废弃正文\"}}\n\n",
+                        "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+                        "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"tool_bad\",\"name\":\"Bash\",\"input\":{}}}\n\n",
+                        "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"cmd\\\":\\\"rm\"}}\n\n",
+                        "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"upstream_error\",\"code\":\"upstream_failed\",\"message\":\"The upstream request failed.\"}}\n\n"
+                    );
+                    return ([("content-type", "text/event-stream")], partial).into_response();
+                }
+                ([("content-type", "text/event-stream")], ok_sse("msg_good", "最终正文", Some(("tool_ok", "Read", r#"{"path":"a.rs"}"#)))).into_response()
+            }
+            "buffer-eof" => {
+                if attempt == 1 {
+                    let partial = concat!(
+                        "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_trunc\",\"role\":\"assistant\",\"content\":[]}}\n\n",
+                        "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+                        "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"半截正文\"}}\n\n"
+                    );
+                    return ([("content-type", "text/event-stream")], partial).into_response();
+                }
+                ([("content-type", "text/event-stream")], ok_sse("msg_eof_ok", "断流后成功", None)).into_response()
+            }
+            "buffer-always-502" => (
+                StatusCode::BAD_GATEWAY,
+                axum::Json(json!({"type":"error","error":{"type":"upstream_error","code":"upstream_failed","message":"always down"}})),
+            )
+                .into_response(),
+            "buffer-bad" => (
+                StatusCode::BAD_REQUEST,
+                axum::Json(json!({"type":"error","error":{"type":"invalid_request_error","message":"bad arg"}})),
+            )
+                .into_response(),
+            "buffer-json-502" => {
+                if attempt == 1 {
+                    return (
+                        StatusCode::BAD_GATEWAY,
+                        axum::Json(json!({"type":"error","error":{"type":"upstream_error","message":"try again"}})),
+                    )
+                        .into_response();
+                }
+                (
+                    StatusCode::OK,
+                    axum::Json(json!({
+                        "id": "msg_json_ok",
+                        "type": "message",
+                        "role": "assistant",
+                        "content": [{"type": "text", "text": "JSON重试成功"}],
+                        "stop_reason": "end_turn",
+                        "usage": {"input_tokens": 11, "output_tokens": 4}
+                    })),
+                )
+                    .into_response()
+            }
+            "buffer-slow" => ([("content-type", "text/event-stream")], ok_sse("msg_slow", "慢响应完成", None)).into_response(),
+            _ => ([("content-type", "text/event-stream")], ok_sse("msg_def", "默认成功", None)).into_response(),
+        }
+    }
+
+    fn buffered_card(base: Card) -> Card {
+        Card { buffered_responses: true, ..base }
+    }
+
+    fn start_gw(routes: Vec<Route>, token: &str, usage: Option<gateway::UsageContext>) -> (u16, String) {
+        gateway::start_with_monitor_token(
+            Config {
+                routes,
+                token: token.into(),
+                log: None,
+                proxy: Proxy::Off,
+                classifier_prompt: None,
+                web_search_model: None,
+                web_fetch_model: None,
+                haiku_explicit: false,
+                compact_model: None,
+                usage,
+                agy_sidecar: false,
+            },
+            false,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn anthropic_retries_partial_error_eof_caps_at_3_and_handles_json() {
+        let http = reqwest::blocking::Client::builder().no_proxy().build().unwrap();
+
+        // 1. 半轮正文 + 工具参数后 SSE upstream_failed：重试成功，丢弃轮不可见，工具调用仅 1 次
+        let seen: Seen = Default::default();
+        let up = fake_upstream(seen.clone());
+        let c = buffered_card(card("ant", up, Auth::Bearer, &[("buffer-err", 200_000)]));
+        let (port, _) = start_gw(vec![Route { card: c, auth: RouteAuth::ApiKey("k".into()), protocol: ApiFormat::Anthropic }], "tok", None);
+        let r = http
+            .post(format!("http://127.0.0.1:{port}/v1/messages"))
+            .bearer_auth("tok")
+            .json(&json!({"model": "cl-claude-ant--buffer-err", "stream": true, "max_tokens": 64, "messages": [{"role": "user", "content": "hi"}]}))
+            .send()
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        let body = r.text().unwrap();
+        assert_eq!(seen.lock().unwrap().len(), 2);
+        assert!(!body.contains("废弃正文") && !body.contains("tool_bad") && !body.contains("msg_discard"), "{body}");
+        assert!(body.contains("最终正文") && body.contains("tool_ok") && body.contains("event: message_stop"), "{body}");
+        assert_eq!(body.matches("\"type\":\"tool_use\"").count(), 1, "{body}");
+
+        // 2. 缺少 message_stop 提前断流：重试成功且不泄出半截正文
+        let seen: Seen = Default::default();
+        let up = fake_upstream(seen.clone());
+        let c = buffered_card(card("ant", up, Auth::Bearer, &[("buffer-eof", 200_000)]));
+        let (port, _) = start_gw(vec![Route { card: c, auth: RouteAuth::ApiKey("k".into()), protocol: ApiFormat::Anthropic }], "tok", None);
+        let body = http
+            .post(format!("http://127.0.0.1:{port}/v1/messages"))
+            .bearer_auth("tok")
+            .json(&json!({"model": "cl-claude-ant--buffer-eof", "stream": true, "max_tokens": 64, "messages": [{"role": "user", "content": "hi"}]}))
+            .send()
+            .unwrap()
+            .text()
+            .unwrap();
+        assert_eq!(seen.lock().unwrap().len(), 2);
+        assert!(!body.contains("半截正文") && body.contains("断流后成功") && body.contains("event: message_stop"), "{body}");
+
+        // 3. 持续 502：最多尝试 3 次，下游仅收到一次 error；永久 400 只尝试 1 次
+        let seen: Seen = Default::default();
+        let up = fake_upstream(seen.clone());
+        let c = buffered_card(card("ant", up, Auth::Bearer, &[("buffer-always-502", 200_000), ("buffer-bad", 200_000)]));
+        let (port, _) = start_gw(vec![Route { card: c, auth: RouteAuth::ApiKey("k".into()), protocol: ApiFormat::Anthropic }], "tok", None);
+        let body = http
+            .post(format!("http://127.0.0.1:{port}/v1/messages"))
+            .bearer_auth("tok")
+            .json(&json!({"model": "cl-claude-ant--buffer-always-502", "stream": true, "max_tokens": 64, "messages": [{"role": "user", "content": "hi"}]}))
+            .send()
+            .unwrap()
+            .text()
+            .unwrap();
+        assert_eq!(seen.lock().unwrap().len(), 3, "持续失败最多尝试 3 次");
+        assert_eq!(body.matches("event: error").count(), 1, "{body}");
+        assert!(body.contains("always down"), "{body}");
+
+        seen.lock().unwrap().clear();
+        let r = http
+            .post(format!("http://127.0.0.1:{port}/v1/messages"))
+            .bearer_auth("tok")
+            .json(&json!({"model": "cl-claude-ant--buffer-bad", "stream": false, "max_tokens": 64, "messages": [{"role": "user", "content": "hi"}]}))
+            .send()
+            .unwrap();
+        assert_eq!(r.status(), 400);
+        assert_eq!(seen.lock().unwrap().len(), 1, "永久 400 不能重试");
+
+        // 4. 非流式 JSON 502 重试成功，返回纯 JSON 且不混入 ping
+        let seen: Seen = Default::default();
+        let up = fake_upstream(seen.clone());
+        let c = buffered_card(card("ant", up, Auth::Bearer, &[("buffer-json-502", 200_000)]));
+        let (port, _) = start_gw(vec![Route { card: c, auth: RouteAuth::ApiKey("k".into()), protocol: ApiFormat::Anthropic }], "tok", None);
+        let r = http
+            .post(format!("http://127.0.0.1:{port}/v1/messages"))
+            .bearer_auth("tok")
+            .json(&json!({"model": "cl-claude-ant--buffer-json-502", "stream": false, "max_tokens": 64, "messages": [{"role": "user", "content": "hi"}]}))
+            .send()
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        let raw = r.text().unwrap();
+        assert!(!raw.contains("event: ping"), "{raw}");
+        let v: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(v["content"][0]["text"], "JSON重试成功");
+        assert_eq!(seen.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn responses_chat_gemini_and_oauth_follow_buffered_flag() {
+        let http = reqwest::blocking::Client::builder().no_proxy().build().unwrap();
+
+        // 1. OpenAI Responses：502 重试成功、半途 response.failed 重试成功且丢弃正文不可见
+        for model in ["buffer-502", "buffer-failed"] {
+            let seen: Seen = Default::default();
+            let up = fake_upstream(seen.clone());
+            let mut c = buffered_card(openai_card("resp", format!("http://127.0.0.1:{up}/openai-resp"), &[(model, 200_000)]));
+            c.protocol = ApiFormat::OpenAiResponses;
+            let (port, _) = start_gw(vec![Route { card: c, auth: RouteAuth::ApiKey("k".into()), protocol: ApiFormat::OpenAiResponses }], "tok", None);
+            let body = http
+                .post(format!("http://127.0.0.1:{port}/v1/messages"))
+                .bearer_auth("tok")
+                .json(&json!({"model": format!("cl-claude-resp--{model}"), "stream": true, "max_tokens": 64, "messages": [{"role": "user", "content": "hi"}]}))
+                .send()
+                .unwrap()
+                .text()
+                .unwrap();
+            assert_eq!(seen.lock().unwrap().len(), 2, "model={model}");
+            assert!(!body.contains("废弃正文") && !body.contains("失败轮次"), "{body}");
+            assert!(body.contains("event: message_stop"), "{body}");
+        }
+
+        // 2. 关闭 buffered_responses 时：Responses 502 不重试
+        let seen: Seen = Default::default();
+        let up = fake_upstream(seen.clone());
+        let mut off_card = openai_card("resp-off", format!("http://127.0.0.1:{up}/openai-resp"), &[("buffer-502", 200_000)]);
+        off_card.protocol = ApiFormat::OpenAiResponses;
+        let (port, _) = start_gw(vec![Route { card: off_card, auth: RouteAuth::ApiKey("k".into()), protocol: ApiFormat::OpenAiResponses }], "tok", None);
+        let r = http
+            .post(format!("http://127.0.0.1:{port}/v1/messages"))
+            .bearer_auth("tok")
+            .json(&json!({"model": "cl-claude-resp-off--buffer-502", "stream": true, "max_tokens": 64, "messages": [{"role": "user", "content": "hi"}]}))
+            .send()
+            .unwrap();
+        assert_eq!(r.status(), 502);
+        assert_eq!(seen.lock().unwrap().len(), 1, "未开启缓冲不得重试");
+
+        // 3. OpenAI Chat：截断缺 finish_reason 重试成功，且保留尾部 usage
+        let seen: Seen = Default::default();
+        let up = fake_upstream(seen.clone());
+        let c = buffered_card(openai_card("chat", format!("http://127.0.0.1:{up}/openai"), &[("buffer-eof", 200_000)]));
+        let (port, _) = start_gw(vec![Route { card: c, auth: RouteAuth::ApiKey("k".into()), protocol: ApiFormat::OpenAiChat }], "tok", None);
+        let body = http
+            .post(format!("http://127.0.0.1:{port}/v1/messages"))
+            .bearer_auth("tok")
+            .json(&json!({"model": "cl-claude-chat--buffer-eof", "stream": true, "max_tokens": 64, "messages": [{"role": "user", "content": "hi"}]}))
+            .send()
+            .unwrap()
+            .text()
+            .unwrap();
+        assert_eq!(seen.lock().unwrap().len(), 2);
+        assert!(!body.contains("废弃Chat") && body.contains("你好") && body.contains("\"output_tokens\":8") && body.contains("event: message_stop"), "{body}");
+
+        // 4. Gemini Native：截断缺 finishReason 重试成功
+        let seen: Seen = Default::default();
+        let up = fake_upstream(seen.clone());
+        let mut c = buffered_card(openai_card("gem", format!("http://127.0.0.1:{up}/gemini"), &[("buffer-eof", 200_000)]));
+        c.protocol = ApiFormat::GeminiNative;
+        let (port, _) = start_gw(vec![Route { card: c, auth: RouteAuth::ApiKey("k".into()), protocol: ApiFormat::GeminiNative }], "tok", None);
+        let body = http
+            .post(format!("http://127.0.0.1:{port}/v1/messages"))
+            .bearer_auth("tok")
+            .json(&json!({"model": "cl-claude-gem--buffer-eof", "stream": true, "max_tokens": 64, "messages": [{"role": "user", "content": "hi"}]}))
+            .send()
+            .unwrap()
+            .text()
+            .unwrap();
+        assert_eq!(seen.lock().unwrap().len(), 2);
+        assert!(!body.contains("废弃Gemini") && body.contains("来自Gemini") && body.contains("event: message_stop"), "{body}");
+
+        // 5. OpenAI OAuth 非流式：底层走流式严格转换 + 重试，最终聚合为合法 JSON 返回
+        let seen: Seen = Default::default();
+        let up = fake_upstream(seen.clone());
+        let ocard = Card {
+            id: "oa".into(),
+            name: "OAuth".into(),
+            kind: CardKind::OpenAiOAuth,
+            protocol: ApiFormat::OpenAiResponses,
+            base_url: format!("http://127.0.0.1:{up}/openai-resp/v1/responses"),
+            auth: Auth::Bearer,
+            model_list: vec![CardModel { id: "buffer-failed".into(), ..Default::default() }],
+            buffered_responses: true,
+            ..Default::default()
+        };
+        let creds = OpenAiOAuthCreds {
+            access_token: "acc".into(),
+            refresh_token: "ref".into(),
+            chatgpt_account_id: "acct".into(),
+            email: "u@example.com".into(),
+            plan_type: "plus".into(),
+            expires_at_ms: chrono::Utc::now().timestamp_millis() + 3_600_000,
+            updated_at_ms: chrono::Utc::now().timestamp_millis(),
+        };
+        let (port, _) = start_gw(
+            vec![Route {
+                card: ocard,
+                auth: RouteAuth::OpenAiOAuth(Arc::new(tokio::sync::Mutex::new(creds))),
+                protocol: ApiFormat::OpenAiResponses,
+            }],
+            "tok",
+            None,
+        );
+        let r = http
+            .post(format!("http://127.0.0.1:{port}/v1/messages"))
+            .bearer_auth("tok")
+            .json(&json!({"model": "cl-claude-oa--buffer-failed", "stream": false, "max_tokens": 64, "messages": [{"role": "user", "content": "hi"}]}))
+            .send()
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        let raw = r.text().unwrap();
+        assert!(!raw.contains("event: ping") && !raw.contains("废弃正文"), "{raw}");
+        let v: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(v["type"], "message");
+        assert!(v["content"].is_array());
+        assert_eq!(seen.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn slow_upstream_emits_ping_before_delivery_and_stops_on_client_cancel() {
+        // 1. 慢上游未完成前等待 8 秒收到标准 ping 且无业务内容，放行后立即交付完整消息
+        let seen: Seen = Default::default();
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let up = fake_upstream_with_gate(seen.clone(), gate.clone());
+        let c = buffered_card(card("ant", up, Auth::Bearer, &[("buffer-slow", 200_000)]));
+        let (port, _) = start_gw(vec![Route { card: c, auth: RouteAuth::ApiKey("k".into()), protocol: ApiFormat::Anthropic }], "tok", None);
+        let http = reqwest::blocking::Client::builder().no_proxy().build().unwrap();
+        let resp = http
+            .post(format!("http://127.0.0.1:{port}/v1/messages"))
+            .bearer_auth("tok")
+            .timeout(Duration::from_secs(15))
+            .json(&json!({"model": "cl-claude-ant--buffer-slow", "stream": true, "max_tokens": 64, "messages": [{"role": "user", "content": "hi"}]}))
+            .send()
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        let mut reader = std::io::BufReader::new(resp);
+        let mut saw_ping = false;
+        let mut got_text = false;
+        let mut line = String::new();
+        while reader.read_line(&mut line).unwrap() > 0 {
+            if line.trim() == "event: ping" {
+                assert!(!got_text, "收到 ping 时不应提前发出业务事件");
+                saw_ping = true;
+                gate.notify_one();
+            }
+            if line.contains("慢响应完成") {
+                got_text = true;
+            }
+            if line.trim() == "event: message_stop" {
+                break;
+            }
+            line.clear();
+        }
+        assert!(saw_ping, "等待慢上游超过 8 秒应先收到 SSE ping");
+        assert!(got_text, "放行后应收到完整业务内容");
+
+        // 2. 客户端在等待期间主动断开连接：不会产生后续重试请求
+        seen.lock().unwrap().clear();
+        let cancel_resp = http
+            .post(format!("http://127.0.0.1:{port}/v1/messages"))
+            .bearer_auth("tok")
+            .json(&json!({"model": "cl-claude-ant--buffer-slow", "stream": true, "max_tokens": 64, "messages": [{"role": "user", "content": "cancel"}]}))
+            .send()
+            .unwrap();
+        // 等待上游确实收到第 1 次请求后立即关闭客户端连接
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while seen.lock().unwrap().is_empty() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(seen.lock().unwrap().len(), 1);
+        drop(cancel_resp);
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(seen.lock().unwrap().len(), 1, "客户端取消后不应再发起重试");
+    }
+
+    #[test]
+    fn buffered_retry_records_monitor_rounds_and_single_usage() {
+        use clade_lib::monitor::{MonitorEvent, MonitorStore, MONITOR_TOKEN_HEADER};
+
+        let seen: Seen = Default::default();
+        let up = fake_upstream(seen.clone());
+        let db_path = std::env::temp_dir().join(format!("clade-buf-usage-{}.db", uuid::Uuid::new_v4().simple()));
+        let c = buffered_card(card("ant", up, Auth::Bearer, &[("buffer-err", 200_000)]));
+        let (port, mon_token) = start_gw(
+            vec![Route { card: c, auth: RouteAuth::ApiKey("k".into()), protocol: ApiFormat::Anthropic }],
+            "tok",
+            Some(gateway::UsageContext {
+                db_path: Some(db_path.clone()),
+                profile: "buf-test".into(),
+                project: "proj".into(),
+            }),
+        );
+
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel::<()>();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<Vec<MonitorEvent>>();
+        let mon_url = format!("http://127.0.0.1:{port}/_clade/monitor/stream");
+        std::thread::spawn(move || {
+            let cli = reqwest::blocking::Client::builder().no_proxy().build().unwrap();
+            let Ok(resp) = cli.get(&mon_url).header(MONITOR_TOKEN_HEADER, &mon_token).send() else { return };
+            let mut events = Vec::new();
+            let mut ready_sent = false;
+            for line in std::io::BufReader::new(resp).lines().map_while(Result::ok) {
+                if line == "event: ready" && !ready_sent {
+                    ready_sent = true;
+                    let _ = ready_tx.send(());
+                    continue;
+                }
+                let Some(data) = line.strip_prefix("data:") else { continue };
+                if let Ok(ev) = serde_json::from_str::<MonitorEvent>(data.trim()) {
+                    let is_end = matches!(ev, MonitorEvent::RequestEnd { .. });
+                    events.push(ev);
+                    if is_end {
+                        break;
+                    }
+                }
+            }
+            let _ = done_tx.send(events);
+        });
+        ready_rx.recv_timeout(Duration::from_secs(3)).expect("监控 SSE 流应就绪");
+
+        let http = reqwest::blocking::Client::builder().no_proxy().build().unwrap();
+        let body = http
+            .post(format!("http://127.0.0.1:{port}/v1/messages"))
+            .bearer_auth("tok")
+            .json(&json!({"model": "cl-claude-ant--buffer-err", "stream": true, "max_tokens": 64, "messages": [{"role": "user", "content": "hi"}]}))
+            .send()
+            .unwrap()
+            .text()
+            .unwrap();
+        assert!(body.contains("最终正文"), "{body}");
+
+        // 等待异步监控事件与 usage.db 落库完成
+        let events = done_rx.recv_timeout(Duration::from_secs(5)).expect("应收到 RequestEnd");
+        let mut store = MonitorStore::new(16);
+        for ev in events {
+            store.apply_event(ev);
+        }
+        assert_eq!(store.traces.len(), 1);
+        let tr = &store.traces[0];
+        assert_eq!(tr.status, "done");
+        assert_eq!(tr.upstream_rounds.len(), 2, "监控应在同一个请求下记录 2 轮上游尝试");
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut records = Vec::new();
+        while Instant::now() < deadline {
+            if let Ok(conn) = clade_lib::usage_store::open_db_at(&db_path)
+                && let Ok(logs) = clade_lib::usage_store::query_logs(&conn, &Default::default(), 10, 0)
+                && !logs.items.is_empty()
+            {
+                records = logs.items;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        assert_eq!(records.len(), 1, "重试后 usage.db 应仅记录最终一次用量，实际：{records:?}");
+        assert_eq!(records[0].input_tokens, 18);
+        assert_eq!(records[0].output_tokens, 7);
+
+        let _ = std::fs::remove_file(&db_path);
+        let _ = std::fs::remove_file(db_path.with_extension("db-wal"));
+        let _ = std::fs::remove_file(db_path.with_extension("db-shm"));
+    }
 }
 
 
