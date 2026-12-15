@@ -208,7 +208,11 @@ struct BuiltinPrice {
 }
 
 const BUILTIN_PRICES: &[BuiltinPrice] = &[
-    // Claude 系列
+    // 2026-12-15 核对：标准文本短上下文、短时缓存写入；未再列价的旧型号沿用历史值。
+    // Claude：https://platform.claude.com/docs/en/about-claude/pricing
+    BuiltinPrice { id: "claude-mythos-5-2", name: "Claude Mythos 5.2", input: 8.0, output: 40.0, cache_read: 0.20, cache_creation: 10.0 },
+    BuiltinPrice { id: "claude-mythos-5-1", name: "Claude Mythos 5.1", input: 10.0, output: 50.0, cache_read: 0.25, cache_creation: 12.5 },
+    BuiltinPrice { id: "claude-mythos-5", name: "Claude Mythos 5", input: 10.0, output: 50.0, cache_read: 1.0, cache_creation: 12.5 },
     BuiltinPrice { id: "claude-fable-5-2", name: "Claude Fable 5.2", input: 8.0, output: 40.0, cache_read: 0.20, cache_creation: 10.0 },
     BuiltinPrice { id: "claude-fable-5-1", name: "Claude Fable 5.1", input: 10.0, output: 50.0, cache_read: 0.25, cache_creation: 12.5 },
     BuiltinPrice { id: "claude-fable-5", name: "Claude Fable 5", input: 10.0, output: 50.0, cache_read: 1.0, cache_creation: 12.5 },
@@ -230,7 +234,8 @@ const BUILTIN_PRICES: &[BuiltinPrice] = &[
     BuiltinPrice { id: "claude-haiku-5-5", name: "Claude Haiku 5.5", input: 0.10, output: 0.50, cache_read: 0.01, cache_creation: 0.125 },
     BuiltinPrice { id: "claude-haiku-4-5", name: "Claude Haiku 4.5", input: 1.0, output: 5.0, cache_read: 0.10, cache_creation: 1.25 },
     BuiltinPrice { id: "claude-3-5-haiku", name: "Claude 3.5 Haiku", input: 0.80, output: 4.0, cache_read: 0.08, cache_creation: 1.0 },
-    // OpenAI / Codex 系列
+    // OpenAI / Codex：https://developers.openai.com/api/docs/pricing
+    BuiltinPrice { id: "gpt-6.3-astra", name: "GPT-6.3 Astra", input: 8.0, output: 40.0, cache_read: 0.40, cache_creation: 10.0 },
     BuiltinPrice { id: "gpt-6.2-astra", name: "GPT-6.2 Astra", input: 8.0, output: 40.0, cache_read: 0.40, cache_creation: 10.0 },
     BuiltinPrice { id: "gpt-6.2-sol", name: "GPT-6.2 Sol", input: 2.0, output: 10.0, cache_read: 0.10, cache_creation: 2.5 },
     BuiltinPrice { id: "gpt-6.1-sol", name: "GPT-6.1 Sol", input: 2.0, output: 10.0, cache_read: 0.10, cache_creation: 2.5 },
@@ -238,10 +243,15 @@ const BUILTIN_PRICES: &[BuiltinPrice] = &[
     BuiltinPrice { id: "gpt-6-astra", name: "GPT-6 Astra", input: 10.0, output: 50.0, cache_read: 1.0, cache_creation: 12.5 },
     BuiltinPrice { id: "gpt-6-sol", name: "GPT-6 Sol", input: 2.0, output: 10.0, cache_read: 0.20, cache_creation: 2.5 },
     BuiltinPrice { id: "gpt-6-luna", name: "GPT-6 Luna", input: 0.10, output: 0.50, cache_read: 0.01, cache_creation: 0.125 },
-    BuiltinPrice { id: "gpt-5.6-sol", name: "GPT-5.6 Sol", input: 4.0, output: 20.0, cache_read: 0.40, cache_creation: 5.0 },
+    BuiltinPrice { id: "gpt-5.6-sol", name: "GPT-5.6 Sol", input: 5.0, output: 30.0, cache_read: 0.50, cache_creation: 6.25 },
+    BuiltinPrice { id: "gpt-5.6-cyber", name: "GPT-5.6 Cyber", input: 12.50, output: 75.0, cache_read: 1.25, cache_creation: 15.625 },
     BuiltinPrice { id: "gpt-5.6-terra", name: "GPT-5.6 Terra", input: 2.0, output: 12.0, cache_read: 0.20, cache_creation: 2.5 },
     BuiltinPrice { id: "gpt-5.6-luna", name: "GPT-5.6 Luna", input: 0.20, output: 1.20, cache_read: 0.02, cache_creation: 0.25 },
-    BuiltinPrice { id: "gpt-5.6", name: "GPT-5.6", input: 4.0, output: 20.0, cache_read: 0.40, cache_creation: 5.0 },
+    BuiltinPrice { id: "gpt-5.6", name: "GPT-5.6", input: 5.0, output: 30.0, cache_read: 0.50, cache_creation: 6.25 },
+    BuiltinPrice { id: "gpt-5.5-pro", name: "GPT-5.5 Pro", input: 30.0, output: 180.0, cache_read: 0.0, cache_creation: 0.0 },
+    BuiltinPrice { id: "gpt-5.4-pro", name: "GPT-5.4 Pro", input: 30.0, output: 180.0, cache_read: 0.0, cache_creation: 0.0 },
+    BuiltinPrice { id: "gpt-5.2-pro", name: "GPT-5.2 Pro", input: 21.0, output: 168.0, cache_read: 0.0, cache_creation: 0.0 },
+    BuiltinPrice { id: "gpt-5-pro", name: "GPT-5 Pro", input: 15.0, output: 120.0, cache_read: 0.0, cache_creation: 0.0 },
     BuiltinPrice { id: "gpt-5.5", name: "GPT-5.5", input: 5.0, output: 30.0, cache_read: 0.50, cache_creation: 0.0 },
     BuiltinPrice { id: "gpt-5.4-mini", name: "GPT-5.4 Mini", input: 0.75, output: 4.50, cache_read: 0.075, cache_creation: 0.0 },
     BuiltinPrice { id: "gpt-5.4-nano", name: "GPT-5.4 Nano", input: 0.20, output: 1.25, cache_read: 0.02, cache_creation: 0.0 },
@@ -249,10 +259,16 @@ const BUILTIN_PRICES: &[BuiltinPrice] = &[
     BuiltinPrice { id: "gpt-5.3-codex", name: "GPT-5.3 Codex", input: 1.75, output: 14.0, cache_read: 0.175, cache_creation: 0.0 },
     BuiltinPrice { id: "gpt-5.2-codex", name: "GPT-5.2 Codex", input: 1.75, output: 14.0, cache_read: 0.175, cache_creation: 0.0 },
     BuiltinPrice { id: "gpt-5.2", name: "GPT-5.2", input: 1.75, output: 14.0, cache_read: 0.175, cache_creation: 0.0 },
+    BuiltinPrice { id: "gpt-5.1-codex-mini", name: "GPT-5.1 Codex Mini", input: 0.25, output: 2.0, cache_read: 0.025, cache_creation: 0.0 },
+    BuiltinPrice { id: "gpt-5.1-codex-max", name: "GPT-5.1 Codex Max", input: 1.25, output: 10.0, cache_read: 0.125, cache_creation: 0.0 },
     BuiltinPrice { id: "gpt-5.1-codex", name: "GPT-5.1 Codex", input: 1.25, output: 10.0, cache_read: 0.125, cache_creation: 0.0 },
     BuiltinPrice { id: "gpt-5.1", name: "GPT-5.1", input: 1.25, output: 10.0, cache_read: 0.125, cache_creation: 0.0 },
     BuiltinPrice { id: "gpt-5-codex", name: "GPT-5 Codex", input: 1.25, output: 10.0, cache_read: 0.125, cache_creation: 0.0 },
+    BuiltinPrice { id: "gpt-5-mini", name: "GPT-5 Mini", input: 0.25, output: 2.0, cache_read: 0.025, cache_creation: 0.0 },
+    BuiltinPrice { id: "gpt-5-nano", name: "GPT-5 Nano", input: 0.05, output: 0.40, cache_read: 0.005, cache_creation: 0.0 },
     BuiltinPrice { id: "gpt-5", name: "GPT-5", input: 1.25, output: 10.0, cache_read: 0.125, cache_creation: 0.0 },
+    BuiltinPrice { id: "o3-mini", name: "OpenAI o3-mini", input: 1.10, output: 4.40, cache_read: 0.55, cache_creation: 0.0 },
+    BuiltinPrice { id: "o3-pro", name: "OpenAI o3-pro", input: 20.0, output: 80.0, cache_read: 0.0, cache_creation: 0.0 },
     BuiltinPrice { id: "o4-mini", name: "OpenAI o4-mini", input: 1.10, output: 4.40, cache_read: 0.275, cache_creation: 0.0 },
     BuiltinPrice { id: "o3", name: "OpenAI o3", input: 2.0, output: 8.0, cache_read: 0.50, cache_creation: 0.0 },
     BuiltinPrice { id: "gpt-4.1-mini", name: "GPT-4.1 Mini", input: 0.40, output: 1.60, cache_read: 0.10, cache_creation: 0.0 },
@@ -260,10 +276,11 @@ const BUILTIN_PRICES: &[BuiltinPrice] = &[
     BuiltinPrice { id: "gpt-4.1", name: "GPT-4.1", input: 2.0, output: 8.0, cache_read: 0.50, cache_creation: 0.0 },
     BuiltinPrice { id: "gpt-4o-mini", name: "GPT-4o Mini", input: 0.15, output: 0.60, cache_read: 0.075, cache_creation: 0.0 },
     BuiltinPrice { id: "gpt-4o", name: "GPT-4o", input: 2.50, output: 10.0, cache_read: 1.25, cache_creation: 0.0 },
-    // Gemini 系列
+    // Gemini：https://aistudio.google.com/docs/pricing
+    // 3.8 / 3.6 Flash 优惠至 2026-12-31；Gemini 4 将从 2027-01-12 起对缓存写入计费。
     BuiltinPrice { id: "gemini-4-neon", name: "Gemini 4 Neon", input: 3.0, output: 15.0, cache_read: 0.15, cache_creation: 0.0 },
-    BuiltinPrice { id: "gemini-4-argon", name: "Gemini 4 Argon", input: 2.0, output: 10.0, cache_read: 0.10, cache_creation: 0.0 },
-    BuiltinPrice { id: "gemini-4-carbon", name: "Gemini 4 Carbon", input: 2.0, output: 10.0, cache_read: 0.10, cache_creation: 0.0 },
+    BuiltinPrice { id: "gemini-4-argon", name: "Gemini 4 Argon", input: 4.0, output: 20.0, cache_read: 0.20, cache_creation: 0.0 },
+    BuiltinPrice { id: "gemini-4-carbon", name: "Gemini 4 Carbon", input: 4.0, output: 20.0, cache_read: 0.20, cache_creation: 0.0 },
     BuiltinPrice { id: "gemini-4-hydrogen", name: "Gemini 4 Hydrogen", input: 1.50, output: 7.50, cache_read: 0.075, cache_creation: 0.0 },
     BuiltinPrice { id: "gemini-3.8-flash", name: "Gemini 3.8 Flash", input: 0.75, output: 3.75, cache_read: 0.075, cache_creation: 0.0 },
     BuiltinPrice { id: "gemini-3.7-flash", name: "Gemini 3.7 Flash", input: 0.75, output: 3.75, cache_read: 0.075, cache_creation: 0.0 },
@@ -278,7 +295,7 @@ const BUILTIN_PRICES: &[BuiltinPrice] = &[
     BuiltinPrice { id: "gemini-2.5-flash-lite", name: "Gemini 2.5 Flash Lite", input: 0.10, output: 0.40, cache_read: 0.01, cache_creation: 0.0 },
     BuiltinPrice { id: "gemini-2.5-flash", name: "Gemini 2.5 Flash", input: 0.30, output: 2.50, cache_read: 0.03, cache_creation: 0.0 },
     BuiltinPrice { id: "gemini-2.0-flash", name: "Gemini 2.0 Flash", input: 0.10, output: 0.40, cache_read: 0.025, cache_creation: 0.0 },
-    // 国产主流模型
+    // DeepSeek（高峰价）：https://api-docs.deepseek.com/quick_start/pricing/
     BuiltinPrice { id: "deepseek-v4-pro", name: "DeepSeek V4 Pro", input: 1.32, output: 3.96, cache_read: 0.044, cache_creation: 0.0 },
     BuiltinPrice { id: "deepseek-v4.1-flash", name: "DeepSeek V4.1 Flash", input: 0.30, output: 1.20, cache_read: 0.006, cache_creation: 0.0 },
     BuiltinPrice { id: "deepseek-v4-flash", name: "DeepSeek V4 Flash", input: 0.30, output: 1.20, cache_read: 0.006, cache_creation: 0.0 },
@@ -286,14 +303,30 @@ const BUILTIN_PRICES: &[BuiltinPrice] = &[
     BuiltinPrice { id: "deepseek-reasoner", name: "DeepSeek Reasoner", input: 0.44, output: 1.32, cache_read: 0.014, cache_creation: 0.0 },
     BuiltinPrice { id: "deepseek-chat", name: "DeepSeek Chat", input: 0.44, output: 1.32, cache_read: 0.014, cache_creation: 0.0 },
     BuiltinPrice { id: "deepseek-v3.2", name: "DeepSeek V3.2", input: 0.28, output: 0.42, cache_read: 0.028, cache_creation: 0.0 },
+    // Kimi：https://platform.kimi.ai/
+    BuiltinPrice { id: "kimi-k3.1-pro-highspeed", name: "Kimi K3.1 Pro Highspeed", input: 4.0, output: 20.0, cache_read: 0.20, cache_creation: 4.0 },
     BuiltinPrice { id: "kimi-k3.1-pro", name: "Kimi K3.1 Pro", input: 2.0, output: 10.0, cache_read: 0.20, cache_creation: 2.0 },
     BuiltinPrice { id: "kimi-k3", name: "Kimi K3", input: 3.0, output: 15.0, cache_read: 0.30, cache_creation: 3.0 },
+    BuiltinPrice { id: "kimi-k2.6", name: "Kimi K2.6", input: 0.95, output: 4.0, cache_read: 0.16, cache_creation: 0.0 },
     BuiltinPrice { id: "kimi-k2.5", name: "Kimi K2.5", input: 0.60, output: 3.0, cache_read: 0.10, cache_creation: 0.0 },
+    // GLM：https://docs.z.ai/guides/overview/pricing
+    BuiltinPrice { id: "glm-5.4", name: "GLM-5.4", input: 1.40, output: 4.40, cache_read: 0.26, cache_creation: 0.0 },
+    BuiltinPrice { id: "glm-5.3-flashx", name: "GLM-5.3 FlashX", input: 0.37, output: 1.25, cache_read: 0.075, cache_creation: 0.0 },
+    BuiltinPrice { id: "glm-5.3-flash", name: "GLM-5.3 Flash", input: 0.15, output: 0.50, cache_read: 0.03, cache_creation: 0.0 },
     BuiltinPrice { id: "glm-5.3", name: "GLM-5.3", input: 1.40, output: 4.40, cache_read: 0.26, cache_creation: 0.0 },
+    BuiltinPrice { id: "glm-5.2", name: "GLM-5.2", input: 1.40, output: 4.40, cache_read: 0.26, cache_creation: 0.0 },
+    BuiltinPrice { id: "glm-5.1", name: "GLM-5.1", input: 1.40, output: 4.40, cache_read: 0.26, cache_creation: 0.0 },
     BuiltinPrice { id: "glm-5", name: "GLM-5", input: 1.0, output: 3.20, cache_read: 0.20, cache_creation: 0.0 },
     BuiltinPrice { id: "glm-4.7", name: "GLM-4.7", input: 0.60, output: 2.20, cache_read: 0.11, cache_creation: 0.0 },
+    BuiltinPrice { id: "glm-4.7-flashx", name: "GLM-4.7 FlashX", input: 0.07, output: 0.40, cache_read: 0.01, cache_creation: 0.0 },
+    BuiltinPrice { id: "glm-4.7-flash", name: "GLM-4.7 Flash", input: 0.0, output: 0.0, cache_read: 0.0, cache_creation: 0.0 },
+    // MiniMax：https://platform.minimax.io/docs/guides/pricing-paygo
+    BuiltinPrice { id: "minimax-m4-highspeed", name: "MiniMax M4 Highspeed", input: 1.60, output: 6.20, cache_read: 0.10, cache_creation: 0.0 },
+    BuiltinPrice { id: "minimax-m4", name: "MiniMax M4", input: 0.80, output: 3.10, cache_read: 0.05, cache_creation: 0.0 },
+    BuiltinPrice { id: "minimax-m3.1-flash", name: "MiniMax M3.1 Flash", input: 0.15, output: 0.60, cache_read: 0.015, cache_creation: 0.0 },
     BuiltinPrice { id: "minimax-m3", name: "MiniMax M3", input: 0.30, output: 1.20, cache_read: 0.06, cache_creation: 0.0 },
     BuiltinPrice { id: "minimax-m2.7", name: "MiniMax M2.7", input: 0.30, output: 1.20, cache_read: 0.06, cache_creation: 0.375 },
+    // Qwen 国际版：https://www.alibabacloud.com/help/en/model-studio/model-pricing（Max 缓存价沿用原估值）
     BuiltinPrice { id: "qwen4-max", name: "Qwen4 Max", input: 1.50, output: 4.50, cache_read: 0.075, cache_creation: 1.875 },
     BuiltinPrice { id: "qwen3.8-max", name: "Qwen3.8 Max", input: 2.0, output: 6.0, cache_read: 0.25, cache_creation: 2.50 },
     BuiltinPrice { id: "qwen3-coder-plus", name: "Qwen3 Coder Plus", input: 0.65, output: 3.25, cache_read: 0.13, cache_creation: 0.0 },
@@ -384,15 +417,26 @@ fn init_schema(conn: &Connection) -> Result<()> {
 
 fn seed_builtin_prices(conn: &Connection) -> Result<()> {
     let tx = conn.unchecked_transaction()?;
+    let mut changed = false;
     {
         let mut stmt = tx.prepare(
-            "INSERT OR IGNORE INTO model_pricing
+            "INSERT INTO model_pricing
              (model_id, display_name, input_per_million, output_per_million, cache_read_per_million, cache_creation_per_million, is_custom)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0)",
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0)
+             ON CONFLICT(model_id) DO UPDATE SET
+                display_name = ?2, input_per_million = ?3, output_per_million = ?4,
+                cache_read_per_million = ?5, cache_creation_per_million = ?6
+             WHERE is_custom = 0 AND
+                (display_name, input_per_million, output_per_million, cache_read_per_million, cache_creation_per_million)
+                <> (?2, ?3, ?4, ?5, ?6)",
         )?;
         for p in BUILTIN_PRICES {
-            stmt.execute(params![p.id, p.name, p.input, p.output, p.cache_read, p.cache_creation])?;
+            changed |= stmt.execute(params![p.id, p.name, p.input, p.output, p.cache_read, p.cache_creation])? > 0;
         }
+    }
+    // 网关每次入库都会打开数据库。仅单价表变化时重算，价格和历史估算一起提交。
+    if changed {
+        recalculate_costs_in_tx(&tx)?;
     }
     tx.commit()?;
     Ok(())
@@ -431,8 +475,7 @@ fn strip_model_variant_suffix(model: &str) -> String {
         }
         // 剥掉 -YYYY-MM-DD
         if s.len() > 11 {
-            let tail = &s[s.len() - 11..];
-            let b = tail.as_bytes();
+            let b = &s.as_bytes()[s.len() - 11..];
             if b[0] == b'-'
                 && b[5] == b'-'
                 && b[8] == b'-'
@@ -445,8 +488,7 @@ fn strip_model_variant_suffix(model: &str) -> String {
         }
         // 剥掉 -YYYYMMDD
         if s.len() > 9 {
-            let tail = &s[s.len() - 9..];
-            let b = tail.as_bytes();
+            let b = &s.as_bytes()[s.len() - 9..];
             if b[0] == b'-' && b[1..9].iter().all(u8::is_ascii_digit) {
                 s.truncate(s.len() - 9);
             }
@@ -462,7 +504,7 @@ pub fn load_price_map(conn: &Connection) -> Result<HashMap<String, ModelPrice>> 
     let mut stmt = conn.prepare(
         "SELECT model_id, display_name, input_per_million, output_per_million,
                 cache_read_per_million, cache_creation_per_million, is_custom
-         FROM model_pricing",
+         FROM model_pricing ORDER BY is_custom ASC",
     )?;
     let mut map = HashMap::new();
     let rows = stmt.query_map([], |row| {
@@ -2025,11 +2067,19 @@ pub fn delete_model_price(conn: &Connection, model_id: &str) -> Result<()> {
 
 /// 按当前单价表重算所有历史记录的估算费用。
 pub fn recalculate_all_costs(conn: &Connection) -> Result<u64> {
-    let prices = load_price_map(conn)?;
+    let tx = conn.unchecked_transaction()?;
+    let count = recalculate_costs_in_tx(&tx)?;
+    tx.commit()?;
+    Ok(count)
+}
+
+fn recalculate_costs_in_tx(tx: &rusqlite::Transaction<'_>) -> Result<u64> {
+    let prices = load_price_map(tx)?;
     let mut rows_to_update: Vec<(String, f64)> = Vec::new();
+    let mut count = 0;
     {
-        let mut stmt = conn.prepare(
-            "SELECT id, model, input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens, cache_creation_1h_tokens
+        let mut stmt = tx.prepare(
+            "SELECT id, model, input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens, cache_creation_1h_tokens, cost_usd
              FROM usage_records",
         )?;
         let rows = stmt.query_map([], |r| {
@@ -2041,23 +2091,23 @@ pub fn recalculate_all_costs(conn: &Connection) -> Result<u64> {
                 r.get::<_, i64>(4)? as u64,
                 r.get::<_, i64>(5)? as u64,
                 r.get::<_, i64>(6)? as u64,
+                r.get::<_, f64>(7)?,
             ))
         })?;
         for r in rows {
-            let (id, model, inp, out, cr, cc, c1h) = r?;
+            let (id, model, inp, out, cr, cc, c1h, previous) = r?;
             let cost = calculate_cost_usd(lookup_price(&prices, &model), inp, out, cr, cc, c1h);
-            rows_to_update.push((id, cost));
+            count += 1;
+            if cost != previous {
+                rows_to_update.push((id, cost));
+            }
         }
     }
-    let tx = conn.unchecked_transaction()?;
-    {
-        let mut upd = tx.prepare("UPDATE usage_records SET cost_usd = ?1 WHERE id = ?2")?;
-        for (id, cost) in &rows_to_update {
-            upd.execute(params![cost, id])?;
-        }
+    let mut upd = tx.prepare("UPDATE usage_records SET cost_usd = ?1 WHERE id = ?2")?;
+    for (id, cost) in rows_to_update {
+        upd.execute(params![cost, id])?;
     }
-    tx.commit()?;
-    Ok(rows_to_update.len() as u64)
+    Ok(count)
 }
 
 /// 导出符合筛选条件的明细为 CSV 文本（最多 20000 条）。
@@ -2226,6 +2276,65 @@ mod tests {
         assert!((cost - 9.375).abs() < 1e-6, "got {cost}");
 
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn builtin_price_refresh_preserves_overrides_and_reprices_history_once() {
+        let conn = Connection::open_in_memory().unwrap();
+        init_schema(&conn).unwrap();
+        conn.execute_batch(
+            "UPDATE model_pricing SET input_per_million = 2 WHERE model_id = 'gemini-4-carbon';
+             UPDATE model_pricing SET input_per_million = 9, is_custom = 1 WHERE model_id = 'gemini-4-argon';
+             DELETE FROM model_pricing WHERE model_id = 'gpt-6.3-astra';
+             INSERT INTO usage_records (id, source, created_at, model, input_tokens, cost_usd) VALUES
+                ('old', 'gateway', 1, 'gemini-4-carbon-high', 1000000, 2),
+                ('custom', 'session', 2, 'gemini-4-argon', 1000000, 9),
+                ('new', 'session', 3, 'cl-claude-test--gpt-6.3-astra[1m]', 1000000, 0),
+                ('unknown', 'session', 4, '自定义模型', 1000000, 0);",
+        ).unwrap();
+        init_schema(&conn).unwrap();
+        let prices = load_price_map(&conn).unwrap();
+        assert_eq!(prices.len(), BUILTIN_PRICES.len());
+        assert!(prices["gemini-4-argon"].is_custom);
+        assert_eq!(prices["gemini-4-argon"].input_per_million, 9.0);
+        let cost = |id: &str| -> f64 {
+            conn.query_row("SELECT cost_usd FROM usage_records WHERE id = ?1", [id], |r| r.get(0)).unwrap()
+        };
+        assert_eq!(cost("old"), 4.0);
+        assert_eq!(cost("custom"), 9.0);
+        assert_eq!(cost("new"), 8.0);
+        assert_eq!(cost("unknown"), 0.0);
+
+        let before = conn.total_changes();
+        init_schema(&conn).unwrap();
+        assert_eq!(conn.total_changes(), before);
+        delete_model_price(&conn, "gemini-4-argon").unwrap();
+        assert_eq!(cost("custom"), 4.0);
+    }
+
+    #[test]
+    fn standard_prices_match_aliases_and_specific_variants() {
+        let conn = Connection::open_in_memory().unwrap();
+        init_schema(&conn).unwrap();
+        let prices = load_price_map(&conn).unwrap();
+        for (id, rates) in [
+            ("gpt-6.3-astra", [8.0, 40.0, 0.40, 10.0]),
+            ("gpt-5.6", [5.0, 30.0, 0.50, 6.25]),
+            ("openai/gpt-5.6-sol-high", [5.0, 30.0, 0.50, 6.25]),
+            ("gemini-4-carbon", [4.0, 20.0, 0.20, 0.0]),
+            ("gemini-4-argon", [4.0, 20.0, 0.20, 0.0]),
+            ("gpt-5.4-pro", [30.0, 180.0, 0.0, 0.0]),
+            ("GLM-5.3-FlashX", [0.37, 1.25, 0.075, 0.0]),
+            ("kimi-k3.1-pro-highspeed", [4.0, 20.0, 0.20, 4.0]),
+            ("MiniMax-M4-Highspeed", [1.60, 6.20, 0.10, 0.0]),
+        ] {
+            let p = lookup_price(&prices, id).unwrap();
+            assert_eq!(
+                [p.input_per_million, p.output_per_million, p.cache_read_per_million, p.cache_creation_per_million],
+                rates,
+                "{id}"
+            );
+        }
     }
 
     #[test]
