@@ -14,7 +14,6 @@ import {
 import { ModalDialog, SegControl } from "./ui";
 import type {
   ModelPrice,
-  SyncSummary,
   UsageBreakdownRow,
   UsageDashboard,
   UsageFilter,
@@ -657,7 +656,6 @@ export default function UsageView({
 
   const [dashboard, setDashboard] = useState<UsageDashboard | null>(null);
   const [logs, setLogs] = useState<UsageLogsPage>({ total: 0, items: [] });
-  const [syncing, setSyncing] = useState(false);
   const [priceModalOpen, setPriceModalOpen] = useState(false);
   const [expandedRow, setExpandedRow] = useState<UsageLogRow | null>(null);
 
@@ -696,41 +694,9 @@ export default function UsageView({
     [onToast],
   );
 
-  // 首次打开页面先立刻展示现有数据，再在后台静默同步会话日志（不把按钮置灰闪烁）
-  const syncedOnceRef = useRef(false);
-  const syncInFlightRef = useRef(false);
-  const runSync = useCallback(
-    async (silent: boolean) => {
-      if (syncInFlightRef.current) return;
-      syncInFlightRef.current = true;
-      if (!silent) setSyncing(true);
-      try {
-        const res = await invoke<SyncSummary>("sync_usage_sessions");
-        if (!silent) {
-          onToast(`已扫描 ${res.filesScanned} 个会话文件，新增 ${res.imported} 条记录`);
-        }
-        if (!silent || res.imported > 0) {
-          await fetchData(filter, page);
-        }
-      } catch (e) {
-        if (!silent) {
-          onToast(`同步会话日志失败：${String(e)}`, true);
-        }
-      } finally {
-        syncInFlightRef.current = false;
-        if (!silent) setSyncing(false);
-      }
-    },
-    [fetchData, filter, onToast, page],
-  );
-
   useEffect(() => {
     void fetchData(filter, page);
-    if (!syncedOnceRef.current) {
-      syncedOnceRef.current = true;
-      void runSync(true);
-    }
-  }, [fetchData, filter, page, runSync]);
+  }, [fetchData, filter, page]);
 
   // 筛选条件改变时回到第一页
   useEffect(() => {
@@ -753,7 +719,7 @@ export default function UsageView({
   };
 
   const handleClear = async () => {
-    const ok = await ask("清空后将删除所有本地网关记录并重置会话日志游标（下次同步会重新扫描现有会话文件），模型单价设置会保留。", {
+    const ok = await ask("将删除所有用量记录，保留模型单价和原始会话文件。此后只记录新的网关调用。", {
       title: "清空用量记录？",
       kind: "warning",
       okLabel: "确认清空",
@@ -807,16 +773,11 @@ export default function UsageView({
             <button
               type="button"
               className="btn btn-sm"
-              disabled={syncing}
-              onClick={() => void runSync(false)}
-              title="增量扫描 ~/.claude 与各环境会话日志并刷新"
+              onClick={() => void fetchData(filter, page)}
+              title="只刷新网关用量，不读取本地会话文件"
             >
-              <RefreshIcon className={`ui-icon-sm ${syncing ? "spin" : ""}`} />
-              <span className="usage-sync-lbl">
-                <span className="usage-sync-sizer" aria-hidden="true">同步日志</span>
-                <span className="usage-sync-sizer" aria-hidden="true">同步中…</span>
-                <span className="usage-sync-text">{syncing ? "同步中…" : "同步日志"}</span>
-              </span>
+              <RefreshIcon className="ui-icon-sm" />
+              <span>刷新记录</span>
             </button>
             <button type="button" className="btn btn-sm" onClick={() => setPriceModalOpen(true)}>
               <TagIcon className="ui-icon-sm" />

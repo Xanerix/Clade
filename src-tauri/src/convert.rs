@@ -4116,6 +4116,31 @@ fn map_gemini_tool_choice(tc: &Value) -> Option<Value> {
     Some(json!({"functionCallingConfig": cfg}))
 }
 
+/// 同轮各帧可能只报告部分累计计数，先合并原始字段，再扣除缓存、计入思考。
+fn merge_gemini_usage(slot: &mut Option<Value>, incoming: &Value) {
+    let usage = slot.get_or_insert_with(|| json!({}));
+    // 尾帧只更新总数时，不能让早期候选计数挡住 total - prompt 的回退计算。
+    if incoming.get("candidatesTokenCount").and_then(Value::as_u64).is_none()
+        && let Some(total) = incoming.get("totalTokenCount").and_then(Value::as_u64)
+        && total > usage["totalTokenCount"].as_u64().unwrap_or(0)
+    {
+        usage.as_object_mut().unwrap().remove("candidatesTokenCount");
+    }
+    for key in [
+        "promptTokenCount",
+        "cachedContentTokenCount",
+        "candidatesTokenCount",
+        "thoughtsTokenCount",
+        "totalTokenCount",
+    ] {
+        if let Some(n) = incoming.get(key).and_then(Value::as_u64)
+            && (n > 0 || usage.get(key).is_none())
+        {
+            usage[key] = json!(n);
+        }
+    }
+}
+
 fn map_gemini_usage(usage: Option<&Value>) -> Value {
     let prompt = usage.and_then(|u| u.get("promptTokenCount")).and_then(Value::as_u64).unwrap_or(0);
     let thoughts = usage.and_then(|u| u.get("thoughtsTokenCount")).and_then(Value::as_u64).unwrap_or(0);
@@ -4131,6 +4156,7 @@ fn map_gemini_usage(usage: Option<&Value>) -> Value {
                 .unwrap_or(0)
                 .saturating_sub(prompt)
         });
+    let output = output.max(thoughts);
     let cached = usage.and_then(|u| u.get("cachedContentTokenCount")).and_then(Value::as_u64).unwrap_or(0);
     // Gemini 的 promptTokenCount 包含 cachedContentTokenCount，Anthropic 的 input_tokens 仅计未命中缓存部分。
     json!({
@@ -4528,6 +4554,9 @@ pub fn anthropic_to_gemini_mapped(
     if let Some(v) = body.get("top_p").filter(|v| !v.is_null()) {
         gen_cfg.insert("topP".into(), v.clone());
     }
+    if let Some(k) = body.get("top_k").and_then(Value::as_u64).filter(|&k| k > 0) {
+        gen_cfg.insert("topK".into(), json!(k));
+    }
     if let Some(v) = body.get("stop_sequences").filter(|v| !v.is_null()) {
         gen_cfg.insert("stopSequences".into(), v.clone());
     }
@@ -4826,7 +4855,7 @@ pub fn collect_gemini_sse_to_anthropic_mapped(
             model = s.to_string();
         }
         if let Some(u) = chunk.get("usageMetadata").filter(|u| u.as_object().is_some_and(|o| !o.is_empty())) {
-            latest_usage = Some(u.clone());
+            merge_gemini_usage(&mut latest_usage, u);
         }
         if let Some(reason) = chunk.pointer("/promptFeedback/blockReason").and_then(Value::as_str) {
             blocked_reason = Some(reason.to_string());
@@ -4992,6 +5021,7 @@ pub struct GeminiSseConverter {
     emitted_web_search_count: u64,
     /// 多轮内部搜索续接时，前序隐藏轮次累计的 `output_tokens`。
     prior_output_tokens: u64,
+    /// 当前轮原始 Gemini usageMetadata，跨帧合并，内部搜索续接时重置。
     latest_usage: Option<Value>,
     finish_reason: Option<String>,
     blocked_text: Option<String>,
@@ -5112,10 +5142,9 @@ impl GeminiSseConverter {
         // 导致下一轮回传签名与内容块错配触发 400 Invalid thought signature。
         self.pending_thought_sig = None;
         self.close_active_block(&mut out);
-        if let Some(u) = self.latest_usage.as_mut() {
-            let round_out = u.get("output_tokens").and_then(Value::as_u64).unwrap_or(0);
+        if let Some(u) = self.latest_usage.take() {
+            let round_out = map_gemini_usage(Some(&u))["output_tokens"].as_u64().unwrap_or(0);
             self.prior_output_tokens = self.prior_output_tokens.saturating_add(round_out);
-            u["output_tokens"] = json!(0);
         }
         self.tool_calls.clear();
         self.finish_reason = None;
@@ -5320,7 +5349,7 @@ impl GeminiSseConverter {
             self.model = m.to_string();
         }
         if let Some(u) = chunk.get("usageMetadata").filter(|u| u.as_object().is_some_and(|o| !o.is_empty())) {
-            merge_anthropic_usage(&mut self.latest_usage, map_gemini_usage(Some(u)));
+            merge_gemini_usage(&mut self.latest_usage, u);
         }
 
         if !self.sent_message_start {
@@ -5663,7 +5692,7 @@ impl GeminiSseConverter {
             !self.tool_calls.is_empty(),
             self.blocked_text.is_some(),
         );
-        let mut usage = self.latest_usage.clone().unwrap_or_else(|| map_gemini_usage(None));
+        let mut usage = map_gemini_usage(self.latest_usage.as_ref());
         if self.prior_output_tokens > 0 {
             let cur = usage.get("output_tokens").and_then(Value::as_u64).unwrap_or(0);
             usage["output_tokens"] = json!(self.prior_output_tokens.saturating_add(cur));
@@ -6407,6 +6436,7 @@ mod tests {
                 }
             ],
             "tool_choice": {"type": "tool", "name": "simple"},
+            "top_k": 32,
             "max_tokens": 512,
             "temperature": 0.3,
             "stop_sequences": ["END"]
@@ -6415,6 +6445,7 @@ mod tests {
         let out = anthropic_to_gemini(&req).unwrap();
         assert_eq!(out["systemInstruction"], json!({"parts": [{"text": "你是助手"}]}));
         assert_eq!(out["generationConfig"]["maxOutputTokens"], 512);
+        assert_eq!(out["generationConfig"]["topK"], 32);
         assert_eq!(out["generationConfig"]["stopSequences"], json!(["END"]));
         assert_eq!(out["toolConfig"], json!({"functionCallingConfig": {"mode": "ANY", "allowedFunctionNames": ["simple"]}}));
 
@@ -6566,6 +6597,28 @@ mod tests {
         assert_eq!(events[4].1["content_block"], json!({"type": "text", "text": ""}));
         assert_eq!(events[11].1["delta"]["stop_reason"], "tool_use");
         assert_eq!(events[11].1["usage"], json!({"input_tokens": 20, "output_tokens": 9, "cache_read_input_tokens": 5}));
+    }
+
+    #[test]
+    fn gemini_split_usage_matches_stream_and_collected_response() {
+        let sse = concat!(
+            "data: {\"usageMetadata\":{\"promptTokenCount\":100},\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"hi\"}]}}]}\n\n",
+            "data: {\"usageMetadata\":{\"cachedContentTokenCount\":80,\"thoughtsTokenCount\":3}}\n\n",
+            "data: {\"usageMetadata\":{\"candidatesTokenCount\":7},\"candidates\":[{\"finishReason\":\"STOP\"}]}\n\n"
+        );
+        let expected = json!({"input_tokens":20,"cache_read_input_tokens":80,"output_tokens":10});
+        let mut conv = GeminiSseConverter::new();
+        let mut raw = conv.push_bytes(sse.as_bytes()).concat();
+        raw.push_str(&conv.finish().concat());
+        let events = parse_sse(&raw);
+        let delta = events.iter().find(|(name, _)| name == "message_delta").unwrap();
+        assert_eq!(delta.1["usage"], expected);
+        assert_eq!(collect_gemini_sse_to_anthropic(sse.as_bytes()).unwrap()["usage"], expected);
+
+        let mut usage = None;
+        merge_gemini_usage(&mut usage, &json!({"promptTokenCount":100,"candidatesTokenCount":2}));
+        merge_gemini_usage(&mut usage, &json!({"totalTokenCount":110}));
+        assert_eq!(map_gemini_usage(usage.as_ref())["output_tokens"], 10);
     }
 
     #[test]

@@ -499,14 +499,6 @@ fn import_claude() -> Res<Vec<String>> {
 // ---------- 用量记录与统计 ----------
 
 #[tauri::command]
-async fn sync_usage_sessions() -> Res<usage_store::SyncSummary> {
-    tauri::async_runtime::spawn_blocking(usage_store::sync_all_sessions)
-        .await
-        .map_err(|e| e.to_string())?
-        .map_err(err)
-}
-
-#[tauri::command]
 async fn get_usage_dashboard(filter: usage_store::UsageFilter) -> Res<usage_store::UsageDashboard> {
     tauri::async_runtime::spawn_blocking(move || {
         let conn = usage_store::open_db()?;
@@ -677,7 +669,6 @@ pub fn run() {
             open_url,
             add_to_path,
             import_claude,
-            sync_usage_sessions,
             get_usage_dashboard,
             get_usage_logs,
             list_model_prices,

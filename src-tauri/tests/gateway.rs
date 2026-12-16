@@ -490,7 +490,13 @@ fn forward() {
         .bearer_auth("tok-9f3a")
         .header("anthropic-beta", "claude-code-20250219,context-1m-2025-08-07,effort-2025-11-24")
         .header("anthropic-version", "2023-06-01")
-        .json(&json!({ "model": "cl-claude-a--big", "stream": true }))
+        .header("x-claude-code-session-id", "claude-a")
+        .header("x-claude-code-agent-id", "worker")
+        .header("x-claude-code-parent-agent-id", "parent")
+        .json(&json!({
+            "model": "cl-claude-a--big", "stream": true,
+            "cache_control": {"type":"ephemeral"}, "metadata":{"user_id":"test-user"}
+        }))
         .send()
         .unwrap();
     assert_eq!(r.status(), 200);
@@ -499,6 +505,11 @@ fn forward() {
         let s = seen.lock().unwrap();
         let (_, h, body) = s.last().unwrap();
         assert_eq!(body["model"], "big");
+        assert_eq!(h["x-claude-code-session-id"], "claude-a");
+        assert_eq!(h["x-claude-code-agent-id"], "worker");
+        assert_eq!(h["x-claude-code-parent-agent-id"], "parent");
+        assert_eq!(body["cache_control"]["type"], "ephemeral");
+        assert_eq!(body["metadata"]["user_id"], "test-user");
         assert_eq!(body["stream"], true);
         assert_eq!(h["authorization"], "Bearer key-a");
         assert!(h.get("x-api-key").is_none());
@@ -760,6 +771,7 @@ fn openai_responses_forward() {
         .post(format!("{base}/v1/messages"))
         .bearer_auth("tok-resp")
         .header("anthropic-version", "2023-06-01")
+        .header("x-claude-code-session-id", "claude-a")
         .json(&json!({
             "model": "cl-claude-resp1--gpt-5.4",
             "system": "be concise",
@@ -778,6 +790,9 @@ fn openai_responses_forward() {
         let (path, h, body) = s.last().unwrap();
         assert_eq!(path, "/openai-resp/v1/responses");
         assert_eq!(h["authorization"], "Bearer sk-resp-secret");
+        for key in ["x-claude-code-session-id", "session-id", "thread-id"] {
+            assert!(!h.contains_key(key));
+        }
         assert!(h.get("anthropic-version").is_none());
         assert_eq!(body["instructions"], "be concise");
         assert_eq!(body["max_output_tokens"], 100);
@@ -917,9 +932,14 @@ fn gemini_native_forward() {
         .post(format!("{base}/v1/messages"))
         .bearer_auth("tok-gem")
         .header("anthropic-version", "2023-06-01")
+        .header("x-claude-code-session-id", "claude-a")
+        .header("x-claude-code-agent-id", "worker")
+        .header("x-claude-code-parent-agent-id", "parent")
         .json(&json!({
             "model": "cl-claude-gem1--gemini-2.5-pro",
-            "system": "be brief",
+            "system": [{"type":"text", "text":"be brief", "cache_control":{"type":"ephemeral"}}],
+            "metadata": {"user_id":"test-user"},
+            "top_k": 32,
             "messages": [{"role": "user", "content": "hi"}],
             "max_tokens": 128
         }))
@@ -935,6 +955,10 @@ fn gemini_native_forward() {
         let (path, h, body) = s.last().unwrap();
         assert_eq!(path, "/gemini/v1beta/models/gemini-2.5-pro:generateContent");
         assert_eq!(h["x-goog-api-key"], "AIza-secret");
+        assert!(!h.keys().any(|k| k.as_str().starts_with("x-claude-")));
+        assert!(!h.contains_key("session-id") && !h.contains_key("thread-id"));
+        assert!(body.get("sessionId").is_none() && body.get("metadata").is_none());
+        assert_eq!(body["generationConfig"]["topK"], 32);
         assert!(h.get("authorization").is_none());
         assert!(h.get("anthropic-version").is_none());
         assert_eq!(body["systemInstruction"], json!({"parts": [{"text": "be brief"}]}));
@@ -1128,6 +1152,7 @@ fn openai_oauth_card_forwards_codex_responses() {
     let r = http
         .post(format!("{base}/v1/messages"))
         .bearer_auth("tok-oauth")
+        .header("x-claude-code-session-id", "claude-a")
         .header("x-codex-routing-hint", "model=other;tier=priority")
         .json(&json!({
             "model": "cl-claude-chatgpt--gpt-5.4",
@@ -1151,6 +1176,7 @@ fn openai_oauth_card_forwards_codex_responses() {
     let r = http
         .post(format!("{base}/v1/messages"))
         .bearer_auth("tok-oauth")
+        .header("x-claude-code-session-id", "claude-a")
         .json(&json!({
             "model": "cl-claude-chatgpt--gpt-5.4",
             "max_tokens": 64,
@@ -1165,9 +1191,18 @@ fn openai_oauth_card_forwards_codex_responses() {
     assert_eq!(body["role"], "assistant");
 
     for stream in [true, false] {
-        let r = http.post(format!("{base}/v1/messages"))
+        let request = http.post(format!("{base}/v1/messages"))
             .bearer_auth("tok-oauth")
-            .header("x-codex-routing-hint", "model=other")
+            .header("x-codex-routing-hint", "model=other");
+        let request = if stream {
+            request.header("x-claude-code-session-id", "claude-b")
+                .header("x-claude-code-agent-id", "worker")
+                .header("session-id", "explicit-session")
+                .header("thread-id", "explicit-thread")
+        } else {
+            request
+        };
+        let r = request
             .json(&json!({
                 "model": "cl-claude-chatgpt--gpt-6-luna[1m]",
                 "stream": stream, "max_tokens": 64,
@@ -1182,7 +1217,18 @@ fn openai_oauth_card_forwards_codex_responses() {
     for (i, (path, headers, req_body)) in calls.iter().enumerate() {
         assert_eq!(path, "/openai-resp/v1/responses");
         assert_eq!(headers.get("authorization").unwrap(), "Bearer oa-access-secret");
+        assert!(!headers.contains_key("x-claude-code-session-id"));
+        assert!(req_body.get("prompt_cache_key").is_none());
+        if i == 2 {
+            assert_eq!(headers["session-id"], "explicit-session");
+            assert_eq!(headers["thread-id"], "explicit-thread");
+        } else if i == 3 {
+            assert!(!headers.contains_key("session-id"));
+            assert!(!headers.contains_key("thread-id"));
+        }
         if i < 2 {
+            assert_eq!(headers["session-id"], "claude-a");
+            assert_eq!(headers["thread-id"], "claude-a");
             assert!(req_body.get("service_tier").is_none());
             assert!(!headers.contains_key("x-codex-routing-hint"));
         } else {
@@ -1204,6 +1250,37 @@ fn openai_oauth_card_forwards_codex_responses() {
         assert_eq!(req_body["parallel_tool_calls"], true);
         assert!(req_body["include"].as_array().unwrap().iter().any(|v| v == "reasoning.encrypted_content"));
     }
+
+    drop(calls);
+
+    // 同一子 Agent 跨轮次复用线程，嵌套 Agent 用自己的 ID，跨会话隔离同名 Agent。
+    let agent_thread = |session: &str, agent: &str, parent: Option<&str>, stream: bool| {
+        let mut request = http.post(format!("{base}/v1/messages"))
+            .bearer_auth("tok-oauth")
+            .header("x-claude-code-session-id", session)
+            .header("x-claude-code-agent-id", agent);
+        if let Some(parent) = parent {
+            request = request.header("x-claude-code-parent-agent-id", parent);
+        }
+        let r = request.json(&json!({
+            "model": "cl-claude-chatgpt--gpt-5.4", "stream": stream, "max_tokens": 64,
+            "messages": [{"role": "user", "content": "hi"}]
+        })).send().unwrap();
+        assert_eq!(r.status(), 200);
+        assert!(!r.bytes().unwrap().is_empty());
+        let calls = seen.lock().unwrap();
+        let (_, headers, _) = calls.last().unwrap();
+        assert_eq!(headers["session-id"], session);
+        assert!(!headers.keys().any(|k| k.as_str().starts_with("x-claude-")));
+        let thread = uuid::Uuid::parse_str(headers["thread-id"].to_str().unwrap()).unwrap();
+        assert_eq!(thread.get_version_num(), 5);
+        thread
+    };
+    let worker = agent_thread("claude-a", "worker", None, true);
+    assert_eq!(worker, agent_thread("claude-a", "worker", None, false));
+    assert_ne!(worker, agent_thread("claude-a", "sibling", None, true));
+    assert_ne!(worker, agent_thread("claude-a", "child", Some("worker"), false));
+    assert_ne!(worker, agent_thread("claude-b", "worker", None, false));
 
     let text = std::fs::read_to_string(&log).unwrap();
     assert!(text.contains("proto=openai_oauth"), "{text}");

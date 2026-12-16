@@ -753,13 +753,21 @@ impl AnthropicSseUsageTap {
     }
 
     fn merge_usage(&mut self, u: &Value) {
-        if let Some(n) = u.get("input_tokens").and_then(Value::as_u64) {
+        let input = u.get("input_tokens").and_then(Value::as_u64);
+        let cached = u.get("cache_read_input_tokens").and_then(Value::as_u64);
+        // Gemini 可能先报总输入，尾帧才补齐缓存明细。此时分别取最大值会重复计入缓存。
+        if let (Some(n), Some(c)) = (input, cached)
+            && c > self.cache_read_tokens
+            && n.saturating_add(c) >= self.input_tokens.saturating_add(self.cache_read_tokens)
+        {
+            self.input_tokens = n;
+        } else if let Some(n) = input {
             self.input_tokens = self.input_tokens.max(n);
         }
         if let Some(n) = u.get("output_tokens").and_then(Value::as_u64) {
             self.output_tokens = self.output_tokens.max(n);
         }
-        if let Some(n) = u.get("cache_read_input_tokens").and_then(Value::as_u64) {
+        if let Some(n) = cached {
             self.cache_read_tokens = self.cache_read_tokens.max(n);
         }
         let cc = extract_cache_creation_total(u);
@@ -2359,6 +2367,15 @@ mod tests {
         assert_eq!(tap.cache_read_tokens, 300);
         assert!(tap.saw_content);
         assert!(tap.error_message.is_none());
+    }
+
+    #[test]
+    fn sse_tap_reconciles_late_cache_breakdown() {
+        let mut tap = AnthropicSseUsageTap::default();
+        tap.merge_usage(&serde_json::json!({"input_tokens":100,"cache_read_input_tokens":0}));
+        tap.merge_usage(&serde_json::json!({"input_tokens":20,"cache_read_input_tokens":80}));
+        tap.merge_usage(&serde_json::json!({"input_tokens":0,"cache_read_input_tokens":0}));
+        assert_eq!((tap.input_tokens, tap.cache_read_tokens), (20, 80));
     }
 
     #[test]

@@ -2336,6 +2336,34 @@ async fn forward_gemini_native(
     }
 }
 
+/// Codex 同一会话共享缓存亲和性，每个子 Agent 拥有独立线程。显式目标头优先。
+fn fill_codex_session_headers(incoming: &HeaderMap, conn_drops: &[String], headers: &mut HeaderMap) {
+    let claude_id = |name: &'static str| {
+        if should_skip_req_header(name, conn_drops) {
+            return None;
+        }
+        incoming.get(name).filter(|id| id.to_str().is_ok_and(|s| !s.trim().is_empty()))
+    };
+    let Some(session) = claude_id("x-claude-code-session-id") else {
+        return;
+    };
+    if !should_skip_req_header("session-id", conn_drops) && !headers.contains_key("session-id") {
+        headers.insert("session-id", session.clone());
+    }
+    if should_skip_req_header("thread-id", conn_drops) || headers.contains_key("thread-id") {
+        return;
+    }
+    let thread = if let Some(agent) = claude_id("x-claude-code-agent-id") {
+        // 两层命名空间也适用于非 UUID 的会话 ID，无需维护映射表。
+        let namespace = uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_URL, session.as_bytes());
+        let id = uuid::Uuid::new_v5(&namespace, agent.as_bytes());
+        HeaderValue::from_str(&id.to_string()).expect("UUID is a valid header value")
+    } else {
+        session.clone()
+    };
+    headers.insert("thread-id", thread);
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn forward_openai_oauth(
     gw: &Gateway,
@@ -2424,6 +2452,7 @@ async fn forward_openai_oauth(
         }
         headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
         set_sse_headers(&mut headers);
+        fill_codex_session_headers(&parts.headers, &conn_drops, &mut headers);
         headers.insert(header::USER_AGENT, HeaderValue::from_static(openai_oauth::USER_AGENT));
         headers.insert(header::HeaderName::from_static("originator"), HeaderValue::from_static(openai_oauth::ORIGINATOR));
         headers.insert(header::HeaderName::from_static("version"), HeaderValue::from_static(openai_oauth::CLIENT_VERSION));
@@ -4342,6 +4371,31 @@ fn prepare_antigravity_inner_request(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn codex_session_headers_respect_missing_and_connection_scoped_ids() {
+        let mut incoming = HeaderMap::new();
+        incoming.insert("x-claude-code-agent-id", HeaderValue::from_static("worker"));
+        let mut headers = HeaderMap::new();
+        fill_codex_session_headers(&incoming, &[], &mut headers);
+        assert!(headers.is_empty());
+
+        incoming.insert("x-claude-code-session-id", HeaderValue::from_static("session"));
+        incoming.insert(header::CONNECTION, HeaderValue::from_static("X-Claude-Code-Session-Id"));
+        fill_codex_session_headers(&incoming, &collect_connection_drop_headers(&incoming), &mut headers);
+        assert!(headers.is_empty());
+
+        incoming.insert(header::CONNECTION, HeaderValue::from_static("X-Claude-Code-Agent-Id"));
+        fill_codex_session_headers(&incoming, &collect_connection_drop_headers(&incoming), &mut headers);
+        assert_eq!(headers["session-id"], "session");
+        assert_eq!(headers["thread-id"], "session");
+
+        headers.clear();
+        incoming.insert(header::CONNECTION, HeaderValue::from_static("Thread-Id"));
+        fill_codex_session_headers(&incoming, &collect_connection_drop_headers(&incoming), &mut headers);
+        assert_eq!(headers["session-id"], "session");
+        assert!(!headers.contains_key("thread-id"));
+    }
 
     #[test]
     fn gemini_url_supports_vertex_publisher_base_url() {
