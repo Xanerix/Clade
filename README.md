@@ -39,7 +39,9 @@ Windows 专用的 [Claude Code](https://docs.anthropic.com/en/docs/claude-code) 
 ## 运行环境要求
 
 - **操作系统**：Windows 10 / 11
-- **Claude Code CLI**：已安装 `claude` 并可在 `PATH` 中调用（未安装时会在界面引导通过官方脚本或 `winget` 一键安装）
+- **Claude Code CLI**：建议使用 **`2.1.330` 至 `2.1.348`**，可运行 `claude --version` 查看当前版本。需能在 `PATH` 中调用 `claude`（未安装时界面会引导通过官方脚本或 `winget` 一键安装）。
+  - 已在 Windows 上使用本地模拟上游对照测试 `2.1.330` 和 `2.1.348`，覆盖第三方直连、聚合网关、模型选择、工具调用、auto 模式分类器和会话恢复。中间版本未逐一测试。
+  - 使用聚合网关时建议跳过 `2.1.347`，直接选用 `2.1.348`。该版本[修复了部分网关请求失败和重复重试问题](https://github.com/anthropics/claude-code/blob/main/CHANGELOG.md#21348)。
 - **PowerShell 7 (`pwsh`)**：GUI 启动会话仅支持 PowerShell 7（未安装时会在界面引导通过 `winget` 安装或前往下载）
 
 ## 安装与命令行用法
@@ -79,6 +81,6 @@ clade <profile> [claude 参数...]  # 在当前工作目录启动指定环境
 
 ## 注意事项与免责声明
 
-- 本项目部分能力依赖 Claude Code 的**未公开内部环境变量或本地缓存结构**（例如 `CLAUDE_SECURESTORAGE_CONFIG_DIR`、`CLAUDE_CODE_REMOTE_MEMORY_DIR`、`.claude.json` 中的 `cachedUsageUtilization`、`sessions/` 跨会话池等），均在实测版本上验证通过，但随 Claude Code 升级可能发生变更或失效。
+- 本项目部分能力依赖 Claude Code 的**未公开内部环境变量或本地缓存结构**（例如 `CLAUDE_SECURESTORAGE_CONFIG_DIR`、`CLAUDE_CODE_REMOTE_MEMORY_DIR`、`.claude.json` 中的 `cachedUsageUtilization`、`sessions/` 跨会话池等），随 Claude Code 升级可能发生变更或失效。上述兼容性测试未覆盖真实账号登录、额度查询和跨环境共享会话池。
 - OpenAI 登录卡与 Antigravity 登录卡通过对应客户端的公开 OAuth 流程与接口工作，请遵守各服务商的使用条款，自行承担使用风险。
 - 安装包未做代码签名，Windows SmartScreen 首次运行可能弹窗提醒；也可参考 [DEVELOPMENT.md](DEVELOPMENT.md) 从源码自行构建。
