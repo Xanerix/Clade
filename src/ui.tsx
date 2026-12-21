@@ -574,10 +574,12 @@ export function UsagePanel({
   const [usage, setUsage] = useState<Usage | "loading" | null>(initialUsage ?? null);
   const [error, setError] = useState("");
   const isOpenAi = kind === "openai_oauth";
+  const isOpenAiSiwc = kind === "openai_siwc";
   const isAntigravity = kind === "antigravity";
   const isAiStudio = kind === "ai_studio";
 
   async function refresh() {
+    if (isOpenAiSiwc) return;
     setUsage("loading");
     setError("");
     try {
@@ -591,12 +593,16 @@ export function UsagePanel({
   }
 
   useEffect(() => {
+    if (isOpenAiSiwc) {
+      setUsage({ windows: [], fetchedAtMs: 0, credentialExpiresAt: "" });
+      return;
+    }
     if (initialUsage && refreshSignal === 0) {
       setUsage(initialUsage);
       return;
     }
     refresh();
-  }, [card, refreshSignal]);
+  }, [card, refreshSignal, isOpenAiSiwc]);
 
   const expires = usage && usage !== "loading" && usage.credentialExpiresAt ? new Date(usage.credentialExpiresAt) : null;
   const daysLeft = expires ? (expires.getTime() - Date.now()) / 86400000 : Infinity;
@@ -611,11 +617,13 @@ export function UsagePanel({
         <span className="set-sub">
           {isOpenAi
             ? "ChatGPT 没有返回额度信息（可能不是 Plus/Pro 订阅账号）"
-            : isAntigravity
-              ? "Antigravity 没有返回额度信息"
-              : isAiStudio
-                ? "AI Studio 没有额度查询接口；用尽时上游会返回 429"
-                : "claude 没有返回额度（可能没登录，或者不是订阅账号）"}
+            : isOpenAiSiwc
+              ? "官方 Sign in with ChatGPT 不提供本地额度查询接口，可在 ChatGPT 设置中查看和管理应用限额"
+              : isAntigravity
+                ? "Antigravity 没有返回额度信息"
+                : isAiStudio
+                  ? "AI Studio 没有额度查询接口；用尽时上游会返回 429"
+                  : "claude 没有返回额度（可能没登录，或者不是订阅账号）"}
         </span>
       ) : null}
 
@@ -634,15 +642,27 @@ export function UsagePanel({
             {usage && usage !== "loading" && usage.fetchedAtMs > 0 && `数据时间 ${fmtTime(new Date(usage.fetchedAtMs))} · `}
             {isOpenAi
               ? "ChatGPT 订阅接口，不花额度"
-              : isAntigravity
-                ? "Antigravity 接口，不花额度"
-                : isAiStudio
-                  ? "AI Studio 网页账户按模型每日限额"
-                  : "claude -p /usage，不花 token"}
+              : isOpenAiSiwc
+                ? "官方 SIWC · 使用 ChatGPT 套餐额度"
+                : isAntigravity
+                  ? "Antigravity 接口，不花额度"
+                  : isAiStudio
+                    ? "AI Studio 网页账户按模型每日限额"
+                    : "claude -p /usage，不花 token"}
           </span>
-          <button type="button" className="btn btn-ghost btn-sm" disabled={usage === "loading"} onClick={refresh}>
-            {usage === "loading" ? "查询中…" : "刷新"}
-          </button>
+          {isOpenAiSiwc ? (
+            <button
+              type="button"
+              className="btn btn-ghost btn-sm"
+              onClick={() => void invoke("open_url", { url: "https://chatgpt.com/settings/usage" })}
+            >
+              管理用量
+            </button>
+          ) : (
+            <button type="button" className="btn btn-ghost btn-sm" disabled={usage === "loading"} onClick={refresh}>
+              {usage === "loading" ? "查询中…" : "刷新"}
+            </button>
+          )}
         </div>
       )}
     </div>

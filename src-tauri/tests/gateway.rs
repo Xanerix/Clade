@@ -11,6 +11,7 @@ use clade_lib::antigravity::AntigravityCreds;
 use clade_lib::core::{ApiFormat, Auth, Card, CardKind, CardModel};
 use clade_lib::gateway::{self, Config, Proxy, Route, RouteAuth};
 use clade_lib::openai_oauth::{CLIENT_VERSION, OpenAiOAuthCreds};
+use clade_lib::openai_siwc::{OpenAiSiwcCreds, PLAN_USAGE_SCOPE};
 use serde_json::{json, Value};
 use std::sync::{Arc, Mutex};
 
@@ -4522,6 +4523,167 @@ mod buffered {
         let _ = std::fs::remove_file(db_path.with_extension("db-wal"));
         let _ = std::fs::remove_file(db_path.with_extension("db-shm"));
     }
+}
+
+#[test]
+fn openai_siwc_card_forwards_public_responses_without_codex_headers() {
+    let seen: Seen = Default::default();
+    let up = fake_upstream(seen.clone());
+    let log = std::env::temp_dir().join(format!("clade-gateway-siwc-{}.log", std::process::id()));
+    let scard = Card {
+        id: "siwc".into(),
+        name: "ChatGPT SIWC".into(),
+        kind: CardKind::OpenAiSiwc,
+        protocol: ApiFormat::OpenAiResponses,
+        base_url: format!("http://127.0.0.1:{up}/openai-resp/v1/responses"),
+        auth: Auth::Bearer,
+        model_list: vec![CardModel { id: "gpt-6.2-sol".into(), ..Default::default() }],
+        ..Default::default()
+    };
+    let creds = OpenAiSiwcCreds {
+        client_id: "oaiapp_test".into(),
+        ext_agent_host_id: "urn:uuid:11111111-2222-4333-8444-555555555555".into(),
+        subject: "user_42".into(),
+        email: "siwc@example.com".into(),
+        id_token: "id-tok".into(),
+        access_token: "siwc-access-secret".into(),
+        refresh_token: "siwc-refresh-secret".into(),
+        scopes: vec!["openid".into(), PLAN_USAGE_SCOPE.into()],
+        expires_at_ms: chrono::Utc::now().timestamp_millis() + 3_600_000,
+        earliest_refresh_at_ms: 0,
+        updated_at_ms: chrono::Utc::now().timestamp_millis(),
+    };
+    let no_plan_card = Card {
+        id: "siwc-noplan".into(),
+        name: "SIWC No Plan".into(),
+        kind: CardKind::OpenAiSiwc,
+        protocol: ApiFormat::OpenAiResponses,
+        base_url: format!("http://127.0.0.1:{up}/openai-resp/v1/responses"),
+        auth: Auth::Bearer,
+        model_list: vec![CardModel { id: "gpt-6.2-sol".into(), ..Default::default() }],
+        ..Default::default()
+    };
+    let no_plan_creds = OpenAiSiwcCreds {
+        scopes: vec!["openid".into(), "email".into()],
+        ..creds.clone()
+    };
+
+    let port = gateway::start(Config {
+        routes: vec![
+            Route {
+                card: scard,
+                auth: RouteAuth::OpenAiSiwc(Arc::new(tokio::sync::Mutex::new(creds))),
+                protocol: ApiFormat::OpenAiResponses,
+            },
+            Route {
+                card: no_plan_card,
+                auth: RouteAuth::OpenAiSiwc(Arc::new(tokio::sync::Mutex::new(no_plan_creds))),
+                protocol: ApiFormat::OpenAiResponses,
+            },
+        ],
+        token: "tok-siwc".into(),
+        log: Some(log.clone()),
+        proxy: Proxy::Env,
+        classifier_prompt: None,
+        web_search_model: None,
+        web_fetch_model: None,
+        haiku_explicit: false,
+        compact_model: None,
+        usage: None,
+        agy_sidecar: false,
+    })
+    .unwrap();
+
+    let base = format!("http://127.0.0.1:{port}");
+    let http = reqwest::blocking::Client::builder().no_proxy().build().unwrap();
+
+    // 1. 流式请求：验证 Bearer 认证、无 Codex 伪装头、session-id/thread-id 缓存亲和头、store=false/stream=true、system→developer
+    let r = http
+        .post(format!("{base}/v1/messages"))
+        .bearer_auth("tok-siwc")
+        .header("x-claude-code-session-id", "siwc-sess-1")
+        .json(&json!({
+            "model": "cl-claude-siwc--gpt-6.2-sol",
+            "system": "Be concise.",
+            "max_tokens": 128,
+            "temperature": 0.4,
+            "top_p": 0.9,
+            "stream": true,
+            "messages": [
+                {"role": "system", "content": "context"},
+                {"role": "user", "content": "hello"}
+            ]
+        }))
+        .send()
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let sse = r.text().unwrap();
+    assert!(sse.contains("event: message_start"), "{sse}");
+    assert!(sse.contains("event: message_stop"), "{sse}");
+
+    let (path, headers, body) = seen.lock().unwrap().last().unwrap().clone();
+    assert_eq!(path, "/openai-resp/v1/responses");
+    assert_eq!(headers.get("authorization").and_then(|v| v.to_str().ok()), Some("Bearer siwc-access-secret"));
+    assert_eq!(headers.get("session-id").and_then(|v| v.to_str().ok()), Some("siwc-sess-1"));
+    assert_eq!(headers.get("thread-id").and_then(|v| v.to_str().ok()), Some("siwc-sess-1"));
+    assert!(!headers.contains_key("x-claude-code-session-id"));
+    assert!(headers.get("originator").is_none(), "SIWC 不应发送 Codex originator 头");
+    assert!(headers.get("chatgpt-account-id").is_none(), "SIWC 不应发送 chatgpt-account-id 头");
+    assert!(headers.get("x-codex-routing-hint").is_none(), "SIWC 不应发送 x-codex-routing-hint 头");
+    assert_eq!(body["store"], false);
+    assert_eq!(body["stream"], true);
+    assert_eq!(body["instructions"], "Be concise.");
+    assert!(body.get("max_output_tokens").is_none());
+    assert!(body.get("temperature").is_none());
+    assert!(body.get("top_p").is_none());
+    assert_eq!(body["input"][0]["role"], "developer");
+
+    // 2. 非流式请求：上游仍收到 stream=true，网关聚合为 Anthropic JSON
+    let r = http
+        .post(format!("{base}/v1/messages"))
+        .bearer_auth("tok-siwc")
+        .json(&json!({
+            "model": "cl-claude-siwc--gpt-6.2-sol",
+            "stream": false,
+            "messages": [{"role": "user", "content": "hello"}]
+        }))
+        .send()
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let j: Value = r.json().unwrap();
+    assert_eq!(j["type"], "message");
+    assert_eq!(j["role"], "assistant");
+
+    // 3. 缺少 chatgpt.tokens.use.direct 权限时直接返回 401，不向上游发请求
+    let before = seen.lock().unwrap().len();
+    let r = http
+        .post(format!("{base}/v1/messages"))
+        .bearer_auth("tok-siwc")
+        .json(&json!({
+            "model": "cl-claude-siwc-noplan--gpt-6.2-sol",
+            "stream": true,
+            "messages": [{"role": "user", "content": "blocked"}]
+        }))
+        .send()
+        .unwrap();
+    assert_eq!(r.status(), 401);
+    let err_j: Value = r.json().unwrap();
+    assert!(err_j["error"]["message"].as_str().unwrap_or_default().contains(PLAN_USAGE_SCOPE));
+    assert_eq!(seen.lock().unwrap().len(), before);
+
+    // 4. 非 /v1/messages 路径返回 404
+    let r = http
+        .post(format!("{base}/v1/messages/count_tokens"))
+        .bearer_auth("tok-siwc")
+        .json(&json!({
+            "model": "cl-claude-siwc--gpt-6.2-sol",
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .send()
+        .unwrap();
+    assert_eq!(r.status(), 404);
+
+    let _ = std::fs::remove_file(&log);
 }
 
 

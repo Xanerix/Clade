@@ -128,6 +128,7 @@ pub fn auth_status(card_id: &str) -> Result<core::AuthStatus> {
         org_name: String::new(),
         subscription_type: if creds.tier == "Unknown" { String::new() } else { creds.tier },
         bridge_ready: Some(ready),
+        ..Default::default()
     })
 }
 

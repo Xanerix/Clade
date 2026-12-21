@@ -31,6 +31,7 @@ const PROTO_LABEL: Record<string, string> = {
   openai_responses: "Responses",
   gemini_native: "Gemini",
   openai_oauth: "OpenAI 登录",
+  openai_siwc: "ChatGPT (SIWC)",
   antigravity: "Antigravity",
   ai_studio: "AI Studio",
   gateway: "网关",

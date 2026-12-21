@@ -214,7 +214,7 @@ pub fn open_browser(url: &str) -> Result<()> {
 struct CallbackState {
     expected_state: String,
     success_redirect: Option<String>,
-    result_tx: Arc<Mutex<Option<oneshot::Sender<Result<String>>>>>,
+    result_tx: Arc<Mutex<Option<oneshot::Sender<Result<HashMap<String, String>>>>>>,
 }
 
 async fn handle_browser_callback(
@@ -226,7 +226,7 @@ async fn handle_browser_callback(
         (header::CACHE_CONTROL, "no-store"),
         (header::REFERRER_POLICY, "no-referrer"),
     ];
-    let parsed = parse_callback_query(query.as_deref().unwrap_or_default(), &st.expected_state);
+    let parsed = parse_callback_params(query.as_deref().unwrap_or_default(), &st.expected_state);
     match parsed {
         Err(msg) => (
             StatusCode::BAD_REQUEST,
@@ -255,7 +255,7 @@ async fn handle_browser_callback(
                 (
                     StatusCode::OK,
                     headers,
-                    "<html><body><h3>授权成功</h3><p>可以关闭此页面，返回 clade 查看登录状态。</p></body></html>".to_string(),
+                    "<html><body><h3>授权成功</h3><p>可以关闭此页面，返回 clade 查看登录状态。</p><script>try{history.replaceState(null,\"\",\"/auth/complete\");}catch(e){}</script></body></html>".to_string(),
                 )
                     .into_response()
             } else {
@@ -289,6 +289,25 @@ pub async fn wait_browser_callback(
     .await
 }
 
+/// 在已绑定的本地 TcpListener 上启动临时回调服务、打开浏览器并返回完整回调参数表（含 `code`、`client_id`、`iss` 等）。
+pub async fn wait_browser_callback_params(
+    listener: tokio::net::TcpListener,
+    callback_path: &str,
+    authorize_url: &str,
+    expected_state: String,
+    cancel: &CancelSlot,
+) -> Result<HashMap<String, String>> {
+    wait_browser_callback_params_multi(
+        vec![listener],
+        callback_path,
+        authorize_url,
+        expected_state,
+        None,
+        cancel,
+    )
+    .await
+}
+
 /// 在一个或多个本地 TcpListener（如 IPv4 + IPv6 双栈 loopback）上启动临时回调服务，
 /// 可选在授权成功后 302 重定向到指定页面。
 pub async fn wait_browser_callback_multi(
@@ -299,7 +318,27 @@ pub async fn wait_browser_callback_multi(
     success_redirect: Option<&str>,
     cancel: &CancelSlot,
 ) -> Result<String> {
-    let (result_tx, result_rx) = oneshot::channel::<Result<String>>();
+    let mut params = wait_browser_callback_params_multi(
+        listeners,
+        callback_path,
+        authorize_url,
+        expected_state,
+        success_redirect,
+        cancel,
+    )
+    .await?;
+    params.remove("code").context("登录回调缺少授权码")
+}
+
+async fn wait_browser_callback_params_multi(
+    listeners: Vec<tokio::net::TcpListener>,
+    callback_path: &str,
+    authorize_url: &str,
+    expected_state: String,
+    success_redirect: Option<&str>,
+    cancel: &CancelSlot,
+) -> Result<HashMap<String, String>> {
+    let (result_tx, result_rx) = oneshot::channel::<Result<HashMap<String, String>>>();
     let (cancel_tx, mut cancel_rx) = oneshot::channel::<()>();
     let (shutdown_tx, _) = tokio::sync::broadcast::channel::<()>(1);
 
@@ -336,7 +375,7 @@ pub async fn wait_browser_callback_multi(
         return Err(e);
     }
 
-    let code_res = tokio::select! {
+    let params_res = tokio::select! {
         res = result_rx => match res {
             Ok(inner) => inner,
             Err(_) => Err(anyhow::anyhow!("登录回调通道异常关闭")),
@@ -351,7 +390,7 @@ pub async fn wait_browser_callback_multi(
     }
     cancel.clear();
 
-    code_res
+    params_res
 }
 
 // ---------- 编解码与辅助函数 ----------
@@ -360,7 +399,7 @@ pub fn truncate(s: &str, max: usize) -> String {
     s.chars().take(max).collect()
 }
 
-pub fn parse_callback_query(query: &str, expected_state: &str) -> Result<Result<String>, String> {
+pub fn parse_callback_params(query: &str, expected_state: &str) -> Result<Result<HashMap<String, String>>, String> {
     let mut map: HashMap<String, String> = HashMap::new();
     for pair in query.split('&').filter(|s| !s.is_empty()) {
         let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
@@ -374,9 +413,23 @@ pub fn parse_callback_query(query: &str, expected_state: &str) -> Result<Result<
         return Err("state 校验失败，请重新发起登录".to_string());
     }
     match (map.get("code"), map.get("error")) {
-        (Some(code), None) if !code.is_empty() => Ok(Ok(code.clone())),
-        (None, Some(err)) => Ok(Err(anyhow::anyhow!("浏览器授权被拒绝：{err}"))),
+        (Some(code), None) if !code.is_empty() => Ok(Ok(map)),
+        (None, Some(err)) => {
+            let desc = map.get("error_description").map(String::as_str).unwrap_or_default().trim();
+            if desc.is_empty() {
+                Ok(Err(anyhow::anyhow!("浏览器授权被拒绝：{err}")))
+            } else {
+                Ok(Err(anyhow::anyhow!("浏览器授权被拒绝：{err}（{desc}）")))
+            }
+        }
         _ => Err("缺少授权码".to_string()),
+    }
+}
+
+pub fn parse_callback_query(query: &str, expected_state: &str) -> Result<Result<String>, String> {
+    match parse_callback_params(query, expected_state)? {
+        Ok(mut map) => Ok(Ok(map.remove("code").unwrap_or_default())),
+        Err(e) => Ok(Err(e)),
     }
 }
 

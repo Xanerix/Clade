@@ -812,9 +812,13 @@ pub fn openai_error_to_anthropic(status: u16, body: &[u8]) -> Value {
                     .filter(|s| !s.is_empty())
                     .map(String::from)
                     .unwrap_or_else(|| serde_json::to_string(err).unwrap_or_default());
+                let mut out = json!({ "type": err_type, "message": msg });
+                if let Some(code) = obj.get("code").filter(|c| !c.is_null()) {
+                    out["code"] = code.clone();
+                }
                 return json!({
                     "type": "error",
-                    "error": { "type": err_type, "message": msg }
+                    "error": out
                 });
             }
             if let Some(s) = err.as_str() {
@@ -824,7 +828,12 @@ pub fn openai_error_to_anthropic(status: u16, body: &[u8]) -> Value {
                 });
             }
         }
-        if let Some(msg) = v.get("message").and_then(Value::as_str) {
+        if let Some(msg) = v
+            .get("message")
+            .or_else(|| v.get("detail"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
             return json!({
                 "type": "error",
                 "error": { "type": default_type, "message": msg }
@@ -2541,6 +2550,55 @@ pub fn anthropic_to_codex_oauth_responses(body: &Value) -> Result<Value> {
         obj.entry("instructions".to_string()).or_insert_with(|| json!(""));
         obj.entry("tools".to_string()).or_insert_with(|| json!([]));
         obj.entry("parallel_tool_calls".to_string()).or_insert_with(|| json!(true));
+    }
+    Ok(req)
+}
+
+/// Anthropic Messages 请求体 → OpenAI SIWC (`https://api.openai.com/v1/responses`) 请求体。
+/// 遵循官方 Sign in with ChatGPT Preview 限制（https://developers.openai.com/siwc/token-sharing-open-source/preview-limitations）：
+/// - 强制 `store: false` 与 `stream: true`
+/// - `input` 中不允许显式 `role: "system"` 项，统一转为 `developer`
+/// - 移除所有 Preview 不支持的顶层参数（`max_output_tokens`、`temperature`、`top_p`、`truncation`、`metadata`、`user` 等）
+pub fn anthropic_to_siwc_responses(body: &Value) -> Result<Value> {
+    let mut req = anthropic_to_openai_responses_inner(body, false)?;
+    if let Some(obj) = req.as_object_mut() {
+        obj.insert("store".into(), json!(false));
+        obj.insert("stream".into(), json!(true));
+
+        if let Some(input) = obj.get_mut("input").and_then(Value::as_array_mut) {
+            for item in input {
+                if item.get("role").and_then(Value::as_str) == Some("system") {
+                    item["role"] = json!("developer");
+                }
+            }
+        }
+
+        for unsupported in [
+            "background",
+            "conversation",
+            "max_output_tokens",
+            "max_completion_tokens",
+            "max_tool_calls",
+            "metadata",
+            "moderation",
+            "multi_agent",
+            "previous_response_id",
+            "prompt",
+            "prompt_cache_retention",
+            "safety_identifier",
+            "service_tier",
+            "temperature",
+            "top_logprobs",
+            "top_p",
+            "truncation",
+            "user",
+            "frequency_penalty",
+            "presence_penalty",
+            "stream_options",
+            "stop_sequences",
+        ] {
+            obj.remove(unsupported);
+        }
     }
     Ok(req)
 }
@@ -7909,5 +7967,43 @@ mod tests {
         let mut loose_c = GeminiSseConverter::new().strict_completion(false);
         let err = parse_sse(&loose_c.upstream_error_event("读取失败".into())).pop().unwrap().1;
         assert!(err["error"].get("code").is_none());
+    }
+
+    #[test]
+    fn anthropic_to_siwc_responses_enforces_preview_limits_and_error_detail() {
+        let req = json!({
+            "model": "gpt-6.2-sol",
+            "system": "You are helpful.",
+            "max_tokens": 512,
+            "temperature": 0.7,
+            "top_p": 0.9,
+            "stream": false,
+            "messages": [
+                {"role": "system", "content": "injected reminder"},
+                {"role": "user", "content": "hello"}
+            ]
+        });
+        let out = anthropic_to_siwc_responses(&req).unwrap();
+        assert_eq!(out["model"], "gpt-6.2-sol");
+        assert_eq!(out["instructions"], "You are helpful.");
+        assert_eq!(out["store"], false);
+        assert_eq!(out["stream"], true);
+        assert!(out.get("max_output_tokens").is_none());
+        assert!(out.get("temperature").is_none());
+        assert!(out.get("top_p").is_none());
+        assert_eq!(out["input"][0]["role"], "developer");
+        assert_eq!(out["input"][1]["role"], "user");
+
+        // SIWC direct-route admission {"detail": "..."} 与结构化 error.code 转换
+        let detail_err = openai_error_to_anthropic(403, br#"{"detail":"Region not allowed"}"#);
+        assert_eq!(detail_err["error"]["type"], "permission_error");
+        assert_eq!(detail_err["error"]["message"], "Region not allowed");
+
+        let code_err = openai_error_to_anthropic(
+            429,
+            br#"{"error":{"type":"rate_limit_error","code":"subscription_sharing_usage_limit_exceeded","message":"Limit reached"}}"#,
+        );
+        assert_eq!(code_err["error"]["code"], "subscription_sharing_usage_limit_exceeded");
+        assert_eq!(code_err["error"]["message"], "Limit reached");
     }
 }

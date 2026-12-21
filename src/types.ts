@@ -37,7 +37,7 @@ export type Global = {
 
 export type Auth = "bearer" | "x-api-key";
 export type ApiFormat = "anthropic" | "openai_chat" | "openai_responses" | "gemini_native";
-export type CardKind = "api" | "official" | "openai_oauth" | "antigravity" | "ai_studio";
+export type CardKind = "api" | "official" | "openai_oauth" | "openai_siwc" | "antigravity" | "ai_studio";
 export type CardModel = { id: string; context: number; rateLimit?: RateLimit | null };
 /** AI Studio 油猴桥接在线浏览器标签页 */
 export type AiStudioBridgeClient = {
@@ -182,6 +182,8 @@ export type AuthStatus = {
   orgName: string;
   subscriptionType: string;
   bridgeReady?: boolean;
+  planUsageEnabled?: boolean;
+  savedClient?: boolean;
 };
 export type DeviceFlowStart = {
   deviceAuthId: string;
@@ -225,7 +227,8 @@ export const API_FORMAT_LABEL: Record<ApiFormat, string> = {
   gemini_native: "Gemini Native",
 };
 
-export const isLoginCardKind = (k: CardKind) => k === "official" || k === "openai_oauth" || k === "antigravity" || k === "ai_studio";
+export const isLoginCardKind = (k: CardKind) =>
+  k === "official" || k === "openai_oauth" || k === "openai_siwc" || k === "antigravity" || k === "ai_studio";
 
 export const blankCard = (): Card => ({
   id: "",

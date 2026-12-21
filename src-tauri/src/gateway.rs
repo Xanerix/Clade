@@ -13,6 +13,7 @@ use crate::core::{
 use crate::monitor::{self, GatewayRegistration, MonitorEvent, MonitorHub};
 use crate::oauth;
 use crate::openai_oauth::{self, OpenAiOAuthCreds};
+use crate::openai_siwc::{self, OpenAiSiwcCreds};
 use crate::rate_limit::{self, CombinedPermit, RouteRateLimiter};
 use crate::usage_store::{self, AnthropicSseUsageTap, RecordInput};
 use anyhow::{bail, Result};
@@ -50,6 +51,7 @@ pub struct UsageContext {
 pub enum RouteAuth {
     ApiKey(String),
     OpenAiOAuth(Arc<tokio::sync::Mutex<OpenAiOAuthCreds>>),
+    OpenAiSiwc(Arc<tokio::sync::Mutex<OpenAiSiwcCreds>>),
     Antigravity(Arc<tokio::sync::Mutex<AntigravityCreds>>),
     AiStudio(Arc<crate::aistudio::AiStudioRoute>),
 }
@@ -64,7 +66,10 @@ impl Route {
     fn api_key(&self) -> &str {
         match &self.auth {
             RouteAuth::ApiKey(k) => k,
-            RouteAuth::OpenAiOAuth(_) | RouteAuth::Antigravity(_) | RouteAuth::AiStudio(_) => "",
+            RouteAuth::OpenAiOAuth(_)
+            | RouteAuth::OpenAiSiwc(_)
+            | RouteAuth::Antigravity(_)
+            | RouteAuth::AiStudio(_) => "",
         }
     }
 }
@@ -1056,6 +1061,7 @@ async fn forward(gw: Arc<Gateway>, req: Request) -> Response {
     };
     let proto_label = match route.card.kind {
         CardKind::OpenAiOAuth => "openai_oauth",
+        CardKind::OpenAiSiwc => "openai_siwc",
         CardKind::Antigravity => "antigravity",
         CardKind::AiStudio => "ai_studio",
         _ => route.protocol.as_str(),
@@ -1211,6 +1217,8 @@ async fn dispatch(
     let route = &gw.routes[route_idx];
     if route.card.kind == CardKind::OpenAiOAuth {
         forward_openai_oauth(gw, route, parts, path, upstream_model, v, start, trace).await
+    } else if route.card.kind == CardKind::OpenAiSiwc {
+        forward_openai_siwc(gw, route, parts, path, upstream_model, v, start, trace).await
     } else if route.card.kind == CardKind::Antigravity {
         forward_antigravity(gw.clone(), route_idx, parts, path, upstream_model, v, is_classifier, is_compact, start, trace.cloned()).await
     } else if route.card.kind == CardKind::AiStudio {
@@ -2566,6 +2574,265 @@ async fn forward_openai_oauth(
         }
         let shown: String = String::from_utf8_lossy(&text).chars().take(2000).collect();
         gw.log(&format!("{tag} {} {ms}ms {shown}", status.as_u16()));
+        let err_json = convert::openai_error_to_anthropic(status.as_u16(), &text);
+        return (status, Json(err_json)).into_response();
+    }
+
+    let ct = resp.headers().get(header::CONTENT_TYPE).and_then(|h| h.to_str().ok()).unwrap_or("");
+    let is_sse = ct.contains("text/event-stream") || !ct.contains("application/json");
+
+    if is_sse && want_stream {
+        gw.log(&format!("{tag} {} {ms}ms", status.as_u16()));
+        let show_thinking = convert::show_thinking(v);
+        let body = if let (Some(t), Some(r)) = (trace, round) {
+            Body::from_stream(convert::openai_responses_sse_bufferable(
+                tap_upstream_stream(resp.bytes_stream(), Some(t.clone()), r),
+                web_search_name,
+                show_thinking,
+                route.card.buffered_responses,
+            ))
+        } else {
+            Body::from_stream(convert::openai_responses_sse_bufferable(
+                resp.bytes_stream(),
+                web_search_name,
+                show_thinking,
+                route.card.buffered_responses,
+            ))
+        };
+        return Response::builder()
+            .status(status)
+            .header(header::CONTENT_TYPE, "text/event-stream; charset=utf-8")
+            .header(header::CACHE_CONTROL, "no-cache")
+            .body(body)
+            .unwrap();
+    }
+
+    let bytes = match resp.bytes().await {
+        Ok(b) => b,
+        Err(e) => {
+            gw.log(&format!("{tag} 502 {}ms 读取上游响应失败：{e}", start.elapsed().as_millis()));
+            return api_error(StatusCode::BAD_GATEWAY, "api_error", format!("clade 网关读取 {} 响应失败：{e}", route.card.id));
+        }
+    };
+    if let (Some(t), Some(r)) = (trace, round) {
+        t.upstream_response_body(r, &bytes);
+    }
+
+    if is_sse {
+        return match convert::collect_responses_sse_to_anthropic_with_web_search(&bytes, web_search_name.as_deref()) {
+            Ok(anthropic) => {
+                gw.log(&format!("{tag} {} {ms}ms", status.as_u16()));
+                (status, Json(anthropic)).into_response()
+            }
+            Err(e) => {
+                gw.log(&format!("{tag} 502 {}ms 转换 SSE 响应失败：{e}", start.elapsed().as_millis()));
+                api_error(StatusCode::BAD_GATEWAY, "api_error", format!("clade 网关转换 {} 响应失败：{e}", route.card.id))
+            }
+        };
+    }
+
+    let up_json: Value = match serde_json::from_slice(&bytes) {
+        Ok(v) => v,
+        Err(e) => {
+            let shown: String = String::from_utf8_lossy(&bytes).chars().take(500).collect();
+            gw.log(&format!("{tag} 502 {}ms 上游响应不是 JSON：{e} {shown}", start.elapsed().as_millis()));
+            return api_error(StatusCode::BAD_GATEWAY, "api_error", format!("clade 网关：{} 返回的不是 JSON：{e}", route.card.id));
+        }
+    };
+    match convert::openai_responses_to_anthropic_with_web_search(&up_json, web_search_name.as_deref()) {
+        Ok(anthropic) => {
+            gw.log(&format!("{tag} {} {ms}ms", status.as_u16()));
+            (status, Json(anthropic)).into_response()
+        }
+        Err(e) => {
+            gw.log(&format!("{tag} 502 {}ms 转换响应失败：{e}", start.elapsed().as_millis()));
+            api_error(StatusCode::BAD_GATEWAY, "api_error", format!("clade 网关转换 {} 响应失败：{e}", route.card.id))
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn forward_openai_siwc(
+    gw: &Gateway,
+    route: &Route,
+    parts: &axum::http::request::Parts,
+    path: &str,
+    upstream_model: &str,
+    v: &Value,
+    start: Instant,
+    trace: Option<&TraceHandle>,
+) -> Response {
+    if path != "/v1/messages" {
+        gw.log(&format!("POST {path} proto=openai_siwc model={upstream_model} card={} 404 不支持", route.card.id));
+        return api_error(StatusCode::NOT_FOUND, "not_found_error", format!("ChatGPT (SIWC) 登录卡不支持 {path}"));
+    }
+
+    let RouteAuth::OpenAiSiwc(creds_lock) = &route.auth else {
+        return api_error(StatusCode::INTERNAL_SERVER_ERROR, "api_error", "clade 网关：ChatGPT (SIWC) 登录卡缺少 OAuth 凭据".into());
+    };
+
+    let url = if route.card.base_url.trim().is_empty() {
+        openai_siwc::RESPONSES_URL.to_string()
+    } else {
+        openai_responses_url(&route.card.base_url)
+    };
+    let up_path = url_path(&url);
+    let tag = format!("POST {path} proto=openai_siwc upstream={up_path} model={upstream_model} card={}", route.card.id);
+
+    let resp_req = match convert::anthropic_to_siwc_responses(v) {
+        Ok(b) => b,
+        Err(e) => {
+            gw.log(&format!("{tag} 400 {}ms 转换请求失败：{e}", start.elapsed().as_millis()));
+            return api_error(StatusCode::BAD_REQUEST, "invalid_request_error", format!("clade 网关转换请求失败：{e}"));
+        }
+    };
+    let body_bytes = Bytes::from(serde_json::to_vec(&resp_req).unwrap());
+    let want_stream = v.get("stream").and_then(Value::as_bool) == Some(true);
+    let web_search_name = convert::anthropic_web_search_tool_name(v).map(String::from);
+
+    let (mut access_token, can_refresh) = {
+        let creds_arc = Arc::clone(creds_lock);
+        let card_id_for_refresh = route.card.id.clone();
+        let oauth_client = gw.oauth_client.clone();
+        // 放入独立任务执行，避免单请求取消打断轮换型 refresh_token 的写盘落库。
+        let res = tokio::spawn(async move {
+            let mut guard = creds_arc.lock().await;
+            openai_siwc::ensure_valid_creds(&card_id_for_refresh, &mut guard, &oauth_client, false).await?;
+            Ok::<(String, bool), anyhow::Error>((
+                guard.access_token.clone(),
+                !guard.refresh_token.is_empty(),
+            ))
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("{e}"))
+        .and_then(|r| r);
+        match res {
+            Ok(pair) => pair,
+            Err(e) => {
+                gw.log(&format!("{tag} 401 {}ms 刷新 SIWC token 失败：{e}", start.elapsed().as_millis()));
+                return api_error(StatusCode::UNAUTHORIZED, "authentication_error", format!("clade 网关：{e}"));
+            }
+        }
+    };
+
+    let conn_drops = collect_connection_drop_headers(&parts.headers);
+    let build_headers = || {
+        let mut headers = HeaderMap::new();
+        for (k, val) in &parts.headers {
+            let name = k.as_str();
+            if should_skip_non_anthropic_req_header(name, &conn_drops) || name == "accept" {
+                continue;
+            }
+            headers.append(k, val.clone());
+        }
+        headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        set_sse_headers(&mut headers);
+        // SIWC /v1/responses 的 prompt_cache_key 路由亲和性依赖稳定的 session-id 头；
+        // 复用会话/线程头映射，但不附带 originator / version / chatgpt-account-id 等 Codex 伪装头。
+        fill_codex_session_headers(&parts.headers, &conn_drops, &mut headers);
+        headers
+    };
+
+    let req_headers = build_headers();
+    let mut round = trace.map(|t| {
+        let mut mon_h = req_headers.clone();
+        mon_h.insert(header::AUTHORIZATION, HeaderValue::from_static("Bearer [REDACTED]"));
+        t.upstream_request("POST", &url, &mon_h, &body_bytes, "main")
+    });
+
+    let mut resp = match gw
+        .client
+        .post(&url)
+        .headers(req_headers)
+        .bearer_auth(&access_token)
+        .body(body_bytes.clone())
+        .send()
+        .await
+    {
+        Ok(r) => r,
+        Err(e) => {
+            gw.log(&format!("{tag} 502 {}ms 连接上游失败：{e}", start.elapsed().as_millis()));
+            return api_error(StatusCode::BAD_GATEWAY, "api_error", format!("clade 网关连接 {} 失败：{e}", route.card.id));
+        }
+    };
+
+    // 收到 401 时强制刷新一次 token 重试（并发双检 + 独立 spawn 落盘）
+    let mut head_reported = false;
+    if resp.status() == reqwest::StatusCode::UNAUTHORIZED && can_refresh {
+        if let (Some(t), Some(r)) = (trace, round) {
+            t.upstream_response_head(r, resp.status().as_u16(), resp.headers());
+            head_reported = true;
+        }
+        let prev_token = access_token.clone();
+        let creds_arc = Arc::clone(creds_lock);
+        let card_id_for_refresh = route.card.id.clone();
+        let oauth_client = gw.oauth_client.clone();
+        let refreshed = match tokio::spawn(async move {
+            let mut guard = creds_arc.lock().await;
+            if !guard.access_token.is_empty() && guard.access_token != prev_token {
+                return Ok::<String, anyhow::Error>(guard.access_token.clone());
+            }
+            openai_siwc::ensure_valid_creds(&card_id_for_refresh, &mut guard, &oauth_client, true).await?;
+            Ok(guard.access_token.clone())
+        })
+        .await
+        {
+            Ok(Ok(tok)) => Some(tok),
+            Ok(Err(e)) => {
+                gw.log(&format!("{tag} 401 {}ms 强制刷新 SIWC token 失败：{e}", start.elapsed().as_millis()));
+                None
+            }
+            Err(e) => {
+                gw.log(&format!("{tag} 401 {}ms 刷新任务异常：{e}", start.elapsed().as_millis()));
+                None
+            }
+        };
+        if let Some(new_token) = refreshed {
+            access_token = new_token;
+            let retry_headers = build_headers();
+            round = trace.map(|t| {
+                let mut mon_h = retry_headers.clone();
+                mon_h.insert(header::AUTHORIZATION, HeaderValue::from_static("Bearer [REDACTED]"));
+                t.upstream_request("POST", &url, &mon_h, &body_bytes, "retry_401")
+            });
+            head_reported = false;
+            match gw
+                .client
+                .post(&url)
+                .headers(retry_headers)
+                .bearer_auth(&access_token)
+                .body(body_bytes)
+                .send()
+                .await
+            {
+                Ok(r) => resp = r,
+                Err(e) => {
+                    gw.log(&format!("{tag} 502 {}ms 刷新后重试连接上游失败：{e}", start.elapsed().as_millis()));
+                    return api_error(StatusCode::BAD_GATEWAY, "api_error", format!("clade 网关连接 {} 失败：{e}", route.card.id));
+                }
+            }
+        }
+    }
+
+    let status = resp.status();
+    if !head_reported && let (Some(t), Some(r)) = (trace, round) {
+        t.upstream_response_head(r, status.as_u16(), resp.headers());
+    }
+    let ms = start.elapsed().as_millis();
+
+    if !status.is_success() {
+        let req_id = resp
+            .headers()
+            .get("x-request-id")
+            .and_then(|h| h.to_str().ok())
+            .map(|id| format!(" req_id={id}"))
+            .unwrap_or_default();
+        let text = resp.bytes().await.unwrap_or_default();
+        if let (Some(t), Some(r)) = (trace, round) {
+            t.upstream_response_body(r, &text);
+        }
+        let shown: String = String::from_utf8_lossy(&text).chars().take(2000).collect();
+        gw.log(&format!("{tag} {} {ms}ms{req_id} {shown}", status.as_u16()));
         let err_json = convert::openai_error_to_anthropic(status.as_u16(), &text);
         return (status, Json(err_json)).into_response();
     }

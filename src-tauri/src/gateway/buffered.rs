@@ -61,10 +61,15 @@ impl Failure {
         let permanent = status.is_client_error() || matches!(kind,
             "invalid_request_error" | "authentication_error" | "permission_error" | "not_found_error" |
             "rate_limit_error" | "cancelled" | "refusal") || matches!(code.as_str(),
-            Some("invalid_api_key" | "context_length_exceeded" | "content_filter" | "insufficient_quota"));
+            Some("invalid_api_key" | "context_length_exceeded" | "content_filter" | "insufficient_quota"
+                | "subscription_sharing_usage_limit_exceeded" | "subscription_sharing_user_not_eligible"
+                | "subscription_sharing_unsupported_capability" | "subscription_sharing_route_not_supported"
+                | "subscription_sharing_invalid_user" | "chatpass_v2_scope_not_authorized"
+                | "chatpass_v2_invalid_authorization_context"));
         let retry = !permanent && (matches!(status.as_u16(), 502 | 503 | 504 | 529)
             || matches!(kind, "upstream_error" | "upstream_failed" | "overloaded_error")
-            || matches!(code.as_str(), Some("upstream_failed" | "upstream_error" | "server_error"))
+            || matches!(code.as_str(), Some("upstream_failed" | "upstream_error" | "server_error"
+                | "subscription_sharing_usage_unavailable" | "subscription_sharing_user_unavailable"))
             || matches!(code.as_u64(), Some(502 | 503 | 504 | 529)));
         let status = if status.is_success() {
             code.as_u64().and_then(|n| u16::try_from(n).ok()).and_then(|n| StatusCode::from_u16(n).ok())
@@ -132,7 +137,7 @@ impl Request {
     async fn respond_with(mut self, stream: bool, policy: Policy) -> Response {
         // 这些卡本来就使用流式上游。让严格转换器先验证终态，再按原客户端格式交付。
         if !stream && matches!(self.gw.routes[self.route_idx].card.kind,
-            CardKind::OpenAiOAuth | CardKind::Antigravity | CardKind::AiStudio) {
+            CardKind::OpenAiOAuth | CardKind::OpenAiSiwc | CardKind::Antigravity | CardKind::AiStudio) {
             self.body["stream"] = json!(true);
         }
         if !stream {

@@ -212,6 +212,9 @@ pub enum CardKind {
     /// OpenAI (ChatGPT Plus/Pro Codex) OAuth 登录卡：凭据存在 Windows 凭据管理器，只能用于聚合模式
     #[serde(rename = "openai_oauth")]
     OpenAiOAuth,
+    /// OpenAI 官方 Sign in with ChatGPT (SIWC) 开源客户端登录卡：动态注册独立 client_id，走公有 api.openai.com/v1，只能用于聚合模式
+    #[serde(rename = "openai_siwc")]
+    OpenAiSiwc,
     /// Antigravity (Google Cloud Code Assist) OAuth 登录卡：凭据存在 Windows 凭据管理器，只能用于聚合模式
     #[serde(rename = "antigravity")]
     Antigravity,
@@ -732,6 +735,9 @@ pub fn resolve<'a>(store: &'a Store, p: &Profile) -> Result<Conn<'a>> {
             }
             if card.kind == CardKind::OpenAiOAuth {
                 bail!("OpenAI 登录卡只能用于聚合模式");
+            }
+            if card.kind == CardKind::OpenAiSiwc {
+                bail!("ChatGPT (SIWC) 登录卡只能用于聚合模式");
             }
             if card.kind == CardKind::Antigravity {
                 bail!("Antigravity 登录卡只能用于聚合模式");
@@ -1913,6 +1919,9 @@ pub fn delete_card(store: &mut Store, id: &str) -> Result<()> {
         Some(CardKind::OpenAiOAuth) => {
             crate::openai_oauth::logout(id)?;
         }
+        Some(CardKind::OpenAiSiwc) => {
+            crate::openai_siwc::delete_card_creds(id, &store.global)?;
+        }
         Some(CardKind::Antigravity) => {
             crate::antigravity::logout(id, &store.global)?;
         }
@@ -1954,6 +1963,12 @@ pub struct AuthStatus {
     /// 可选的实时桥接就绪态（AI Studio 等依赖浏览器标签页的卡填写，避免标签页未打开时被误判为已就绪）
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bridge_ready: Option<bool>,
+    /// SIWC 卡是否已获授权使用 ChatGPT 套餐（`chatgpt.tokens.use.direct`）
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plan_usage_enabled: Option<bool>,
+    /// SIWC 卡在未登录状态下是否仍保留已注册的 `client_id`（用于复用登录或切换新账号）
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub saved_client: Option<bool>,
 }
 
 /// 不弹控制台窗口地运行。
@@ -1969,6 +1984,7 @@ pub fn card_auth_status(id: &str) -> Result<AuthStatus> {
     if let Some(c) = store.cards.iter().find(|c| c.id == id) {
         match c.kind {
             CardKind::OpenAiOAuth => return crate::openai_oauth::auth_status(id),
+            CardKind::OpenAiSiwc => return crate::openai_siwc::auth_status(id),
             CardKind::Antigravity => return crate::antigravity::auth_status(id),
             CardKind::AiStudio => return crate::aistudio::auth_status(id),
             CardKind::Api => bail!("第三方 API 卡 {id} 不支持查询登录状态"),
@@ -1986,7 +2002,7 @@ pub fn card_auth_status(id: &str) -> Result<AuthStatus> {
         email: s("email"),
         org_name: s("orgName"),
         subscription_type: s("subscriptionType"),
-        bridge_ready: None,
+        ..Default::default()
     })
 }
 
@@ -1995,6 +2011,7 @@ pub fn card_logout(id: &str) -> Result<()> {
     if let Some(c) = store.cards.iter().find(|c| c.id == id) {
         match c.kind {
             CardKind::OpenAiOAuth => return crate::openai_oauth::logout(id),
+            CardKind::OpenAiSiwc => return crate::openai_siwc::logout(id, &store.global),
             CardKind::Antigravity => return crate::antigravity::logout(id, &store.global),
             CardKind::AiStudio => return crate::aistudio::logout(id),
             CardKind::Api => bail!("第三方 API 卡 {id} 不支持退出登录"),
@@ -2041,6 +2058,10 @@ pub fn usage(card: &str) -> Result<Usage> {
         if let Some(c) = store.cards.iter().find(|c| c.id == card) {
             match c.kind {
                 CardKind::OpenAiOAuth => return crate::openai_oauth::fetch_usage_blocking(card, &store.global),
+                CardKind::OpenAiSiwc => {
+                    // 官方 SIWC 没有额度查询接口，界面直接引导至 chatgpt.com/settings/usage。
+                    return Ok(Usage { windows: vec![], fetched_at_ms: 0, credential_expires_at: String::new() });
+                }
                 CardKind::Antigravity => return crate::antigravity::fetch_usage_blocking(card, &store.global),
                 CardKind::AiStudio => {
                     // AI Studio 没有额度查询 RPC；这里只显示空窗口。
@@ -2989,6 +3010,19 @@ pub fn command(name: &str, cwd: &Path, extra: &[String]) -> Result<Command> {
                         let creds = crate::openai_oauth::load_creds(&c.id)?
                             .with_context(|| format!("OpenAI 登录卡 {} 还没有登录", c.id))?;
                         crate::gateway::RouteAuth::OpenAiOAuth(std::sync::Arc::new(tokio::sync::Mutex::new(creds)))
+                    }
+                    CardKind::OpenAiSiwc => {
+                        let creds = crate::openai_siwc::load_creds(&c.id)?
+                            .filter(|cr| cr.is_logged_in())
+                            .with_context(|| format!("ChatGPT (SIWC) 登录卡 {} 还没有登录", c.id))?;
+                        if !creds.has_plan_usage() {
+                            bail!(
+                                "ChatGPT (SIWC) 登录卡 {} 未授权使用 ChatGPT 套餐（缺少 {}），请在模型卡里重新授权",
+                                c.id,
+                                crate::openai_siwc::PLAN_USAGE_SCOPE
+                            );
+                        }
+                        crate::gateway::RouteAuth::OpenAiSiwc(std::sync::Arc::new(tokio::sync::Mutex::new(creds)))
                     }
                     CardKind::Antigravity => {
                         let creds = crate::antigravity::load_creds(&c.id)?

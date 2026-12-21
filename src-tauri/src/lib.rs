@@ -10,6 +10,7 @@ pub mod gateway;
 pub mod monitor;
 pub mod oauth;
 pub mod openai_oauth;
+pub mod openai_siwc;
 pub mod rate_limit;
 pub mod usage_store;
 
@@ -164,6 +165,7 @@ async fn fetch_models(base_url: String, protocol: ApiFormat, auth: Auth, key: St
     if let Some(c) = store.cards.iter().find(|c| c.id == card_id) {
         match c.kind {
             CardKind::OpenAiOAuth => return openai_oauth::fetch_model_catalog(&card_id, &store.global).await.map_err(err),
+            CardKind::OpenAiSiwc => return openai_siwc::fetch_models(&card_id, &store.global).await.map(Into::into).map_err(err),
             CardKind::Antigravity => return antigravity::fetch_models(&card_id, &store.global).await.map(Into::into).map_err(err),
             CardKind::AiStudio => return Err("AI Studio 卡请使用 aistudio_fetch_models".into()),
             _ => {}
@@ -291,6 +293,24 @@ async fn openai_browser_login(id: String) -> Res<AuthStatus> {
 #[tauri::command]
 fn openai_cancel_login() {
     openai_oauth::cancel_browser_login();
+}
+
+#[tauri::command]
+async fn openai_siwc_browser_login(
+    id: String,
+    fresh: Option<bool>,
+    force_consent: Option<bool>,
+) -> Res<AuthStatus> {
+    core::validate_name(&id).map_err(err)?;
+    let global = core::load().map_err(err)?.global;
+    openai_siwc::browser_login(&id, &global, fresh.unwrap_or(false), force_consent.unwrap_or(false))
+        .await
+        .map_err(err)
+}
+
+#[tauri::command]
+fn openai_siwc_cancel_login() {
+    openai_siwc::cancel_browser_login();
 }
 
 #[tauri::command]
@@ -651,6 +671,8 @@ pub fn run() {
             card_login,
             openai_browser_login,
             openai_cancel_login,
+            openai_siwc_browser_login,
+            openai_siwc_cancel_login,
             openai_device_start,
             openai_device_poll,
             antigravity_browser_login,

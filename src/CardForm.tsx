@@ -115,6 +115,7 @@ export default function CardForm({
 
   const official = form.kind === "official";
   const openaiOauth = form.kind === "openai_oauth";
+  const openaiSiwc = form.kind === "openai_siwc";
   const antigravity = form.kind === "antigravity";
   const aiStudio = form.kind === "ai_studio";
   const isApi = form.kind === "api";
@@ -264,6 +265,8 @@ export default function CardForm({
     return () => {
       if (card?.kind === "openai_oauth") {
         void invoke("openai_cancel_login");
+      } else if (card?.kind === "openai_siwc") {
+        void invoke("openai_siwc_cancel_login");
       } else if (card?.kind === "antigravity") {
         void invoke("antigravity_cancel_login");
       }
@@ -503,6 +506,42 @@ export default function CardForm({
     }
   }
 
+  async function openaiSiwcBrowserLogin(fresh = false, forceConsent = false) {
+    setBrowserWaiting(true);
+    setAuth("loading");
+    setMsg({
+      text: fresh
+        ? "已打开浏览器，请使用要绑定的 ChatGPT 账号完成 Sign in with ChatGPT 授权"
+        : forceConsent
+          ? "已打开浏览器，请确认授予 ChatGPT 套餐用量权限"
+          : "已打开浏览器，请完成 Sign in with ChatGPT 授权（127.0.0.1 本地回调）",
+    });
+    try {
+      const st = await invoke<AuthStatus>("openai_siwc_browser_login", {
+        id: form.id,
+        fresh,
+        forceConsent,
+      });
+      setAuth(st);
+      onAuthUpdated?.(form.id, st);
+      if (!st.loggedIn) {
+        setMsg({ text: "登录没有成功", bad: true });
+      } else if (st.planUsageEnabled === false) {
+        setMsg({
+          text: `已登录 ${st.email || st.orgName}，但未授权使用 ChatGPT 套餐，请点击「授权套餐」重新确认`,
+          bad: true,
+        });
+      } else {
+        setMsg({ text: `登录成功：${st.email || st.orgName}` });
+      }
+    } catch (e) {
+      await refreshAuth();
+      fail(e);
+    } finally {
+      setBrowserWaiting(false);
+    }
+  }
+
   async function antigravityBrowserLogin() {
     setBrowserWaiting(true);
     setAuth("loading");
@@ -542,9 +581,10 @@ export default function CardForm({
     if (!ok) return;
     try {
       await invoke("card_logout", { id: form.id });
-      await refreshAuth();
     } catch (e) {
       fail(e);
+    } finally {
+      await refreshAuth();
     }
   }
 
@@ -554,7 +594,9 @@ export default function CardForm({
       ? `如果还登录着，会先退出登录（服务器作废这次登录的 token），再删掉卡目录 ${state.root}\\Cards\\${card.id}。退出失败就不删。`
       : openaiOauth
         ? "会退出登录并从 Windows 凭据管理器里删掉这张卡的 OpenAI 登录凭据。"
-        : antigravity
+        : openaiSiwc
+          ? "会尝试撤销远端授权，并从 Windows 凭据管理器里删掉这张卡的 ChatGPT (SIWC) 客户端注册与登录凭据。"
+          : antigravity
           ? "会尝试撤销服务器端授权，并从 Windows 凭据管理器里删掉这张卡的 Antigravity 登录凭据。"
           : aiStudio
             ? "会从 Windows 凭据管理器里删掉这张卡绑定的 AI Studio 账号信息。"
@@ -647,6 +689,7 @@ export default function CardForm({
                       <option value="api">第三方 API</option>
                       <option value="official">Claude 官方</option>
                       <option value="openai_oauth">OpenAI 登录</option>
+                      <option value="openai_siwc">ChatGPT (SIWC)</option>
                       <option value="antigravity">Antigravity 登录</option>
                       <option value="ai_studio">AI Studio 网页账户</option>
                     </select>
@@ -656,7 +699,7 @@ export default function CardForm({
                     <label>显示名</label>
                     <input
                       value={form.name}
-                      placeholder={official ? "Claude Max" : openaiOauth ? "ChatGPT Plus" : antigravity ? "Antigravity" : aiStudio ? "AI Studio" : "DeepSeek"}
+                      placeholder={official ? "Claude Max" : openaiOauth ? "ChatGPT Plus" : openaiSiwc ? "ChatGPT (SIWC)" : antigravity ? "Antigravity" : aiStudio ? "AI Studio" : "DeepSeek"}
                       onChange={(e) => set("name", e.target.value)}
                     />
                   </div>
@@ -668,7 +711,7 @@ export default function CardForm({
                     className="mono"
                     value={form.id}
                     disabled={!isNew}
-                    placeholder={official ? "claude-max" : openaiOauth ? "chatgpt-pro" : antigravity ? "antigravity" : aiStudio ? "ai-studio" : "deepseek"}
+                    placeholder={official ? "claude-max" : openaiOauth ? "chatgpt-pro" : openaiSiwc ? "chatgpt-siwc" : antigravity ? "antigravity" : aiStudio ? "ai-studio" : "deepseek"}
                     onChange={(e) => set("id", e.target.value.toLowerCase())}
                   />
                 </div>
@@ -679,7 +722,7 @@ export default function CardForm({
                   <label>显示名</label>
                   <input
                     value={form.name}
-                    placeholder={official ? "例如 Claude 备用" : openaiOauth ? "例如 ChatGPT 主号" : antigravity ? "例如 Antigravity 主号" : aiStudio ? "例如 AI Studio 主号" : "例如 DeepSeek"}
+                    placeholder={official ? "例如 Claude 备用" : openaiOauth ? "例如 ChatGPT 主号" : openaiSiwc ? "例如 ChatGPT SIWC" : antigravity ? "例如 Antigravity 主号" : aiStudio ? "例如 AI Studio 主号" : "例如 DeepSeek"}
                     onChange={(e) => set("name", e.target.value)}
                   />
                 </motion.div>
@@ -780,13 +823,27 @@ export default function CardForm({
                             <span className="set-sub">
                               {openaiOauth && browserWaiting
                                 ? "等待浏览器回调 (localhost:1455)…"
-                                : antigravity && browserWaiting
-                                  ? "等待 Google 授权回调…"
-                                  : "查询登录状态…"}
+                                : openaiSiwc && browserWaiting
+                                  ? "等待 ChatGPT (SIWC) 回调 (127.0.0.1)…"
+                                  : antigravity && browserWaiting
+                                    ? "等待 Google 授权回调…"
+                                    : "查询登录状态…"}
                             </span>
                           ) : auth?.loggedIn ? (
                             <span className="acct-email" style={{ fontSize: 13, color: "var(--ink)" }}>
-                              {auth.email || auth.orgName || (antigravity ? "Google 账号" : aiStudio ? "AI Studio 账户" : "已登录")}
+                              {auth.email || auth.orgName || (antigravity ? "Google 账号" : aiStudio ? "AI Studio 账户" : openaiSiwc ? "ChatGPT 账号" : "已登录")}
+                              {openaiSiwc && auth.planUsageEnabled !== undefined && (
+                                <span
+                                  className="set-sub"
+                                  style={{
+                                    marginLeft: 8,
+                                    fontSize: 12,
+                                    color: auth.planUsageEnabled ? "var(--success)" : "var(--warning)",
+                                  }}
+                                >
+                                  {auth.planUsageEnabled ? "· 使用 ChatGPT 套餐" : "· 未授权套餐用量"}
+                                </span>
+                              )}
                               {aiStudio && (() => {
                                 const wantEmail = auth.email.trim().toLowerCase();
                                 let ready: boolean | undefined = auth.bridgeReady;
@@ -853,6 +910,43 @@ export default function CardForm({
                               取消
                             </button>
                           )}
+                          {openaiSiwc && !loggedIn && (
+                            <>
+                              <button
+                                type="button"
+                                className="btn btn-primary btn-sm"
+                                disabled={browserWaiting}
+                                onClick={() => void openaiSiwcBrowserLogin(false, false)}
+                              >
+                                {auth && auth !== "loading" && auth.savedClient ? "继续登录" : "使用 ChatGPT 登录"}
+                              </button>
+                              {auth && auth !== "loading" && auth.savedClient && (
+                                <button
+                                  type="button"
+                                  className="btn btn-sm"
+                                  disabled={browserWaiting}
+                                  onClick={() => void openaiSiwcBrowserLogin(true, false)}
+                                >
+                                  切换账号
+                                </button>
+                              )}
+                            </>
+                          )}
+                          {openaiSiwc && loggedIn && auth.planUsageEnabled === false && (
+                            <button
+                              type="button"
+                              className="btn btn-primary btn-sm"
+                              disabled={browserWaiting}
+                              onClick={() => void openaiSiwcBrowserLogin(false, true)}
+                            >
+                              授权套餐
+                            </button>
+                          )}
+                          {openaiSiwc && browserWaiting && (
+                            <button type="button" className="btn btn-sm" onClick={() => void invoke("openai_siwc_cancel_login")}>
+                              取消
+                            </button>
+                          )}
                           {antigravity && !loggedIn && (
                             <button
                               type="button"
@@ -882,6 +976,16 @@ export default function CardForm({
                       </>
                     )}
                   </div>
+
+                  {openaiSiwc && !isNew && !loggedIn && (
+                    <div className="set-pad">
+                      <span className="set-sub">
+                        {auth && auth !== "loading" && auth.savedClient
+                          ? `已保留上次注册的客户端映射${auth.email ? `（${auth.email}）` : ""}，点「继续登录」可快速续签，或点「切换账号」重新注册其他 ChatGPT 账号/工作区。`
+                          : "使用 OpenAI 官方 Sign in with ChatGPT 开源客户端协议动态注册独立 Client ID，经公有 api.openai.com/v1/responses 消耗 ChatGPT Plus/Pro 套餐额度。"}
+                      </span>
+                    </div>
+                  )}
 
                   {aiStudio && !isNew && (
                     <div className="set-pad">

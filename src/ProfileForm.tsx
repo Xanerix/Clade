@@ -152,7 +152,9 @@ export default function ProfileForm({
   const direct = form.mode === "direct";
   const directCard = state.cards.find((c) => c.id === form.card);
   const usageCard = direct && (form.card === "" || directCard?.kind === "official") ? form.card : null;
-  const aggCards = state.cards.filter((c) => c.kind === "api" || c.kind === "openai_oauth" || c.kind === "antigravity" || c.kind === "ai_studio");
+  const aggCards = state.cards.filter(
+    (c) => c.kind === "api" || c.kind === "openai_oauth" || c.kind === "openai_siwc" || c.kind === "antigravity" || c.kind === "ai_studio",
+  );
 
   const pool: Card[] = direct
     ? directCard?.kind === "api"
@@ -289,6 +291,7 @@ export default function ProfileForm({
     if (c.kind === "official") return "官方账号";
     if (c.modelList.length > 0) return `${c.modelList.length} 个模型`;
     if (c.kind === "openai_oauth") return "OpenAI 登录";
+    if (c.kind === "openai_siwc") return "ChatGPT (SIWC)";
     if (c.kind === "antigravity") return "Antigravity";
     if (c.kind === "ai_studio") return "AI Studio";
     return API_FORMAT_LABEL[c.protocol];
@@ -607,7 +610,7 @@ export default function ProfileForm({
                       {state.cards.map((c) => {
                         const disabled = !direct
                           ? c.kind === "official"
-                          : c.kind === "openai_oauth" || c.kind === "antigravity" || c.kind === "ai_studio" || (c.kind === "api" && c.protocol !== "anthropic");
+                          : c.kind === "openai_oauth" || c.kind === "openai_siwc" || c.kind === "antigravity" || c.kind === "ai_studio" || (c.kind === "api" && c.protocol !== "anthropic");
                         const on = !direct ? form.cards.includes(c.id) : form.card === c.id;
                         return (
                           <button
@@ -652,7 +655,7 @@ export default function ProfileForm({
                   {direct && form.card && !directCard && (
                     <span className="set-sub bad">当前选中的模型卡 {form.card} 已不存在，请重新选择。</span>
                   )}
-                  {direct && directCard && (directCard.kind === "openai_oauth" || directCard.kind === "antigravity" || directCard.kind === "ai_studio" || (directCard.kind === "api" && directCard.protocol !== "anthropic")) && (
+                  {direct && directCard && (directCard.kind === "openai_oauth" || directCard.kind === "openai_siwc" || directCard.kind === "antigravity" || directCard.kind === "ai_studio" || (directCard.kind === "api" && directCard.protocol !== "anthropic")) && (
                     <span className="set-sub bad">该卡仅支持聚合模式，请切换到聚合网关或更换模型卡。</span>
                   )}
                 </motion.section>

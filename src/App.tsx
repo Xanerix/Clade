@@ -251,7 +251,7 @@ export default function App() {
           const st = await invoke<AuthStatus>("card_status", { id: c.id });
           if (cancelled) return;
           setAuthMap((m) => ({ ...m, [c.id]: st }));
-          if (st.loggedIn) {
+          if (st.loggedIn && c.kind !== "openai_siwc") {
             try {
               const u = await invoke<Usage>("usage", { card: c.id });
               if (!cancelled) setUsageMap((m) => ({ ...m, [c.id]: u }));
@@ -524,6 +524,15 @@ export default function App() {
               <div className="book-id">{c.id}</div>
             </div>
             <div style={{ display: "flex", gap: 4, flexShrink: 0 }}>
+              {c.kind === "openai_siwc" && auth?.loggedIn && auth.planUsageEnabled === false && (
+                <span
+                  className="book-tag"
+                  style={{ color: "var(--warning)", borderColor: "var(--warning)", background: "var(--warning-wash)" }}
+                  title="已登录 ChatGPT 账号，但未授予 chatgpt.tokens.use.direct 套餐用量权限"
+                >
+                  未授权套餐
+                </span>
+              )}
               {c.kind === "ai_studio" && auth?.loggedIn && auth.bridgeReady !== undefined && (
                 <span
                   className="book-tag"
@@ -570,7 +579,9 @@ export default function App() {
                       : auth.loggedIn
                         ? c.kind === "ai_studio" && auth.bridgeReady === false
                           ? "已绑定 · 标签页未就绪"
-                          : "已登录"
+                          : c.kind === "openai_siwc" && auth.planUsageEnabled === false
+                            ? "已登录 · 未授权套餐"
+                            : "已登录"
                         : "尚未登录"}
                   </span>
                 )}
@@ -602,7 +613,9 @@ export default function App() {
                       ? "Claude 官方"
                       : c.kind === "openai_oauth"
                         ? "OpenAI 登录"
-                        : c.kind === "ai_studio"
+                        : c.kind === "openai_siwc"
+                          ? "ChatGPT (SIWC)"
+                          : c.kind === "ai_studio"
                           ? "AI Studio"
                           : "Antigravity"}
                 </span>
