@@ -7,7 +7,7 @@
   "build": {
     "beforeDevCommand": "bun run build:sidecar && bun --bun vite",
     "devUrl": "http://127.0.0.1:1420",
-    "beforeBuildCommand": "bun run build",
+    "beforeBuildCommand": "bun run build:sidecar && bun run build",
     "frontendDist": "../dist"
   },
   "app": {

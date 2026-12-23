@@ -13,7 +13,8 @@ default-run = "clade-gui"
 # to make the lib name unique and wouldn't conflict with the bin name.
 # This seems to be only an issue on Windows, see https://github.com/rust-lang/cargo/issues/8519
 name = "clade_lib"
-crate-type = ["staticlib", "cdylib", "rlib"]
+# 仅桌面端使用，不需要 Tauri 移动端模板附带的 staticlib / cdylib（可避免每次额外链接百兆级 .lib/.dll）
+crate-type = ["rlib"]
 
 # GUI（windows 子系统）
 [[bin]]
@@ -27,6 +28,7 @@ path = "src/bin/clade.rs"
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
+serde_json = "1"
 
 [dependencies]
 tauri = { version = "2", features = [] }
@@ -55,8 +57,8 @@ rusqlite = { version = "0.32", features = ["bundled"] }
 
 # Read the optimization guideline for more details: https://tauri.app/concept/size/#cargo-configuration
 [profile.release]
-codegen-units = 1
-lto = true
+# 使用并行 ThinLTO + 默认多 codegen-units，在保持接近 Fat LTO 体积的同时大幅缩短构建时间
+lto = "thin"
 opt-level = 3
 panic = "abort"
 strip = true
