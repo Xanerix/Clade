@@ -2107,6 +2107,9 @@ async fn forward_openai_responses(
     if want_stream {
         set_sse_headers(&mut headers);
     }
+    // OpenAI Responses 的缓存路由亲和性依赖稳定的 session-id/thread-id 头。
+    // 复用 Claude Code 会话与子 Agent 线程标识，显式目标头仍由 fill 函数优先保留。
+    fill_codex_session_headers(&parts.headers, &conn_drops, &mut headers);
 
     let body_bytes = serde_json::to_vec(&resp_req).unwrap();
     let round = trace.map(|t| {

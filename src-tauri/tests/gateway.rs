@@ -791,9 +791,9 @@ fn openai_responses_forward() {
         let (path, h, body) = s.last().unwrap();
         assert_eq!(path, "/openai-resp/v1/responses");
         assert_eq!(h["authorization"], "Bearer sk-resp-secret");
-        for key in ["x-claude-code-session-id", "session-id", "thread-id"] {
-            assert!(!h.contains_key(key));
-        }
+        assert!(!h.contains_key("x-claude-code-session-id"));
+        assert_eq!(h.get("session-id").and_then(|v| v.to_str().ok()), Some("claude-a"));
+        assert_eq!(h.get("thread-id").and_then(|v| v.to_str().ok()), Some("claude-a"));
         assert!(h.get("anthropic-version").is_none());
         assert_eq!(body["instructions"], "be concise");
         assert_eq!(body["max_output_tokens"], 100);
