@@ -113,37 +113,49 @@ fn save_global(mut global: Global) -> Res<()> {
 
 /// key: None 不改，Some("") 删除，其余为新值
 #[tauri::command]
-fn save_card(mut card: Card, key: Option<String>, is_new: bool) -> Res<()> {
-    card.codex_fast_models.retain(|id| {
-        card.kind == CardKind::OpenAiOAuth && card.model_list.iter().any(|m| &m.id == id)
-    });
-    if card.kind == CardKind::Official {
-        card.rate_limit = None;
-        for m in &mut card.model_list {
-            m.rate_limit = None;
+async fn save_card(mut card: Card, key: Option<String>, is_new: bool) -> Res<()> {
+    tauri::async_runtime::spawn_blocking(move || -> Res<()> {
+        card.codex_fast_models.retain(|id| {
+            card.kind == CardKind::OpenAiOAuth && card.model_list.iter().any(|m| &m.id == id)
+        });
+        if card.kind == CardKind::Official {
+            card.rate_limit = None;
+            for m in &mut card.model_list {
+                m.rate_limit = None;
+            }
+        } else {
+            card.rate_limit = card.rate_limit.and_then(|r| r.normalized());
+            for m in &mut card.model_list {
+                m.rate_limit = m.rate_limit.take().and_then(|r| r.normalized());
+            }
         }
-    } else {
-        card.rate_limit = card.rate_limit.and_then(|r| r.normalized());
-        for m in &mut card.model_list {
-            m.rate_limit = m.rate_limit.take().and_then(|r| r.normalized());
+        core::validate_card(&card).map_err(err)?;
+        let mut store = core::load().map_err(err)?;
+        let pos = store.cards.iter().position(|c| c.id == card.id);
+        match (pos, is_new) {
+            (Some(_), true) => return Err(format!("模型卡 {} 已存在", card.id)),
+            (None, false) => return Err(format!("模型卡 {} 不存在", card.id)),
+            _ => {}
         }
-    }
-    core::validate_card(&card).map_err(err)?;
-    let mut store = core::load().map_err(err)?;
-    let pos = store.cards.iter().position(|c| c.id == card.id);
-    match (pos, is_new) {
-        (Some(_), true) => return Err(format!("模型卡 {} 已存在", card.id)),
-        (None, false) => return Err(format!("模型卡 {} 不存在", card.id)),
-        _ => {}
-    }
-    if let Some(k) = key {
-        core::set_key(&card.id, k.trim()).map_err(err)?;
-    }
-    match pos {
-        Some(i) => store.cards[i] = card,
-        None => store.cards.push(card),
-    }
-    core::save(&store).map_err(err)
+        if let Some(k) = key {
+            core::set_key(&card.id, k.trim()).map_err(err)?;
+        }
+        let rate_limit_changed = pos.is_some_and(|i| {
+            gateway::RateLimitUpdate::from_card(&store.cards[i]) != gateway::RateLimitUpdate::from_card(&card)
+        });
+        let saved = if rate_limit_changed { Some(card.clone()) } else { None };
+        match pos {
+            Some(i) => store.cards[i] = card,
+            None => store.cards.push(card),
+        }
+        core::save(&store).map_err(err)?;
+        if let Some(updated) = saved {
+            gateway::notify_rate_limit_update(&updated);
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]

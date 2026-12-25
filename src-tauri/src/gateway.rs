@@ -8,9 +8,10 @@ use crate::antigravity::{self, AntigravityCreds};
 use crate::antigravity_sim;
 use crate::convert;
 use crate::core::{
-    ApiFormat, Auth, Card, CardKind, CardModel, PromptPolicy, CONTEXT_1M, SCRATCHPAD_PROMPT_PREFIX, SCRATCHPAD_PROMPT_SUFFIX,
+    ApiFormat, Auth, Card, CardKind, CardModel, PromptPolicy, RateLimit, CONTEXT_1M, SCRATCHPAD_PROMPT_PREFIX,
+    SCRATCHPAD_PROMPT_SUFFIX,
 };
-use crate::monitor::{self, GatewayRegistration, MonitorEvent, MonitorHub};
+use crate::monitor::{self, GatewayRegistration, MonitorEvent, MonitorHub, MONITOR_TOKEN_HEADER};
 use crate::oauth;
 use crate::openai_oauth::{self, OpenAiOAuthCreds};
 use crate::openai_siwc::{self, OpenAiSiwcCreds};
@@ -26,6 +27,7 @@ use axum::{
 };
 use bytes::Bytes;
 use futures::{Stream, StreamExt};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
     collections::HashMap,
@@ -38,6 +40,113 @@ use std::{
     },
     time::{Duration, Instant},
 };
+
+/// 网关本机控制端点：运行期热更新指定模型卡的限速配置（使用 `x-clade-monitor-token` 鉴权）
+pub const RATE_LIMIT_CONTROL_PATH: &str = "/_clade/control/rate-limit";
+
+/// 模型卡限速热更新请求体（由 GUI 保存模型卡后推送给本机所有活跃网关）
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct RateLimitUpdate {
+    pub card_id: String,
+    #[serde(default)]
+    pub rate_limit: Option<RateLimit>,
+    #[serde(default)]
+    pub model_limits: HashMap<String, RateLimit>,
+}
+
+impl RateLimitUpdate {
+    pub fn from_card(card: &Card) -> Self {
+        if card.kind == CardKind::Official {
+            return Self {
+                card_id: card.id.clone(),
+                rate_limit: None,
+                model_limits: HashMap::new(),
+            };
+        }
+        let model_limits = card
+            .model_list
+            .iter()
+            .filter_map(|m| {
+                m.rate_limit
+                    .clone()
+                    .and_then(|r| r.normalized())
+                    .map(|rl| (m.id.clone(), rl))
+            })
+            .collect();
+        Self {
+            card_id: card.id.clone(),
+            rate_limit: card.rate_limit.clone().and_then(|r| r.normalized()),
+            model_limits,
+        }
+    }
+}
+
+fn format_rate_limit_brief(rl: Option<&RateLimit>) -> String {
+    let Some(rl) = rl else {
+        return "none".into();
+    };
+    let mut parts = Vec::new();
+    if let Some(v) = rl.rpm {
+        parts.push(format!("rpm={v}"));
+    }
+    if let Some(v) = rl.tpm {
+        parts.push(format!("tpm={v}"));
+    }
+    if let Some(v) = rl.max_concurrency {
+        parts.push(format!("conc={v}"));
+    }
+    if let Some(v) = rl.min_interval_ms {
+        parts.push(format!("interval={v}ms"));
+    }
+    if parts.is_empty() { "none".into() } else { parts.join(",") }
+}
+
+/// 将指定模型卡的最新限速推送给本机所有运行中的聚合网关（best-effort，不阻塞也不会因旧版/已退出网关报错）。
+/// 返回成功响应的网关数量。
+pub fn notify_rate_limit_update(card: &Card) -> usize {
+    let regs = monitor::discover_gateways();
+    if regs.is_empty() {
+        return 0;
+    }
+    let payload = RateLimitUpdate::from_card(card);
+    notify_rate_limit_update_to(&regs, &payload)
+}
+
+/// 将限速更新推送给指定的网关注册列表（便于单元测试脱离本机 `~/.clade/run` 独立验证）。
+pub fn notify_rate_limit_update_to(regs: &[GatewayRegistration], payload: &RateLimitUpdate) -> usize {
+    if regs.is_empty() {
+        return 0;
+    }
+    let Ok(client) = reqwest::blocking::Client::builder()
+        .no_proxy()
+        .connect_timeout(Duration::from_millis(400))
+        .timeout(Duration::from_millis(1200))
+        .build()
+    else {
+        return 0;
+    };
+    let send_one = |reg: &GatewayRegistration| -> bool {
+        let url = format!("http://127.0.0.1:{}{}", reg.port, RATE_LIMIT_CONTROL_PATH);
+        client
+            .post(&url)
+            .header(MONITOR_TOKEN_HEADER, &reg.monitor_token)
+            .json(payload)
+            .send()
+            .is_ok_and(|resp| resp.status().is_success())
+    };
+    if regs.len() == 1 {
+        return usize::from(send_one(&regs[0]));
+    }
+    std::thread::scope(|s| {
+        let handles: Vec<_> = regs.iter().map(|reg| s.spawn(move || send_one(reg))).collect();
+        handles
+            .into_iter()
+            .filter_map(|h| h.join().ok())
+            .filter(|&ok| ok)
+            .count()
+    })
+}
 
 /// 用量采集上下文（跟随每次聚合会话传给网关；None 表示关闭写库，如网关单元测试）
 #[derive(Debug, Clone)]
@@ -304,8 +413,8 @@ pub(crate) fn sidecar_proxy(proxy: &Proxy) -> Option<String> {
 
 struct Gateway {
     routes: Vec<Route>,
-    /// 每张模型卡对应的主动速率限制器（含卡级与模型级覆写，下标与 routes 一致，全未配置时为 None）
-    limiters: Vec<Option<RouteRateLimiter>>,
+    /// 每张模型卡对应的主动速率限制器（含卡级与模型级覆写，下标与 routes 一致，支持运行期热更新）
+    limiters: Vec<RouteRateLimiter>,
     /// 去掉 [1m] 的发布 ID -> (第几张卡, 上游模型名)
     models: HashMap<String, (usize, String)>,
     token: String,
@@ -452,7 +561,7 @@ impl Gateway {
         let limiters = cfg
             .routes
             .iter()
-            .map(|r| RouteRateLimiter::new(&r.card))
+            .map(|r| RouteRateLimiter::from_card(&r.card))
             .collect();
         Ok(Self {
             routes: cfg.routes,
@@ -945,6 +1054,12 @@ async fn handle(State(gw): State<Arc<Gateway>>, req: Request) -> Response {
         }
         return monitor_stream_response(gw);
     }
+    if method == Method::POST && path == RATE_LIMIT_CONTROL_PATH {
+        if !gw.monitor.authorized(req.headers()) {
+            return api_error(StatusCode::UNAUTHORIZED, "authentication_error", "监控 token 不对".into());
+        }
+        return handle_rate_limit_update(&gw, req).await;
+    }
 
     if !gw.authorized(req.headers()) {
         gw.log(&format!("{method} {path} 401 token 不对"));
@@ -1135,8 +1250,16 @@ async fn forward(gw: Arc<Gateway>, req: Request) -> Response {
     }
 
     let is_message = path == "/v1/messages";
-    let buffered = is_message && route.card.buffered_responses;
-    let (resp, permit) = if buffered {
+    // 只有 Anthropic 协议的 API 卡透传计数；其他卡按提示词改写后的输入本地估算。
+    let native_count = route.card.kind == CardKind::Api && route.protocol == ApiFormat::Anthropic;
+    let (resp, permit) = if path == "/v1/messages/count_tokens" && !native_count {
+        let input_tokens = rate_limit::estimate_request_tokens(&v);
+        gw.log(&format!(
+            "POST {path} proto={proto_label} upstream=local model={upstream_model_owned} card={card_id} 200 {}ms estimated_input_tokens={input_tokens}",
+            start.elapsed().as_millis()
+        ));
+        (Json(json!({"input_tokens": input_tokens})).into_response(), None)
+    } else if is_message && route.card.buffered_responses {
         // 首次排队也在响应流内进行，避免等到上游返回响应头才开始保活。
         let request = buffered::Request {
             gw: gw.clone(), route_idx, parts, model: upstream_model_owned.clone(),
@@ -1191,12 +1314,75 @@ impl Drop for PendingCancelGuard {
     }
 }
 
+async fn handle_rate_limit_update(gw: &Gateway, req: Request) -> Response {
+    const MAX_CONTROL_BODY: usize = 1024 * 1024;
+    let bytes = match to_bytes(req.into_body(), MAX_CONTROL_BODY).await {
+        Ok(b) => b,
+        Err(e) => {
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                format!("读取限速更新请求失败：{e}"),
+            );
+        }
+    };
+    let update: RateLimitUpdate = match serde_json::from_slice(&bytes) {
+        Ok(u) => u,
+        Err(e) => {
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                format!("限速更新请求格式不对：{e}"),
+            );
+        }
+    };
+    if let Some(rl) = &update.rate_limit
+        && let Err(e) = crate::core::validate_rate_limit(rl, "")
+    {
+        return api_error(StatusCode::BAD_REQUEST, "invalid_request_error", e.to_string());
+    }
+    for (model_id, rl) in &update.model_limits {
+        if let Err(e) = crate::core::validate_rate_limit(rl, &format!("模型 {model_id} 的")) {
+            return api_error(StatusCode::BAD_REQUEST, "invalid_request_error", e.to_string());
+        }
+    }
+    let Some(idx) = gw.routes.iter().position(|r| r.card.id == update.card_id) else {
+        return Json(json!({ "ok": true, "matched": false, "changed": false })).into_response();
+    };
+    let norm_card = update.rate_limit.and_then(|r| r.normalized());
+    let norm_models: HashMap<String, RateLimit> = update
+        .model_limits
+        .into_iter()
+        .filter_map(|(k, v)| v.normalized().map(|rl| (k, rl)))
+        .collect();
+    let changed = gw.limiters[idx].update(norm_card.clone(), norm_models.clone());
+    if changed {
+        let model_note = if norm_models.is_empty() {
+            String::new()
+        } else {
+            let mut items: Vec<_> = norm_models
+                .iter()
+                .map(|(m, rl)| format!("{m}:{}", format_rate_limit_brief(Some(rl))))
+                .collect();
+            items.sort();
+            format!(" models=[{}]", items.join(" "))
+        };
+        gw.log(&format!(
+            "rate_limit 热更新 card={} card_limit={}{model_note}",
+            update.card_id,
+            format_rate_limit_brief(norm_card.as_ref())
+        ));
+    }
+    Json(json!({ "ok": true, "matched": true, "changed": changed })).into_response()
+}
+
 async fn acquire_limit(
     gw: &Gateway, idx: usize, model: &str, v: &Value, proto: &str, trace: Option<&TraceHandle>,
 ) -> Option<CombinedPermit> {
-    let limiter = gw.limiters[idx].as_ref()?;
-    let est = if limiter.has_tpm_for(model) { rate_limit::estimate_request_tokens(v) } else { 0 };
-    let permit = limiter.acquire(model, est).await?;
+    let limiter = &gw.limiters[idx];
+    let permit = limiter
+        .acquire_with_estimator(model, || rate_limit::estimate_request_tokens(v))
+        .await?;
     let waited = permit.waited_ms();
     if waited > 0 {
         let card = &gw.routes[idx].card.id;

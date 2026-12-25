@@ -204,6 +204,9 @@ fn fake_upstream_with_gate(seen: Seen, gate: Arc<tokio::sync::Notify>) -> u16 {
                                 requests.push((uri.path().to_string(), h, v));
                                 requests.len()
                             };
+                            if uri.path() == "/api/v1/messages/count_tokens" {
+                                return axum::Json(json!({"input_tokens": 1234})).into_response();
+                            }
                             if model.starts_with("buffer-") {
                                 if model == "buffer-slow" {
                                     gate.notified().await;
@@ -522,10 +525,11 @@ fn forward() {
     let r = http
         .post(format!("{base}/v1/messages/count_tokens"))
         .header("x-api-key", "tok-9f3a")
-        .json(&json!({ "model": "cl-claude-b--m2[1m]" }))
+        .json(&json!({ "model": "cl-claude-b--m2[1m]", "messages": [{"role": "user", "content": "hi"}] }))
         .send()
         .unwrap();
     assert_eq!(r.status(), 200);
+    assert_eq!(r.json::<Value>().unwrap(), json!({"input_tokens": 1234}));
     {
         let s = seen.lock().unwrap();
         let (_, h, body) = s.last().unwrap();
@@ -4177,6 +4181,39 @@ mod buffered {
     }
 
     #[test]
+    fn count_tokens_estimates_rewritten_input_without_buffering_or_upstream() {
+        let seen: Seen = Default::default();
+        let up = fake_upstream(seen.clone());
+        let protocols = [ApiFormat::OpenAiChat, ApiFormat::OpenAiResponses, ApiFormat::GeminiNative];
+        let routes = protocols.into_iter().enumerate().map(|(i, protocol)| {
+            let mut c = buffered_card(card(&format!("c{i}"), up, Auth::Bearer, &[("m", 1_000_000)]));
+            c.protocol = protocol;
+            c.system_prompt_policy = Some(clade_lib::core::PromptPolicy::Strip);
+            Route { card: c, auth: RouteAuth::ApiKey("k".into()), protocol }
+        }).collect();
+        let (port, _) = start_gw(routes, "tok", None);
+        let http = reqwest::blocking::Client::builder().no_proxy().build().unwrap();
+        let count = |token: &str, model: &str| {
+            http.post(format!("http://127.0.0.1:{port}/v1/messages/count_tokens"))
+                .bearer_auth(token)
+                .json(&json!({
+                    "model": model, "system": "removed".repeat(1000),
+                    "messages": [{"role": "user", "content": "你好"}]
+                }))
+                .send().unwrap()
+        };
+        assert_eq!(count("wrong", "cl-claude-c0--m").status(), 401);
+        assert_eq!(count("tok", "unknown").status(), 404);
+        for i in 0..protocols.len() {
+            let r = count("tok", &format!("cl-claude-c{i}--m[1m]"));
+            assert_eq!(r.status(), 200);
+            let tokens = r.json::<Value>().unwrap()["input_tokens"].as_u64().unwrap();
+            assert!((1..100).contains(&tokens), "应排除已剥离的 system：{tokens}");
+        }
+        assert!(seen.lock().unwrap().is_empty());
+    }
+
+    #[test]
     fn anthropic_retries_partial_error_eof_caps_at_3_and_handles_json() {
         let http = reqwest::blocking::Client::builder().no_proxy().build().unwrap();
 
@@ -4671,19 +4708,199 @@ fn openai_siwc_card_forwards_public_responses_without_codex_headers() {
     assert!(err_j["error"]["message"].as_str().unwrap_or_default().contains(PLAN_USAGE_SCOPE));
     assert_eq!(seen.lock().unwrap().len(), before);
 
-    // 4. 非 /v1/messages 路径返回 404
+    // 4. 登录卡在本地估算输入，不发起生成请求
+    let body = json!({
+        "model": "cl-claude-siwc--gpt-6.2-sol",
+        "system": "Be concise.",
+        "messages": [{"role": "user", "content": "你好"}],
+        "tools": [{"name": "read", "input_schema": {"type": "object"}}]
+    });
     let r = http
-        .post(format!("{base}/v1/messages/count_tokens"))
+        .post(format!("{base}/v1/messages/count_tokens?beta=true"))
         .bearer_auth("tok-siwc")
-        .json(&json!({
-            "model": "cl-claude-siwc--gpt-6.2-sol",
-            "messages": [{"role": "user", "content": "hi"}]
-        }))
+        .json(&body)
         .send()
         .unwrap();
-    assert_eq!(r.status(), 404);
+    assert_eq!(r.status(), 200);
+    assert_eq!(r.json::<Value>().unwrap(), json!({"input_tokens": clade_lib::rate_limit::estimate_request_tokens(&body)}));
+    assert_eq!(seen.lock().unwrap().len(), before);
 
     let _ = std::fs::remove_file(&log);
+}
+
+#[test]
+fn live_rate_limit_control_endpoint_updates_running_gateway_and_wakes_waiters() {
+    use clade_lib::core::RateLimit;
+    use clade_lib::gateway::{RateLimitUpdate, RATE_LIMIT_CONTROL_PATH};
+    use clade_lib::monitor::{GatewayRegistration, MONITOR_TOKEN_HEADER};
+    use std::collections::HashMap;
+    use std::time::{Duration, Instant};
+
+    let seen: Seen = Default::default();
+    let up_port = fake_upstream(seen);
+    let mut c = card("dyn", up_port, Auth::Bearer, &[("m-live", 200_000)]);
+    let pub_model = gateway::model_id(&c.id, &c.model_list[0]);
+
+    let log_path = std::env::temp_dir().join(format!("clade-live-rl-{}.log", uuid::Uuid::new_v4()));
+    let (gw_port, mon_token) = gateway::start_with_monitor_token(
+        Config {
+            routes: vec![Route {
+                card: c.clone(),
+                auth: RouteAuth::ApiKey("k".into()),
+                protocol: ApiFormat::Anthropic,
+            }],
+            token: "tok-live".into(),
+            log: Some(log_path.clone()),
+            proxy: Proxy::Off,
+            classifier_prompt: None,
+            web_search_model: None,
+            web_fetch_model: None,
+            haiku_explicit: false,
+            compact_model: None,
+            usage: None,
+            agy_sidecar: false,
+        },
+        false,
+    )
+    .unwrap();
+
+    let cli = reqwest::blocking::Client::builder().no_proxy().build().unwrap();
+    let msg_url = format!("http://127.0.0.1:{gw_port}/v1/messages");
+    let ctrl_url = format!("http://127.0.0.1:{gw_port}{RATE_LIMIT_CONTROL_PATH}");
+
+    // 1. 鉴权失败返回 401，非法 0 值返回 400
+    let r = cli
+        .post(&ctrl_url)
+        .header(MONITOR_TOKEN_HEADER, "wrong-token")
+        .json(&json!({"cardId": "dyn", "rateLimit": {"rpm": 2}}))
+        .send()
+        .unwrap();
+    assert_eq!(r.status(), 401);
+
+    let r = cli
+        .post(&ctrl_url)
+        .header(MONITOR_TOKEN_HEADER, &mon_token)
+        .json(&json!({"cardId": "dyn", "rateLimit": {"rpm": 0}}))
+        .send()
+        .unwrap();
+    assert_eq!(r.status(), 400);
+
+    // 2. 不存在的卡返回 200 matched=false
+    let r = cli
+        .post(&ctrl_url)
+        .header(MONITOR_TOKEN_HEADER, &mon_token)
+        .json(&json!({"cardId": "other-card", "rateLimit": {"rpm": 5}}))
+        .send()
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let body: Value = r.json().unwrap();
+    assert_eq!(body["matched"], false);
+
+    // 3. 启动时无限速：连续 2 次请求瞬间完成
+    let t0 = Instant::now();
+    for _ in 0..2 {
+        let r = cli
+            .post(&msg_url)
+            .bearer_auth("tok-live")
+            .json(&json!({"model": pub_model, "max_tokens": 16, "messages": [{"role": "user", "content": "hi"}]}))
+            .send()
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        let _ = r.text();
+    }
+    assert!(t0.elapsed() < Duration::from_millis(200), "初始无限速耗时异常 {:?}", t0.elapsed());
+
+    // 4. 运行期热更新：启用 min_interval_ms = 240ms
+    let reg = GatewayRegistration {
+        id: format!("gw-test-{gw_port}"),
+        pid: std::process::id(),
+        port: gw_port,
+        monitor_token: mon_token.clone(),
+        profile: "test".into(),
+        project: String::new(),
+        started_at: 0,
+    };
+    c.rate_limit = Some(RateLimit {
+        min_interval_ms: Some(240),
+        ..Default::default()
+    });
+    assert_eq!(
+        gateway::notify_rate_limit_update_to(&[reg.clone()], &RateLimitUpdate::from_card(&c)),
+        1
+    );
+
+    let t1 = Instant::now();
+    for _ in 0..2 {
+        let r = cli
+            .post(&msg_url)
+            .bearer_auth("tok-live")
+            .json(&json!({"model": pub_model, "max_tokens": 16, "messages": [{"role": "user", "content": "hi"}]}))
+            .send()
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        let _ = r.text();
+    }
+    assert!(
+        t1.elapsed() >= Duration::from_millis(210),
+        "热更新启用 240ms 最小间隔后应立刻生效，实际 {:?}",
+        t1.elapsed()
+    );
+
+    // 5. 清空后再设 5000ms 超长间隔，让第 2 个请求进入排队等待，随后热更新清空限速 → 等待者应立刻提前放行
+    let clear = RateLimitUpdate {
+        card_id: c.id.clone(),
+        rate_limit: None,
+        model_limits: HashMap::new(),
+    };
+    assert_eq!(gateway::notify_rate_limit_update_to(&[reg.clone()], &clear), 1);
+
+    c.rate_limit = Some(RateLimit {
+        min_interval_ms: Some(5000),
+        ..Default::default()
+    });
+    assert_eq!(
+        gateway::notify_rate_limit_update_to(&[reg.clone()], &RateLimitUpdate::from_card(&c)),
+        1
+    );
+    let r = cli
+        .post(&msg_url)
+        .bearer_auth("tok-live")
+        .json(&json!({"model": pub_model, "max_tokens": 16, "messages": [{"role": "user", "content": "first"}]}))
+        .send()
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let _ = r.text();
+
+    let msg_url_bg = msg_url.clone();
+    let pub_model_bg = pub_model.clone();
+    let handle = std::thread::spawn(move || {
+        let bg_cli = reqwest::blocking::Client::builder().no_proxy().build().unwrap();
+        let start = Instant::now();
+        let resp = bg_cli
+            .post(&msg_url_bg)
+            .bearer_auth("tok-live")
+            .json(&json!({"model": pub_model_bg, "max_tokens": 16, "messages": [{"role": "user", "content": "second"}]}))
+            .send()
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        let _ = resp.text();
+        start.elapsed()
+    });
+
+    std::thread::sleep(Duration::from_millis(80));
+    assert_eq!(gateway::notify_rate_limit_update_to(&[reg], &clear), 1);
+    let waited = handle.join().unwrap();
+    assert!(
+        waited < Duration::from_millis(1200),
+        "清空限速后正在等待的请求应立刻放行（远小于 5000ms），实际 {waited:?}"
+    );
+
+    // 6. 日志应记录热更新与限速等待
+    std::thread::sleep(Duration::from_millis(60));
+    let log_text = std::fs::read_to_string(&log_path).unwrap_or_default();
+    let _ = std::fs::remove_file(&log_path);
+    assert!(log_text.contains("rate_limit 热更新 card=dyn"), "日志未记录热更新：{log_text}");
+    assert!(log_text.contains("rate_limit waited="), "日志未记录限速等待：{log_text}");
 }
 
 

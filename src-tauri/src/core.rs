@@ -793,7 +793,7 @@ pub fn validate_name(name: &str) -> Result<()> {
     Ok(())
 }
 
-fn validate_rate_limit(rl: &RateLimit, prefix: &str) -> Result<()> {
+pub(crate) fn validate_rate_limit(rl: &RateLimit, prefix: &str) -> Result<()> {
     if rl.rpm == Some(0) {
         bail!("{prefix}每分钟请求数（RPM）要大于 0，留空表示不限制");
     }
