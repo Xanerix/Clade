@@ -443,6 +443,89 @@ fn openai_card(id: &str, base_url: String, models: &[(&str, u64)]) -> Card {
 }
 
 #[test]
+fn api_client_headers_are_independent_of_protocol() {
+    use clade_lib::core::ClientHeaderPreset::{ClaudeCode, CodexCli, GeminiCli, Minimal};
+    let seen: Seen = Default::default();
+    let up = fake_upstream(seen.clone());
+    let protocols = [
+        (ApiFormat::Anthropic, "api"), (ApiFormat::OpenAiChat, "openai"),
+        (ApiFormat::OpenAiResponses, "openai-resp"), (ApiFormat::GeminiNative, "gemini"),
+    ];
+    let presets = [None, Some(ClaudeCode), Some(CodexCli), Some(GeminiCli), Some(Minimal)];
+    let mut routes = Vec::new();
+    for (protocol, path) in protocols {
+        for (i, preset) in presets.iter().enumerate() {
+            let mut c = card(&format!("{path}-{i}"), up, Auth::XApiKey, &[("demo", 200_000)]);
+            c.base_url = format!("http://127.0.0.1:{up}/{path}");
+            c.protocol = protocol;
+            c.client_header_preset = *preset;
+            routes.push(Route { card: c, protocol, auth: RouteAuth::ApiKey("real-key".into()) });
+        }
+    }
+    let port = gateway::start(Config {
+        routes, proxy: Proxy::Off, token: "test-token".into(), log: None, usage: None,
+        classifier_prompt: None, web_search_model: None, web_fetch_model: None,
+        haiku_explicit: false, compact_model: None, agy_sidecar: false,
+    }).unwrap();
+    let http = reqwest::blocking::Client::builder().no_proxy().build().unwrap();
+    for (protocol, path) in protocols {
+        for (i, preset) in presets.into_iter().enumerate() {
+            let resp = http.post(format!("http://127.0.0.1:{port}/v1/messages"))
+                .bearer_auth("test-token").header("user-agent", "claude-cli/2.1.330 (external, cli)")
+                .header("x-app", "cli").header("x-stainless-lang", "js")
+                .header("x-stainless-os", "Windows").header("connection", "x-stainless-os")
+                .header("originator", "old").header("version", "old").header("x-goog-api-client", "old")
+                .header("x-claude-code-session-id", "test-session").header("anthropic-version", "2023-06-01")
+                .header("anthropic-beta", "context-1m-2025-08-07,other")
+                .json(&json!({"model":format!("cl-claude-{path}-{i}--demo"), "max_tokens":100,
+                    "stream":true, "messages":[{"role":"user","content":"hi"}]}))
+                .send().unwrap();
+            assert_eq!(resp.status(), 200, "{protocol:?} {preset:?}");
+            let (_, h, _) = seen.lock().unwrap().pop().unwrap();
+            assert_eq!(h["accept-encoding"], "identity");
+            assert!(!h.contains_key("x-stainless-os"));
+            let anthropic = protocol == ApiFormat::Anthropic;
+            if anthropic {
+                assert_eq!(h["anthropic-version"], "2023-06-01");
+                assert_eq!(h["anthropic-beta"], "other");
+                assert_eq!(h["x-api-key"], "real-key");
+            } else {
+                assert!(!h.contains_key("anthropic-version") && !h.contains_key("anthropic-beta"));
+                if protocol == ApiFormat::GeminiNative {
+                    assert_eq!(h["x-goog-api-key"], "real-key");
+                } else {
+                    assert_eq!(h["authorization"], "Bearer real-key");
+                }
+                if protocol == ApiFormat::OpenAiResponses {
+                    assert_eq!(h["session-id"], "test-session");
+                    assert_eq!(h["thread-id"], "test-session");
+                }
+            }
+            let claude = preset == Some(ClaudeCode) || (preset.is_none() && anthropic);
+            assert_eq!(h.contains_key("x-app"), claude);
+            assert_eq!(h.contains_key("x-stainless-lang"), claude);
+            assert_eq!(h.contains_key("originator"), preset.is_none() || preset == Some(CodexCli));
+            assert_eq!(h.contains_key("version"), preset.is_none() || preset == Some(CodexCli));
+            assert_eq!(h.contains_key("x-goog-api-client"), preset.is_none() || preset == Some(GeminiCli));
+            assert_eq!(h.get_all("user-agent").iter().count(), usize::from(preset != Some(Minimal)));
+            match preset {
+                None | Some(ClaudeCode) => assert_eq!(h["user-agent"], "claude-cli/2.1.330 (external, cli)"),
+                Some(CodexCli) => {
+                    assert_eq!(h["originator"], "codex_cli_rs");
+                    assert_eq!(h["version"], CLIENT_VERSION);
+                    assert_eq!(h["user-agent"], clade_lib::openai_oauth::USER_AGENT);
+                }
+                Some(GeminiCli) => {
+                    assert!(h["user-agent"].to_str().unwrap().contains("/demo (win32; x64; terminal)"));
+                    assert!(h["x-goog-api-client"].to_str().unwrap().starts_with("google-genai-sdk/"));
+                }
+                Some(Minimal) => {}
+            }
+        }
+    }
+}
+
+#[test]
 fn model_ids() {
     assert_eq!(gateway::model_id("op", &CardModel { id: "glm-5".into(), context: 200_000, rate_limit: None }), "cl-claude-op--glm-5");
     assert_eq!(gateway::model_id("op", &CardModel { id: "k2".into(), context: 1_000_000, rate_limit: None }), "cl-claude-op--k2[1m]");

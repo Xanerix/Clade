@@ -107,6 +107,7 @@ export type Card = {
   name: string;
   kind: CardKind;
   protocol: ApiFormat;
+  clientHeaderPreset?: "claude_code" | "codex_cli" | "gemini_cli" | "minimal";
   baseUrl: string;
   auth: Auth;
   modelList: CardModel[];

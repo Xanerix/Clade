@@ -8,7 +8,7 @@ use crate::antigravity::{self, AntigravityCreds};
 use crate::antigravity_sim;
 use crate::convert;
 use crate::core::{
-    ApiFormat, Auth, Card, CardKind, CardModel, PromptPolicy, RateLimit, CONTEXT_1M, SCRATCHPAD_PROMPT_PREFIX,
+    ApiFormat, Auth, Card, CardKind, CardModel, ClientHeaderPreset, PromptPolicy, RateLimit, CONTEXT_1M, SCRATCHPAD_PROMPT_PREFIX,
     SCRATCHPAD_PROMPT_SUFFIX,
 };
 use crate::monitor::{self, GatewayRegistration, MonitorEvent, MonitorHub, MONITOR_TOKEN_HEADER};
@@ -352,6 +352,104 @@ fn should_skip_non_anthropic_req_header(name: &str, conn_drops: &[String]) -> bo
         || name.starts_with("anthropic-")
         || name.starts_with("x-stainless-")
         || name.starts_with("x-claude-")
+}
+
+/// 只匹配客户端标识，不动协议、认证、会话及线程头。
+fn is_client_identity(name: &str) -> bool {
+    matches!(name, "user-agent" | "x-app" | "originator" | "version" | "x-goog-api-client")
+        || name.starts_with("x-stainless-")
+}
+
+/// 模型列表没有入站头和模型名，使用相同预设的默认标识。
+pub(crate) fn client_identity_headers(preset: ClientHeaderPreset, incoming: &HeaderMap, model: &str) -> HeaderMap {
+    let mut headers = HeaderMap::new();
+    match preset {
+        ClientHeaderPreset::ClaudeCode => {
+            let ua = incoming.get(header::USER_AGENT)
+                .filter(|v| v.as_bytes().starts_with(b"claude-cli/"))
+                .cloned()
+                .unwrap_or_else(|| HeaderValue::from_static("claude-cli/2.1.348 (external, cli)"));
+            headers.insert(header::USER_AGENT, ua);
+            headers.insert("x-app", HeaderValue::from_static("cli"));
+            for name in ["x-stainless-lang", "x-stainless-package-version", "x-stainless-os", "x-stainless-arch",
+                         "x-stainless-runtime", "x-stainless-runtime-version"] {
+                if let Some(value) = incoming.get(name) {
+                    headers.insert(name, value.clone());
+                }
+            }
+        }
+        ClientHeaderPreset::CodexCli => {
+            headers.insert(header::USER_AGENT, HeaderValue::from_static(openai_oauth::USER_AGENT));
+            headers.insert("originator", HeaderValue::from_static(openai_oauth::ORIGINATOR));
+            headers.insert("version", HeaderValue::from_static(openai_oauth::CLIENT_VERSION));
+        }
+        ClientHeaderPreset::GeminiCli => {
+            let model = if model.is_empty() || !model.bytes().all(|b| b.is_ascii_graphic()) { "auto" } else { model };
+            let ua = format!("GeminiCLI/0.74.1/{model} (win32; x64; terminal)");
+            headers.insert(header::USER_AGENT, HeaderValue::from_str(&ua).expect("模型名已限制为可见 ASCII"));
+            headers.insert("x-goog-api-client", HeaderValue::from_static("google-genai-sdk/1.30.0"));
+        }
+        ClientHeaderPreset::Minimal => {}
+    }
+    headers
+}
+
+fn api_request_headers(route: &Route, incoming: &HeaderMap, model: &str, stream: bool) -> HeaderMap {
+    let conn_drops = collect_connection_drop_headers(incoming);
+    let anthropic = route.protocol == ApiFormat::Anthropic;
+    let preset = route.card.client_header_preset.filter(|_| route.card.kind == CardKind::Api);
+    let mut headers = HeaderMap::new();
+    for (k, val) in incoming {
+        let name = k.as_str();
+        let skip = if anthropic {
+            should_skip_req_header(name, &conn_drops)
+        } else {
+            should_skip_non_anthropic_req_header(name, &conn_drops)
+                || (route.protocol == ApiFormat::GeminiNative && name == "x-goog-api-key")
+        };
+        if skip || (preset.is_some() && is_client_identity(name)) {
+            continue;
+        }
+        if name == "anthropic-beta" {
+            let kept: Vec<&str> = val
+                .to_str()
+                .unwrap_or_default()
+                .split(',')
+                .map(str::trim)
+                .filter(|b| *b != BETA_1M && !b.is_empty())
+                .collect();
+            if !kept.is_empty()
+                && let Ok(hv) = HeaderValue::from_str(&kept.join(","))
+            {
+                headers.append(k, hv);
+            }
+            continue;
+        }
+        headers.append(k, val.clone());
+    }
+    if let Some(preset) = preset {
+        let identity = client_identity_headers(preset, incoming, model);
+        for (k, val) in &identity {
+            if !should_skip_req_header(k.as_str(), &conn_drops) {
+                headers.insert(k, val.clone());
+            }
+        }
+    }
+    if anthropic {
+        if stream {
+            headers.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("identity"));
+        }
+    } else {
+        headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        if stream {
+            set_sse_headers(&mut headers);
+        }
+        if route.protocol == ApiFormat::OpenAiResponses {
+            // 缓存路由使用原始会话与子线程标识，显式目标头优先。
+            fill_codex_session_headers(incoming, &conn_drops, &mut headers);
+        }
+    }
+    headers
 }
 
 fn should_skip_resp_header(name: &str, conn_drops: &[String]) -> bool {
@@ -2016,33 +2114,7 @@ async fn forward_anthropic(
     }
     let up_path = url_path(&url);
     let want_stream = v.get("stream").and_then(Value::as_bool) == Some(true);
-    let conn_drops = collect_connection_drop_headers(&parts.headers);
-    let mut headers = HeaderMap::new();
-    for (k, val) in &parts.headers {
-        if should_skip_req_header(k.as_str(), &conn_drops) {
-            continue;
-        }
-        if k.as_str() == "anthropic-beta" {
-            let kept: Vec<&str> = val
-                .to_str()
-                .unwrap_or_default()
-                .split(',')
-                .map(str::trim)
-                .filter(|b| *b != BETA_1M && !b.is_empty())
-                .collect();
-            if !kept.is_empty()
-                && let Ok(hv) = HeaderValue::from_str(&kept.join(","))
-            {
-                headers.append(k, hv);
-            }
-            continue;
-        }
-        headers.append(k, val.clone());
-    }
-    if want_stream {
-        // 避免上游代理/Nginx 对 SSE 开启 gzip 缓冲攒包，显著降低 TTFT 与流式抖动
-        headers.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("identity"));
-    }
+    let headers = api_request_headers(route, &parts.headers, upstream_model, want_stream);
     let body_bytes = serde_json::to_vec(v).unwrap();
     let round = trace.map(|t| {
         let mut mon_headers = headers.clone();
@@ -2137,20 +2209,7 @@ async fn forward_openai_chat(
     };
     let want_stream = v.get("stream").and_then(Value::as_bool) == Some(true);
 
-    let conn_drops = collect_connection_drop_headers(&parts.headers);
-    let mut headers = HeaderMap::new();
-    for (k, val) in &parts.headers {
-        let name = k.as_str();
-        if should_skip_non_anthropic_req_header(name, &conn_drops) {
-            continue;
-        }
-        headers.append(k, val.clone());
-    }
-    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
-    if want_stream {
-        set_sse_headers(&mut headers);
-    }
-
+    let headers = api_request_headers(route, &parts.headers, upstream_model, want_stream);
     let body_bytes = serde_json::to_vec(&chat_req).unwrap();
     let round = trace.map(|t| {
         let mut mon_headers = headers.clone();
@@ -2280,23 +2339,7 @@ async fn forward_openai_responses(
     let want_stream = v.get("stream").and_then(Value::as_bool) == Some(true);
     let web_search_name = convert::anthropic_web_search_tool_name(v).map(String::from);
 
-    let conn_drops = collect_connection_drop_headers(&parts.headers);
-    let mut headers = HeaderMap::new();
-    for (k, val) in &parts.headers {
-        let name = k.as_str();
-        if should_skip_non_anthropic_req_header(name, &conn_drops) {
-            continue;
-        }
-        headers.append(k, val.clone());
-    }
-    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
-    if want_stream {
-        set_sse_headers(&mut headers);
-    }
-    // OpenAI Responses 的缓存路由亲和性依赖稳定的 session-id/thread-id 头。
-    // 复用 Claude Code 会话与子 Agent 线程标识，显式目标头仍由 fill 函数优先保留。
-    fill_codex_session_headers(&parts.headers, &conn_drops, &mut headers);
-
+    let headers = api_request_headers(route, &parts.headers, upstream_model, want_stream);
     let body_bytes = serde_json::to_vec(&resp_req).unwrap();
     let round = trace.map(|t| {
         let mut mon_headers = headers.clone();
@@ -2428,20 +2471,7 @@ async fn forward_gemini_native(
         }
     };
 
-    let conn_drops = collect_connection_drop_headers(&parts.headers);
-    let mut headers = HeaderMap::new();
-    for (k, val) in &parts.headers {
-        let name = k.as_str();
-        if should_skip_non_anthropic_req_header(name, &conn_drops) || name == "x-goog-api-key" {
-            continue;
-        }
-        headers.append(k, val.clone());
-    }
-    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
-    if want_stream {
-        set_sse_headers(&mut headers);
-    }
-
+    let headers = api_request_headers(route, &parts.headers, upstream_model, want_stream);
     let body_bytes = serde_json::to_vec(&gemini_req).unwrap();
     let round = trace.map(|t| {
         let mut mon_headers = headers.clone();

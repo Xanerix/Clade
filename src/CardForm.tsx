@@ -410,6 +410,7 @@ export default function CardForm({
       const { models: list, fast } = await invoke<ModelCatalog>("fetch_models", {
         baseUrl: form.baseUrl,
         protocol: form.protocol,
+        clientHeaderPreset: isApi ? form.clientHeaderPreset : undefined,
         auth: isAnthropic ? form.auth : "bearer",
         key,
         cardId: form.id,
@@ -765,6 +766,25 @@ export default function CardForm({
                         )}
                       </select>
                     </div>
+                  </motion.div>
+
+                  <motion.div className="field" variants={tabMotion.card}>
+                    <label htmlFor="card-client-headers">客户端头</label>
+                    <select
+                      id="card-client-headers"
+                      aria-describedby="card-client-headers-hint"
+                      value={form.clientHeaderPreset ?? ""}
+                      onChange={(e) => set("clientHeaderPreset", (e.target.value || undefined) as Card["clientHeaderPreset"])}
+                    >
+                      <option value="">保持现状（按协议处理）</option>
+                      <option value="claude_code">Claude Code</option>
+                      <option value="codex_cli">Codex CLI</option>
+                      <option value="gemini_cli">Gemini CLI</option>
+                      <option value="minimal">精简（移除客户端标识）</option>
+                    </select>
+                    <span className="set-sub" id="card-client-headers-hint">
+                      仅调整 User-Agent 等客户端标识，适用于拉取模型和新启动的聚合会话。{isAnthropic && "直连不受影响。"}
+                    </span>
                   </motion.div>
 
                   <motion.div className="field" variants={tabMotion.card}>

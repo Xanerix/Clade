@@ -200,6 +200,16 @@ impl ApiFormat {
     }
 }
 
+/// 第三方 API 卡的客户端标识，未设置时沿用各协议原有的请求头处理。
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
+#[serde(rename_all = "snake_case")]
+pub enum ClientHeaderPreset {
+    ClaudeCode,
+    CodexCli,
+    GeminiCli,
+    Minimal,
+}
+
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum CardKind {
@@ -303,6 +313,8 @@ pub struct Card {
     /// 接口协议（第三方卡使用，官方卡忽略）
     #[serde(default)]
     pub protocol: ApiFormat,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub client_header_preset: Option<ClientHeaderPreset>,
     pub base_url: String,
     pub auth: Auth,
     /// 可用模型清单，profile 的模型位只能从这里选
@@ -2180,7 +2192,9 @@ pub fn parse_usage(u: &Value) -> Vec<UsageWindow> {
 /// Anthropic 协议 GET <base>/v1/models?limit=1000（和 claude 自己请求的一样）；
 /// OpenAI 协议 GET <base>/v1/models（Bearer）；Gemini 协议 GET <base>/v1beta/models?pageSize=1000
 /// （x-goog-api-key，只保留支持 generateContent 的模型）；Vertex 发布者地址的列表接口使用 /v1beta1/publishers/google/models。
-pub fn fetch_models(base_url: &str, protocol: ApiFormat, auth: Auth, key: &str, global: &Global) -> Result<Vec<String>> {
+pub fn fetch_models(
+    base_url: &str, protocol: ApiFormat, auth: Auth, key: &str, global: &Global, preset: Option<ClientHeaderPreset>,
+) -> Result<Vec<String>> {
     let base = base_url.trim_end_matches('/');
     let vertex_base = if protocol == ApiFormat::GeminiNative {
         base.strip_suffix("/v1/publishers/google")
@@ -2221,7 +2235,10 @@ pub fn fetch_models(base_url: &str, protocol: ApiFormat, auth: Auth, key: &str, 
     let proxy = resolve_proxy(global);
     let client = crate::gateway::build_http_client(&proxy, Some(std::time::Duration::from_secs(15)))?;
     rt.block_on(async {
-        let req = client.get(&url);
+        let mut req = client.get(&url);
+        if let Some(preset) = preset {
+            req = req.headers(crate::gateway::client_identity_headers(preset, &reqwest::header::HeaderMap::new(), ""));
+        }
         let req = match protocol {
             ApiFormat::Anthropic => {
                 let req = req.header("anthropic-version", "2023-06-01");
@@ -3488,6 +3505,17 @@ CALL :find_dp0
     }
 
     #[test]
+    fn client_header_preset_is_optional_and_roundtrips() {
+        let mut card: Card = serde_json::from_str(r#"{"kind":"api"}"#).unwrap();
+        assert_eq!(card.client_header_preset, None);
+        assert!(serde_json::to_value(&card).unwrap().get("clientHeaderPreset").is_none());
+        card.client_header_preset = Some(ClientHeaderPreset::GeminiCli);
+        let saved = serde_json::to_value(&card).unwrap();
+        assert_eq!(saved["clientHeaderPreset"], "gemini_cli");
+        assert_eq!(serde_json::from_value::<Card>(saved).unwrap().client_header_preset, card.client_header_preset);
+    }
+
+    #[test]
     fn fetch_models_uses_gemini_and_vertex_endpoints() {
         use std::io::{Read, Write};
         use std::net::TcpListener;
@@ -3531,8 +3559,11 @@ CALL :find_dp0
             });
 
             let global = Global { proxy: Some(Switch::Off), ..Default::default() };
-            let result = fetch_models(&format!("http://{addr}{base_path}"), ApiFormat::GeminiNative, Auth::Bearer, "test-key", &global);
+            let preset = vertex.then_some(ClientHeaderPreset::CodexCli);
+            let result = fetch_models(&format!("http://{addr}{base_path}"), ApiFormat::GeminiNative, Auth::Bearer, "test-key", &global, preset);
             let req = server.join().unwrap().to_lowercase();
+            assert_eq!(req.contains("\r\noriginator: codex_cli_rs\r\n"), vertex, "{req}");
+            assert_eq!(req.contains("\r\nuser-agent: codex_cli_rs/"), vertex, "{req}");
             assert!(req.starts_with(&format!("GET {expected_path} ").to_lowercase()), "{base_path}: {req}");
             assert!(req.contains("\r\nx-goog-api-key: test-key\r\n"), "{req}");
             assert_eq!(result.unwrap(), vec!["gemini-2.5-pro"], "{base_path}");

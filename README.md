@@ -8,6 +8,7 @@ Windows 专用的 [Claude Code](https://docs.anthropic.com/en/docs/claude-code) 
 
 - **多类型模型卡（多环境共用）**
   - **第三方 API 卡**：支持 Anthropic、OpenAI Chat Completions、OpenAI Responses、Google Gemini Native 四种协议；支持按协议自动拉取模型清单或手填，按模型配置上下文窗口（默认 200K，≥ 1M 自动标记 `[1m]`）。
+    - 在「基础与认证 → 客户端头」按卡选择保持现状（默认）、Claude Code、Codex CLI、Gemini CLI 或精简（移除客户端标识）。四种协议都可独立选择，拉取模型使用当前表单值，聚合会话重启后生效。仅调整 `User-Agent` 等标识，不改变协议、认证或直连行为。
   - **Claude 官方卡**：每个官方卡对应独立凭据目录（`~/.clade/Cards/<id>`），一次 `claude auth login --claudeai` 即可供多个环境共用，也支持不选卡直接沿用全局 `~/.claude` 登录。
   - **OpenAI 登录卡（Codex OAuth）**：支持浏览器 PKCE 登录与设备码登录、模型拉取与额度查询。在「模型」页点「从上游拉取」可查看 Fast 档位及上游标注的倍率（如 1.5×、2×）。点击清单中模型旁的 Fast 按钮，保存后重新启动会话即可启用，再次点击可关闭。默认不开启，所有使用该卡同一模型的配置共用此设置。Fast 可能消耗更多额度，实际速度由上游决定。实时监控的请求预览会分别显示 Fast 请求和上游返回的 `service_tier`。ChatGPT 登录时，单凭 `default` 无法判断是否提速。
   - **ChatGPT (SIWC) 登录卡**：遵循 OpenAI 官方 Sign in with ChatGPT（开源客户端）协议，动态注册独立 `client_id`（`127.0.0.1` loopback 回调 + RS256 JWKS `id_token` 验签），经公有 `https://api.openai.com/v1/models` 与 `https://api.openai.com/v1/responses` 使用 ChatGPT Plus/Pro 套餐额度，退出时调用官方撤销端点并支持一键跳转 ChatGPT 设置管理应用限额；只能用于聚合模式。
